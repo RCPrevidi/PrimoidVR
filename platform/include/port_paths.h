@@ -298,6 +298,15 @@ inline const std::string& UserFolder() {
   return sFolder;
 }
 
+inline std::string ArtFolder() {
+#if defined(__ANDROID__)
+  return UserFolder();
+#else
+  const char* base = SDL_GetBasePath();
+  return base != nullptr ? std::string(base) : std::string();
+#endif
+}
+
 // Messages about what the move of an older install's loose files did, empty
 // when there was nothing to move. Paths resolve before the log is open, so
 // main.cpp logs these once it is.

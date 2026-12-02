@@ -49,8 +49,8 @@ $sdkRoot = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } elseif ($env:ANDROID_SDK
 $adb = Join-Path $sdkRoot 'platform-tools\adb.exe'
 if (-not (Test-Path $adb)) { throw "adb not found at $adb" }
 
-$package = 'org.primedgun.v2'
-$activity = "$package/.PrimedGunVrActivity"
+$package = 'org.primoidvr.quest'
+$activity = "$package/org.primedgun.v2.PrimedGunVrActivity"
 $userDir = "/sdcard/Android/data/$package/files"
 $stageDir = '/sdcard/Download/PrimedGunQuestStaging'
 

@@ -73,8 +73,13 @@ $ninja = Get-ChildItem -Path (Join-Path $sdkRoot 'cmake') -Directory -ErrorActio
     Sort-Object Name -Descending |
     Where-Object { Test-Path (Join-Path $_.FullName 'bin\ninja.exe') } |
     Select-Object -First 1
-if (-not $ninja) { throw "No ninja.exe under $sdkRoot\cmake\*\bin" }
-$env:PATH = (Join-Path $ninja.FullName 'bin') + ';' + $env:PATH
+$hostNinja = Get-Command ninja.exe -ErrorAction SilentlyContinue
+if ($hostNinja -and [version]((& $hostNinja.Source --version).Trim()) -ge [version]'1.11') {
+    $env:PATH = (Split-Path -Parent $hostNinja.Source) + ';' + $env:PATH
+} else {
+    if (-not $ninja) { throw "No ninja.exe under $sdkRoot\cmake\*\bin" }
+    $env:PATH = (Join-Path $ninja.FullName 'bin') + ';' + $env:PATH
+}
 # Parenthesised: PowerShell's comma binds tighter than +.
 $localProperties = @(
     ('sdk.dir=' + $sdkRoot.Replace('\', '\\')),

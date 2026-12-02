@@ -106,12 +106,12 @@ android {
     }
 
     defaultConfig {
-        applicationId = "org.primedgun.v2"
+        applicationId = "org.primoidvr.quest"
         // Quest 2 shipped Android 10 (API 29); AHardwareBuffer needs 26.
         minSdk = 29
         targetSdk = 34
         versionCode = 13
-        versionName = "2.0.0-beta.8"
+        versionName = "1.0.0-primoid"
 
         ndk {
             abiFilters += "arm64-v8a"
@@ -251,9 +251,6 @@ val syncPortAssets by tasks.registering(Sync::class) {
 // to PrimedGun.exe.
 val syncCannonTextures by tasks.registering(Sync::class) {
     into(generatedCannonAssets)
-    from(File(portRoot, "launcher/data/cannon_textures")) {
-        into("cannon_textures")
-    }
 }
 
 // The PC launcher's pictures, under names Android resources accept.

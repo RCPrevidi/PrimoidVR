@@ -7838,8 +7838,7 @@ static bool PortCannonFxAtlasReady(int i) {
   }
   a.tried = true;
   static const char* const kNames[4] = {"shared", "power", "wave", "plasma"};
-  const char* base = SDL_GetBasePath();
-  const std::string path = std::string(base != nullptr ? base : "") + "cannon_fx/" + kNames[i] + ".png";
+  const std::string path = PortPaths::ArtFolder() + "cannon_fx/" + kNames[i] + ".png";
   SDL_Surface* loaded = SDL_LoadPNG(path.c_str());
   if (loaded == nullptr) {
     PortLog::Write("[vr] cannon fx: %s not loaded (%s); soft dots instead\n", path.c_str(), SDL_GetError());

@@ -2,6 +2,7 @@
 
 #include "port_json.h"
 #include "port_log.h"
+#include "port_paths.h"
 #include "vr/vr_pad.h"
 #include "vr/vr_settings.h"
 #include "vr/vr_view.h"
@@ -358,8 +359,7 @@ void BuildResident(Material& mat, const std::vector<Vertex>& verts, uint32_t set
 bool LoadFrom(const std::string& folder, int model);
 
 bool Load(int model) {
-  const char* base = SDL_GetBasePath();
-  sFolder = std::string(base != nullptr ? base : "") + "helmet/";
+  sFolder = PortPaths::ArtFolder() + "helmet/";
   return LoadFrom(model <= 1 ? sFolder : sFolder + "v" + std::to_string(model) + "/", model);
 }
 

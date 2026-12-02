@@ -114,7 +114,7 @@ class LauncherActivity : AppCompatActivity() {
     }
 
     private lateinit var binding: ActivityLauncherBinding
-    private val tabs = PrimedGunTabs.Tab.entries
+    private val tabs = PrimedGunTabs.Tab.entries.filter { it != PrimedGunTabs.Tab.CANNON_TEXTURES }
     private val handler = Handler(Looper.getMainLooper())
 
     /** The game's process is alive: settings are locked. */

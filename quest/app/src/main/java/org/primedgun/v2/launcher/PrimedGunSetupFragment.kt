@@ -77,7 +77,7 @@ class PrimedGunSetupFragment : Fragment(), PrimedGunRefreshable {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
         val b = binding ?: return
-        b.setupUpdates.setOnClickListener { updates.show() }
+        b.setupUpdates.visibility = android.view.View.GONE
         b.setupNotes.setOnClickListener { showSetupNotes() }
         b.setupSelectGame.setOnClickListener { requestGameFile.launch(arrayOf("*/*")) }
         b.setupPlay.setOnClickListener { launcher?.play() }

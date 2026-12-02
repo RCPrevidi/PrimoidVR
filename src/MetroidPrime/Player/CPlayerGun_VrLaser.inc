@@ -385,8 +385,7 @@ void LoadBlade() {
   Park(m.tex[0]);
   Park(m.tex[1]);
   m = BladeMesh();
-  const char* base = SDL_GetBasePath();
-  const std::string dir = std::string(base != nullptr ? base : "") + "sword/";
+  const std::string dir = PortPaths::ArtFolder() + "sword/";
   if (!ReadBladeFrame(dir + "sword_f0.bin", m, 0) && !ReadBladeFrame(dir + "sword.bin", m, 0)) {
     PortLog::Write("[vr] sword: no two-handed blade model in %s: the flat blade is drawn instead\n", dir.c_str());
     return;
@@ -467,8 +466,7 @@ void LoadFiles() {
     b.json = false;
     b.shownLogged = false;
   }
-  const char* base = SDL_GetBasePath();
-  const std::string dir = std::string(base != nullptr ? base : "") + "laser/";
+  const std::string dir = PortPaths::ArtFolder() + "laser/";
   std::string found, missing;
   for (int i = 0; i < kBeams; ++i) {
     Beam& b = sBeam[i];
