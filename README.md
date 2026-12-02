@@ -97,12 +97,25 @@ blast), the dash chord is a normal jump.
 - Edge glow and hit pulses, **visor cracks** that grow as your health drops, thermal heat look on the cannon, lock-on
   rings.
 
+### Smaller things
+- **Laser pointer and flashlight:** hold Lock with nothing locked for a laser along the shot's aim and a spotlight at
+  the cannon's tip; on a lock the laser hides and the tracking ring takes over.
+- **Punch:** swing the left hand or the cannon into an enemy fast and it is shoved; a hard swing hits like a shot.
+  Walking into an enemy does not count.
+- **Stagger:** a beam hit freezes a small or medium enemy for a split second, so you can grab it.
+- **Wall ricochet:** some energy shots, yours and the enemies', bounce once off the first wall they hit.
+- **Cannon glow:** the body cannon's glow strips take the equipped beam's colour and brighten as you fire.
+- **Collisions:** the drawn cannon and left hand stop at walls, enemies, each other and the legs; fingers close
+  only until they touch.
+
 ### Launcher
 - **Tutorials** tab (27 pages: every move, its controls, its unlock item), **Nish's VR settings** tab (every tuning
   key of the game, written safely to `user\vr_hand_tune.txt`, which the game re-reads twice a second), a Layout tab
   that shows the bindings in use, background music and art, Remastered and Dread imports on the Setup tab.
 
 ### Fixes over PrimedGun 2.0.0-beta.8 (PC)
+- Remastered models invisible with multiview on, and the Remastered cannon stuck to the neck (the PBR uniform size
+  was 128 bytes short; it now counts all four HDR light rows).
 - Remastered effects drawn in both eyes; Remastered water drew nothing in the headset (retail water is used when
   there is no HDR scene).
 - Black Remastered rooms (vertex de-indexing off for room geometry kept on the GPU) and black canopies (merged room
@@ -137,8 +150,11 @@ cmake --build build-win --parallel
 The release renames `metroid_prime_port.exe` to `primoid_vr.exe`; the game names its log and crash dump after the
 exe it runs as, and the launcher starts whichever of the two it finds.
 
-Standalone Meta Quest: not built for Primoid VR 1.0 yet (PrimedGun's Quest build is described in
-[README.PrimedGun.md](README.PrimedGun.md)).
+Standalone Meta Quest: a test build is on the branch `primoid-vr-quest` (app id `org.primoidvr.quest`, installs
+beside PrimedGun; not yet tested on a headset). It builds as PrimedGun's Quest version does (`quest\Build-Quest.ps1`,
+see [README.PrimedGun.md](README.PrimedGun.md)). The body has to be imported on a PC with ASTC textures
+(`MP_REMASTERED_TEXTURE_FORMAT=astc`) and copied to the app's `mods` folder; the helmet, sword, laser and cannon_fx
+art folders go in the app's user folder (`Android/data/org.primoidvr.quest/files`).
 
 ## Licence
 
