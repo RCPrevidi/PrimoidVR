@@ -8,13 +8,6 @@
 #include "Kyoto/Particles/CElementGen.hpp"
 #include "Kyoto/TToken.hpp"
 
-// Remastered's CEffectModule effect set, for the one-shot muzzle flashes. Start
-// (SetupForStart 0x6ab0d4, behaviour 0) stops the active effect's emission and moves it
-// to the fading list (SEffectSet::FadeActive 0x6a7f90), drops the oldest fading ones
-// until limit - 1 remain (LimitFading 0x6a8500), then creates a new effect. UpdateEffects
-// 0x6aa38c removes deletable effects; the module is finished when none remain.
-// SetupTransforms 0x6aaf4c (mode 1) gives each effect the orientation, translation and
-// scale.
 class CPortEffectSet {
 public:
   enum { kMaxEffects = 3 };
@@ -41,8 +34,6 @@ public:
     mHasActive = true;
   }
 
-  // Start behaviour 1: an active effect turns its emission back on and nothing is created;
-  // otherwise a new effect is added and the fading ones are kept.
   void StartOrResume(const TToken< CGenDescription >& desc) {
     if (mHasActive) {
       mEffects[mCount - 1]->SetParticleEmission(true);
@@ -55,7 +46,6 @@ public:
     mHasActive = true;
   }
 
-  // Stop behaviour 0 (Stop 0x6ab46c, FadeActive): the active effect stops emitting and fades.
   void FadeActive() {
     if (mHasActive) {
       mEffects[mCount - 1]->SetParticleEmission(false);
@@ -84,6 +74,7 @@ public:
   }
 
   bool IsFinished() const { return mCount == 0; }
+  int Count() const { return mCount; }
 
   void Clear() {
     while (mCount > 0) {
@@ -111,6 +102,6 @@ private:
   CPortEffectSet& operator=(const CPortEffectSet&);
 };
 
-#endif // TARGET_PC
+#endif
 
-#endif // _CPORTEFFECTSET
+#endif

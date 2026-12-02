@@ -18,7 +18,7 @@ class CGenDescription;
 class CFlyingPirateRagDoll;
 
 class CFlyingPirate : public CPatterned {
-  friend struct PortEntitySchema; // save-state field schema (platform/include/port_entity_schema.h)
+  friend struct PortEntitySchema;
   friend class CFlyingPirateRagDoll;
 
 public:
@@ -76,22 +76,21 @@ public:
   static uint GetNumProperties() { return skNumProperties; }
   bool IsAquaPirate() const { return x6a0_25_isAquaPirate; }
   float GetFloatingGravityConstant() const { return skFloatingGravityConstant; }
+#ifdef TARGET_PC
+  CFlyingPirateRagDoll* PortRagDoll() const { return x89c_ragDoll.get(); }
+#endif
 
-  // CEntity
   DECLARE_TYPES_MATCH_OR_ACCEPT;
   void AcceptScriptMsg(EScriptObjectMessage msg, TUniqueId uid, CStateManager& mgr) override;
 
-  // CActor
   void AddToRenderer(const CFrustumPlanes& frustum, const CStateManager& mgr) const override;
   void CalculateRenderBounds() override;
   void PreRender(CStateManager& mgr, const CFrustumPlanes& frustum) override;
 
-  // CAi
   CVector3f GetOrigin(const CStateManager& mgr, const CTeamAiRole& role,
                       const CVector3f& aimPos) const override;
   void Think(float dt, CStateManager& mgr) override;
 
-  // CPatterned
   void DoUserAnimEvent(CStateManager& mgr, const CInt32POINode& node, EUserEventType type,
                        float dt) override;
   float GetGravityConstant() const override;
@@ -105,7 +104,6 @@ public:
 
   void MassiveDeath(CStateManager& mgr) override;
 
-  // State functions
   void Attack(CStateManager& mgr, EStateMsg msg, float dt) override;
   void Bounce(CStateManager& mgr, EStateMsg msg, float dt) override;
   void Deactivate(CStateManager& mgr, EStateMsg msg, float dt) override;
@@ -126,7 +124,6 @@ public:
   void TurnAround(CStateManager& mgr, EStateMsg msg, float dt) override;
   void Walk(CStateManager& mgr, EStateMsg msg, float dt) override;
 
-  // State triggers
   bool AggressionCheck(CStateManager& mgr, float arg) override;
   bool AnimOver(CStateManager& mgr, float arg) override;
   bool Attacked(CStateManager& mgr, float arg) override;
@@ -236,4 +233,4 @@ CHECK_SIZEOF(CFlyingPirate, (VERSION >= VERSION_GM8P_00 ? 0x8b8 : 0x8A8))
 
 NESTED_CHECK_SIZEOF(CFlyingPirate, CFlyingPirateData, 0xF4)
 
-#endif // _CFLYINGPIRATE
+#endif

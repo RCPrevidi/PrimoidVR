@@ -15,6 +15,7 @@ const wgpu::Buffer& staging_buffer(size_t slot);
 struct RegisteredDrawType {
   DrawCallback draw = nullptr;
   void* userdata = nullptr;
+  bool replayPerEye = false;
 };
 
 struct RegisteredEncoderTaskType {
@@ -26,10 +27,9 @@ struct RegisteredEncoderTaskType {
 std::optional<RegisteredDrawType> find_runtime_draw_type(DrawTypeId id);
 std::optional<RegisteredEncoderTaskType> find_runtime_encoder_task_type(EncoderTaskId id);
 
-} // namespace aurora::gfx::detail
+}
 
 namespace aurora::gfx {
-// The 8-bit display EFB (g_frameBuffer), whichever target scene_render_target_layout() reports.
 RenderTargetLayout display_render_target_layout() noexcept;
 void initialize();
 void shutdown();
@@ -40,4 +40,4 @@ void after_submit() noexcept;
 void gpu_synchronize();
 void after_present() noexcept;
 float calculate_fps() noexcept;
-} // namespace aurora::gfx
+}

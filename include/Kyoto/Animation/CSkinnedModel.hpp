@@ -37,6 +37,9 @@ public:
 
   void CalculateDefault();
   int GetNumPoints() const { return x10_skinRules->GetNumPoints(); }
+#ifdef TARGET_PC
+  int PortNumNormals() const { return x10_skinRules->GetNumNormals(); }
+#endif
   const CVector3f* GetPositions() const;
   void Calculate(const CPoseAsTransforms&, const rstl::optional_object< CVertexMorphEffect >&,
                  const float*, float*);
@@ -94,4 +97,4 @@ public:
   float* GetAvgNormals() const { return x3c_avgNormals.get(); }
 };
 
-#endif // _CSKINNEDMODEL
+#endif

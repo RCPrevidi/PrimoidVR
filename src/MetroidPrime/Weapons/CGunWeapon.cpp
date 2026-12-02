@@ -40,15 +40,19 @@
 
 #ifdef TARGET_PC
 #include <dolphin/gx/GXExtra.h>
+#include <cstring>
 
 #include "Kyoto/Animation/CAnimCharacterSet.hpp"
 #include "Kyoto/CResFactory.hpp"
 #include "Kyoto/CSimplePool.hpp"
 
 #include "port_beam_colours.h"
+#include "port_cannon_repair.h"
 #include "port_dread_samus_mod.h"
 #include "port_echoes_suits_mod.h"
+#include "port_log.h"
 #include "port_model_variant.h"
+#include "port_room_geometry_handedness.h"
 #endif
 
 const char* const CGunWeapon::skMuzzleNames[10] = {
@@ -157,7 +161,6 @@ void CGunWeapon::LoadGunModels(CStateManager& mgr) {
     defaultAnim = 0;
   }
 #ifdef TARGET_PC
-  // Echoes' arm cannon (echoes-suits mod): the beam's ANCS with Echoes' gun and hologram.
   const CAssetId ancsId = PortEchoesSuits::GunAncs(x214_ancsId);
   x10_solidModelData = CAnimRes(ancsId, 0, x4_scale, defaultAnim, false);
   x60_holoModelData = CAnimRes(ancsId, 1, x4_scale, defaultAnim, false);
@@ -171,9 +174,6 @@ void CGunWeapon::LoadGunModels(CStateManager& mgr) {
   x10_solidModelData->SetSortThermal(true);
   x60_holoModelData->SetSortThermal(true);
 #ifdef TARGET_PC
-  // Remastered draws the gun in the thermal hot pass with a model of its own (MDL_ThermalHeatMask,
-  // kb material/c928a6c5.md), which the import writes as a look of the beam's character. Echoes'
-  // cannon has none.
   if (ancsId == x214_ancsId) {
     const CAssetId variant = PortModelVariant::Id(x214_ancsId, PortModelVariant::kThermalLook);
     if (gpResourceFactory->GetResourceTypeById(variant) == 'ANCS') {
@@ -183,8 +183,6 @@ void CGunWeapon::LoadGunModels(CStateManager& mgr) {
           rstl::pair< CAssetId, CAssetId >(info.GetModelId(), info.GetSkinRulesId()));
       x10_solidModelData->PortSetInfraHdrOnly();
     }
-    // In X-ray it draws the beam's X-ray model (9d82dc5e, Phazon's 998992d7; shaders ac620b1d,
-    // a6dc7b40), the X-ray character of its CHPR, imported as look 4 of the same ANCS.
     const CAssetId xray = PortModelVariant::Id(x214_ancsId, PortModelVariant::kXRayLook);
     if (gpResourceFactory->GetResourceTypeById(xray) == 'ANCS') {
       TToken< CAnimCharacterSet > look = gpSimplePool->GetObj(SObjectTag('ANCS', xray));
@@ -281,7 +279,6 @@ void CGunWeapon::Update(float dt, CStateManager& mgr) {
       LoadSuitArm(mgr);
     }
 #ifdef TARGET_PC
-    // The Dread cannon switched on or off (setting, mods reload): load the arm again.
     else if (xb0_suitArmModelData &&
              mPortDreadCannon !=
                  PortDreadSamus::ReplacesFirstPersonCannon(NWeaponTypes::get_current_suit(mgr))) {
@@ -355,7 +352,6 @@ void CGunWeapon::UpdateMuzzleFx(const float dt, const CVector3f& scale, const CV
 void CGunWeapon::UpdateMuzzleFx(const float dt, const CVector3f& scale,
                                 const CTransform4f& locator, const bool emitting) {
   if (x208_muzzleEffectIdx == 0 && PortRemasteredMuzzle()) {
-    // Muzzle generator 0 is replaced by mPortMuzzleFlash (PortUpdateMuzzleFlash).
     return;
   }
   CElementGen& generator = *x1a4_muzzleGenerators[x208_muzzleEffectIdx];
@@ -371,7 +367,6 @@ bool CGunWeapon::PortRemasteredMuzzle() const {
 }
 
 void CGunWeapon::PortStartMuzzleFlash() {
-  // CGunWeaponMP1::Fire 0xca2d3c: Phazon keeps no fading flash, the others keep two.
   mPortMuzzleFlash.Start(x16c_muzzleEffects[0], x200_beamId == CPlayerState::kBI_Phazon ? 1 : 3);
 }
 
@@ -391,8 +386,6 @@ CElementGen* CGunWeapon::GetChargeMuzzleFx() const {
 void CGunWeapon::DrawMuzzleFx(const CStateManager& mgr) const {
 #ifdef TARGET_PC
   if (PortRemasteredMuzzle()) {
-    // CGunWeaponMP1::DrawMuzzleFx 0xca1fd0: the normal-shot module, or the charge
-    // generator; no X-ray subtract blend.
     if (x208_muzzleEffectIdx == 0) {
       mPortMuzzleFlash.Render();
     } else if (!x1a4_muzzleGenerators[1].null()) {
@@ -416,8 +409,6 @@ void CGunWeapon::DrawMuzzleFx(const CStateManager& mgr) const {
 void CGunWeapon::ActivateCharge(bool enable, bool resetEffect) {
 #ifdef TARGET_PC
   if (PortRemasteredMuzzle()) {
-    // CGunWeaponMP1::ActivateCharge 0xca1498: only the charge generator is stopped and
-    // rebuilt, and only on enable; resetEffect is unused (the normal flash is a module).
     if (x208_muzzleEffectIdx != 0) {
       x1a4_muzzleGenerators[1]->SetParticleEmission(false);
     }
@@ -437,13 +428,162 @@ void CGunWeapon::ActivateCharge(bool enable, bool resetEffect) {
 }
 
 #ifdef TARGET_PC
-// The model CModelData::Render draws for the current visor.
 static const CModel* PortRenderedModel(const CModelData& data, const CStateManager& mgr) {
   const CModelData::EWhichModel which = CModelData::GetRenderingModel(mgr);
   if (data.HasAnimation()) {
     return *data.PickAnimatedModel(which).GetModel();
   }
   return data.HasNormalModel() ? *data.PickStaticModel(which) : nullptr;
+}
+
+static float PortBigFloat(const uchar* at) {
+  uint32_t bits = (uint32_t(at[0]) << 24) | (uint32_t(at[1]) << 16) | (uint32_t(at[2]) << 8) | uint32_t(at[3]);
+  float value;
+  std::memcpy(&value, &bits, sizeof(value));
+  return value;
+}
+
+static bool sPortBodyCutOn = false;
+static CVector3f sPortBodyCutNormal(0.f, 0.f, 1.f);
+static float sPortBodyCutD = 0.f;
+
+static void PortFeedSplashPoints(CRainSplashGenerator& gen, const CModel& model, const CTransform4f& drawXf) {
+  static const CModel* sLogged = nullptr;
+  const auto skip = [&](const char* why) {
+    if (sLogged != &model) {
+      sLogged = &model;
+      PortLog::Write("[vr] rain splashes on the cannon: no points from its model (%s)\n", why);
+    }
+  };
+  const CCubeModel* cube = model.GetCubeModel();
+  if (cube == nullptr) {
+    return skip("no cube model");
+  }
+  const CCubeModel::ModelInstance& inst = cube->GetModelInstance();
+  const uint vertexBytes = inst.GetVertexSize();
+  const uchar* src = static_cast< const uchar* >(inst.GetVertexPointer());
+  if (src == nullptr || vertexBytes < 12) {
+    return skip("no positions");
+  }
+  static const CModel* sDecoded = nullptr;
+  static std::vector< CVector3f > sPositions;
+  static std::vector< CVector3f > sNormals;
+  static const CModel* sRejected = nullptr;
+  static const uchar* sRejectedSrc = nullptr;
+  int count = static_cast< int >(vertexBytes / 12);
+  if (sDecoded != &model) {
+    if (sRejected == &model && sRejectedSrc == src) {
+      return;
+    }
+    const uchar* const firstSrc = src;
+    sPositions.resize(size_t(count));
+    for (int i = 0; i < count; ++i, src += 12) {
+      const CVector3f p(PortBigFloat(src), PortBigFloat(src + 4), PortBigFloat(src + 8));
+      if (!(std::fabs(p.GetX()) < 100.f && std::fabs(p.GetY()) < 100.f && std::fabs(p.GetZ()) < 100.f)) {
+        sDecoded = nullptr;
+        sRejected = &model;
+        sRejectedSrc = firstSrc;
+        return skip("positions out of range");
+      }
+      sPositions[size_t(i)] = p;
+    }
+    while (count > 1 && uint(count) * 12u + 32u > vertexBytes && sPositions[size_t(count - 1)].GetX() == 0.f &&
+           sPositions[size_t(count - 1)].GetY() == 0.f && sPositions[size_t(count - 1)].GetZ() == 0.f) {
+      --count;
+    }
+    sPositions.resize(size_t(count));
+    sNormals.assign(size_t(count), CVector3f::Up());
+    const uchar* nsrc = static_cast< const uchar* >(inst.GetNormalPointer());
+    const uint normalBytes = inst.GetNormalSize();
+    const auto fits = [&](uint each) { return normalBytes >= uint(count) * each && normalBytes - uint(count) * each < 32u; };
+    const uint stride = nsrc == nullptr ? 0u : fits(12u) ? 12u : fits(36u) ? 36u : 0u;
+    for (int i = 0; stride != 0 && i < count; ++i, nsrc += stride) {
+      sNormals[size_t(i)] = CVector3f(PortBigFloat(nsrc), PortBigFloat(nsrc + 4), PortBigFloat(nsrc + 8));
+    }
+    sDecoded = &model;
+    PortLog::Write("[vr] rain splashes on the cannon: %d points from its model, normals %s\n", count,
+                  stride == 0 ? "all up" : stride == 12 ? "12-byte" : "first of 36-byte");
+  }
+  count = static_cast< int >(sPositions.size());
+  if (!gen.PortWantsPoints()) {
+    return;
+  }
+  static std::vector< CVector3f > sWorldNormals;
+  sWorldNormals.resize(size_t(count));
+  for (int i = 0; i < count; ++i) {
+    const CVector3f n = drawXf.Rotate(sNormals[size_t(i)]);
+    const float length = n.Magnitude();
+    sWorldNormals[size_t(i)] = length > 1e-6f ? n * (1.f / length) : CVector3f(CVector3f::Up());
+    if (sPortBodyCutOn &&
+        CVector3f::Dot(sPortBodyCutNormal, drawXf * sPositions[size_t(i)]) < sPortBodyCutD) {
+      sWorldNormals[size_t(i)] = CVector3f(0.f, 0.f, -1.f);
+    }
+  }
+  gen.GeneratePoints(sPositions.data(), sWorldNormals.data(), count);
+}
+
+static void PortSetWorldClipPlane(const CVector3f& normal, float d);
+
+static bool sPortHologramTransition = false;
+
+void CGunWeapon::PortSetBodyCut(bool on, const CVector3f& normal, float d) {
+  sPortBodyCutOn = on;
+  sPortBodyCutNormal = normal;
+  sPortBodyCutD = d;
+}
+
+static bool sPortBodyHideCannon = false;
+void CGunWeapon::PortSetBodyCannonHidden(bool hidden) { sPortBodyHideCannon = hidden; }
+static bool PortBodyCannonHidden() { return sPortBodyCutOn && sPortBodyHideCannon; }
+
+static CTransform4f sPortCannonAlign = CTransform4f::Identity();
+void CGunWeapon::PortSetCannonAlign(const CTransform4f& align) { sPortCannonAlign = align; }
+
+namespace {
+struct PortBodyCutScope {
+  bool set;
+  PortBodyCutScope() : set(sPortBodyCutOn && !sPortHologramTransition) {
+    if (set) {
+      PortSetWorldClipPlane(sPortBodyCutNormal, sPortBodyCutD);
+    }
+  }
+  ~PortBodyCutScope() {
+    if (set) {
+      GXSetClipPlane(GX_FALSE, NULL);
+    }
+  }
+};
+}
+
+bool gPortVrCannonMirror = true;
+float gPortVrCannonMeshRoll = 0.f;
+float gPortVrRecoilScale = 0.5f;
+static bool PortMirrorGunHalves(const CModelData& data, const CStateManager& mgr) {
+  if (sPortHologramTransition || !PortVr::VrImmersive() || !gPortVrCannonMirror)
+    return false;
+  const CModel* model = PortRenderedModel(data, mgr);
+  if (model == nullptr || model->GetCubeModel() == nullptr)
+    return false;
+  return !(model->GetCubeModel()->PortAssetId() == PortCannonRepair::kModel &&
+           PortCannonRepair::CannonRepaired());
+}
+
+template < class Render >
+static void PortRenderGunHalves(const bool mirror, const CTransform4f& xf, Render&& render) {
+  if (!mirror) {
+    render(xf);
+    return;
+  }
+  const CVector3f axis = xf.GetColumn(kDX).AsNormalized();
+  const float d = CVector3f::Dot(axis, xf.GetTranslation());
+  PortSetWorldClipPlane(-axis, -d);
+  render(xf);
+  {
+    const PortRoomGeometryHandedness::CullScope cull(true);
+    PortSetWorldClipPlane(axis, d);
+    render(xf * CTransform4f::Scale(-1.f, 1.f, 1.f));
+  }
+  GXSetClipPlane(GX_FALSE, NULL);
 }
 
 #endif
@@ -455,7 +595,7 @@ void CGunWeapon::Draw(const bool drawSuitArm, const CStateManager& mgr, const CT
   CTransform4f armXf =
       xf * x10_solidModelData->GetScaledLocatorTransform(rstl::string_l(skElbowLocator));
 #ifdef TARGET_PC
-  const CTransform4f cannonXf = mPortDreadCannon ? PortDreadCannonXf(xf) : xf;
+  const CTransform4f cannonXf = mPortDreadCannon ? PortDreadCannonMeshXf(xf) : xf;
 #endif
 
   if (x1bc_rainSplashGenerator && x1bc_rainSplashGenerator->IsRaining()) {
@@ -463,13 +603,10 @@ void CGunWeapon::Draw(const bool drawSuitArm, const CStateManager& mgr, const CT
   }
 
   if (mgr.GetThermalDrawFlag() == kTD_Hot && x200_beamId != CPlayerState::kBI_Ice) {
-    /* Hot Draw */
     float a = flags.GetColorRef().GetAlpha();
     const CColor mulColor(a, a, a, a);
     CColor addColor(static_cast< uchar >(0x40), 0x40, 0x40, 0x40);
 #ifdef TARGET_PC
-    // Remastered's CGunWeaponMP1::Draw (0xca271c) draws the hot gun and arm with
-    // SModelThermalParams::DefaultOverride (0xfa738c) of a = the flags' alpha, b = 64/255.
     CCubeModel::PortSetThermalOverride(a, 0.2509804f);
 #endif
     if (x218_29_drawHologram) {
@@ -477,18 +614,23 @@ void CGunWeapon::Draw(const bool drawSuitArm, const CStateManager& mgr, const CT
     }
 #ifdef TARGET_PC
     else if (mPortDreadCannon) {
-      CModelFlags useFlags(CModelFlags::kT_Opaque, 1.0f);
-      xb0_suitArmModelData->RenderThermal(cannonXf, mulColor, addColor, useFlags);
+      if (!PortBodyCannonHidden()) {
+        CModelFlags useFlags(CModelFlags::kT_Opaque, 1.0f);
+        const PortBodyCutScope cut;
+        xb0_suitArmModelData->RenderThermal(cannonXf, mulColor, addColor, useFlags);
+      }
     }
 #endif
     else {
       CModelFlags useFlags(CModelFlags::kT_Opaque, 1.0f);
 #ifdef TARGET_PC
       CCubeModel::PortApplyGunHeat(true);
-#endif
-      x10_solidModelData->RenderThermal(xf, mulColor, addColor, useFlags);
-#ifdef TARGET_PC
+      PortRenderGunHalves(PortMirrorGunHalves(*x10_solidModelData, mgr), xf, [&](const CTransform4f& t) {
+        x10_solidModelData->RenderThermal(t, mulColor, addColor, useFlags);
+      });
       CCubeModel::PortApplyGunHeat(false);
+#else
+      x10_solidModelData->RenderThermal(xf, mulColor, addColor, useFlags);
 #endif
     }
 
@@ -504,28 +646,23 @@ void CGunWeapon::Draw(const bool drawSuitArm, const CStateManager& mgr, const CT
     CCubeModel::PortClearThermalOverride();
 #endif
   } else {
-    /* Cold Draw */
 #ifdef TARGET_PC
-    // Remastered's CGunWeaponMP1::Draw (0xca22c0) has no hologram in X-ray: outside a beam
-    // change it renders the solid gun for the visor, so its X-ray model, with the static
-    // Normal().SetWriteZBufferBeforeRender(true, true) (0x4b23af4; kF_DrawNormal is the depth
-    // prepass) and no beam glow. HDR scene only; retail X-ray keeps the hologram.
     if (CCubeMaterial::sPortSceneHdr && !x218_29_drawHologram && !mPortDreadCannon &&
         mgr.GetPlayerState()->GetCurrentVisor() == CPlayerState::kPV_XRay) {
-      x10_solidModelData->Render(
-          mgr, xf, lights,
-          CModelFlags(CModelFlags::kT_Opaque, 0,
-                      static_cast< CModelFlags::EFlags >(CModelFlags::kF_DepthCompare |
-                                                         CModelFlags::kF_DepthUpdate |
-                                                         CModelFlags::kF_DrawNormal),
-                      CColor::White()));
+      PortRenderGunHalves(PortMirrorGunHalves(*x10_solidModelData, mgr), xf, [&](const CTransform4f& t) {
+        x10_solidModelData->Render(
+            mgr, t, lights,
+            CModelFlags(CModelFlags::kT_Opaque, 0,
+                        static_cast< CModelFlags::EFlags >(CModelFlags::kF_DepthCompare |
+                                                           CModelFlags::kF_DepthUpdate |
+                                                           CModelFlags::kF_DrawNormal),
+                        CColor::White()));
+      });
     } else
 #endif
     if (mgr.GetPlayerState()->GetCurrentVisor() != CPlayerState::kPV_XRay &&
         !x218_29_drawHologram) {
 #ifdef TARGET_PC
-      // The picked beam colour (port_beam_colours.h) on the gun's glow, never its body: the
-      // surfaces whose textures change with the beam, and Remastered's PBR glow term.
       const CModelData& gunData = mPortDreadCannon ? *xb0_suitArmModelData : *x10_solidModelData;
       const CModel* gunModel = PortRenderedModel(gunData, mgr);
       const bool tint = gunModel != nullptr && mgr.GetThermalDrawFlag() == kTD_Bypass;
@@ -534,10 +671,14 @@ void CGunWeapon::Draw(const bool drawSuitArm, const CStateManager& mgr, const CT
                                     gunModel->PortBeamGlowMask());
       }
       if (mPortDreadCannon) {
-        // The cannon is drawn whether or not the suit arm is: it is the gun model too.
-        xb0_suitArmModelData->Render(mgr, cannonXf, lights, flags.UseShaderSet(x20c_shaderIdx));
+        if (!PortBodyCannonHidden()) {
+          const PortBodyCutScope cut;
+          xb0_suitArmModelData->Render(mgr, cannonXf, lights, flags.UseShaderSet(x20c_shaderIdx));
+        }
       } else {
-        x10_solidModelData->Render(mgr, xf, lights, flags.UseShaderSet(x20c_shaderIdx));
+        PortRenderGunHalves(PortMirrorGunHalves(*x10_solidModelData, mgr), xf, [&](const CTransform4f& t) {
+          x10_solidModelData->Render(mgr, t, lights, flags.UseShaderSet(x20c_shaderIdx));
+        });
       }
       if (tint) {
         CCubeModel::PortSetBeamGlow(nullptr, -1, 0);
@@ -561,22 +702,35 @@ void CGunWeapon::Draw(const bool drawSuitArm, const CStateManager& mgr, const CT
 
   if (x1bc_rainSplashGenerator && x1bc_rainSplashGenerator->IsRaining()) {
     CSkinnedModel::ClearPointGeneratorFunc();
+#ifdef TARGET_PC
+    if (!(mPortDreadCannon && PortBodyCannonHidden())) {
+      if (const CModel* drawn =
+              PortRenderedModel(mPortDreadCannon ? *xb0_suitArmModelData : *x10_solidModelData, mgr)) {
+        PortFeedSplashPoints(*x1bc_rainSplashGenerator, *drawn, cannonXf);
+      }
+      x1bc_rainSplashGenerator->Draw(cannonXf);
+    }
+#else
     x1bc_rainSplashGenerator->Draw(xf);
+#endif
   }
 }
 
 #ifdef TARGET_PC
 void CGunWeapon::PortDrawDepth(const bool drawSuitArm, const CStateManager& mgr,
                                const CTransform4f& xf) const {
-  // Draw's cold path without the rain splashes, which a second skinning would emit again.
   if (!x218_26_loaded || x218_29_drawHologram)
     return;
   const CModelFlags flags = CModelFlags::Normal().UseShaderSet(x20c_shaderIdx);
   if (mPortDreadCannon) {
-    xb0_suitArmModelData->Render(mgr, PortDreadCannonXf(xf), nullptr, flags);
+    if (!PortBodyCannonHidden()) {
+      xb0_suitArmModelData->Render(mgr, PortDreadCannonMeshXf(xf), nullptr, flags);
+    }
     return;
   }
-  x10_solidModelData->Render(mgr, xf, nullptr, flags);
+  PortRenderGunHalves(PortMirrorGunHalves(*x10_solidModelData, mgr), xf, [&](const CTransform4f& t) {
+    x10_solidModelData->Render(mgr, t, nullptr, flags);
+  });
   if (drawSuitArm && xb0_suitArmModelData) {
     xb0_suitArmModelData->Render(
         mgr, xf * x10_solidModelData->GetScaledLocatorTransform(rstl::string_l(skElbowLocator)),
@@ -591,11 +745,12 @@ void CGunWeapon::DrawHologram(const CStateManager& mgr, const CTransform4f& xf,
     return;
 
 #ifdef TARGET_PC
-  // The hologram (a beam change, the X-ray visor) is the retail gun's own model: the Dread cannon
-  // stands in for it, unlit like the hologram.
   if (mPortDreadCannon) {
-    xb0_suitArmModelData->Render(mgr, PortDreadCannonXf(xf), nullptr,
-                                 flags.UseShaderSet(x20c_shaderIdx));
+    if (!PortBodyCannonHidden()) {
+      const PortBodyCutScope cut;
+      xb0_suitArmModelData->Render(mgr, PortDreadCannonMeshXf(xf), nullptr,
+                                   flags.UseShaderSet(x20c_shaderIdx));
+    }
     return;
   }
 #endif
@@ -618,10 +773,13 @@ void CGunWeapon::DrawHologram(const CStateManager& mgr, const CTransform4f& xf,
 }
 
 #ifdef TARGET_PC
-// The Dread cannon's model has its muzzle at the origin and its barrel up +Y, the gun's axes. It
-// sits on the gun's live LBEAM locator, less PortDreadMuzzleShift, so it follows the recoil too.
-// Seen from behind, its wide back end hides the beam lights on its sides, so it is rolled 30
-// degrees about the barrel to turn its left light toward the camera.
+CAABox CGunWeapon::PortDrawnCannonBounds() const {
+  if (mPortDreadCannon && xb0_suitArmModelData && x10_solidModelData) {
+    return xb0_suitArmModelData->GetBounds(PortDreadCannonXf(CTransform4f::Identity()));
+  }
+  return GetBounds();
+}
+
 CTransform4f CGunWeapon::PortDreadCannonXf(const CTransform4f& xf) const {
   const CVector3f muzzle =
       x10_solidModelData->GetScaledLocatorTransform(rstl::string_l(skMuzzleLocator))
@@ -630,10 +788,35 @@ CTransform4f CGunWeapon::PortDreadCannonXf(const CTransform4f& xf) const {
          CTransform4f::RotateY(CRelAngle::FromDegrees(30.f));
 }
 
-// The Plasma Beam's animations push LBEAM out along the barrel (+Y) past its bind pose, 0.204
-// model units at rest, for its longer gun; the Dread cannon has no such barrel. The shift takes
-// out what lies beyond the bind pose, so the cannon stays where the other beams hold it and keeps
-// only the recoil behind it. CPlayerGun moves its muzzle (shots, muzzle effects) by the same amount.
+bool CGunWeapon::PortDreadCannonFrame(const CTransform4f& xf, CTransform4f& out) const {
+  if (!mPortDreadCannon || !x218_26_loaded || !xb0_suitArmModelData || !x10_solidModelData) {
+    return false;
+  }
+  const CVector3f scale(xb0_suitArmModelData->GetScale());
+  out = PortDreadCannonDrawXf(xf) * CTransform4f::Scale(scale.GetX(), scale.GetY(), scale.GetZ());
+  return true;
+}
+
+CTransform4f CGunWeapon::PortDreadCannonMeshXf(const CTransform4f& xf) const {
+  const CTransform4f draw = PortDreadCannonDrawXf(xf);
+  if (!sPortBodyCutOn || !xb0_suitArmModelData) {
+    return draw;
+  }
+  const CVector3f s(xb0_suitArmModelData->GetScale());
+  CTransform4f align = sPortCannonAlign;
+  const CVector3f t = align.GetTranslation();
+  align.SetTranslation(CVector3f(t.GetX() * s.GetX(), t.GetY() * s.GetY(), t.GetZ() * s.GetZ()));
+  return draw * align;
+}
+
+CTransform4f CGunWeapon::PortDreadCannonDrawXf(const CTransform4f& xf) const {
+  const CTransform4f logic = PortDreadCannonXf(xf);
+  if (gPortVrCannonMeshRoll == 0.f) {
+    return logic;
+  }
+  return logic * CTransform4f::RotateY(CRelAngle::FromDegrees(gPortVrCannonMeshRoll));
+}
+
 CVector3f CGunWeapon::PortDreadMuzzleShift() const {
   if (!mPortDreadCannon || !x10_solidModelData || !x10_solidModelData->HasAnimation())
     return CVector3f::Zero();
@@ -643,11 +826,12 @@ CVector3f CGunWeapon::PortDreadMuzzleShift() const {
   const float scaleY = x10_solidModelData->GetScale().GetY();
   const float live = anim.GetLocatorTransform(lbeam, nullptr).GetTranslation().GetY();
   const float bind = layout.GetReferenceStanceOffset(lbeam).GetY();
-  return live > bind ? CVector3f(0.f, (bind - live) * scaleY, 0.f) : CVector3f::Zero();
+  if (live > bind) {
+    return CVector3f(0.f, (bind - live) * scaleY, 0.f);
+  }
+  return CVector3f(0.f, (bind - live) * scaleY * (1.f - gPortVrRecoilScale), 0.f);
 }
 
-// Keeps points with dot(normal, p) >= d (world space) on every draw until turned off. The
-// plane goes to the shaders in GX view space, against the current view matrix.
 static void PortSetWorldClipPlane(const CVector3f& normal, const float d) {
   const CTransform4f& view = CGraphics::GetViewMatrix();
   const float cx = CVector3f::Dot(view.GetColumn(kDX), normal);
@@ -657,9 +841,6 @@ static void PortSetWorldClipPlane(const CVector3f& normal, const float d) {
   GXSetClipPlane(GX_TRUE, plane);
 }
 
-// Remastered CGunWeaponMP1::DrawHologramTransition 0xca2b40 + DrawUpperArmForTransition
-// 0xca2a3c: the solid gun below the plane through `point`, the hologram above it, a hard cut,
-// then the upper arm at the elbow locator (not gated on the suit arm being drawn).
 void CGunWeapon::PortDrawHologramTransition(const CStateManager& mgr, const CTransform4f& xf,
                                             const CVector3f& normal, const CVector3f& point,
                                             const CModelFlags& flags,
@@ -669,25 +850,23 @@ void CGunWeapon::PortDrawHologramTransition(const CStateManager& mgr, const CTra
 
   const float d = CVector3f::Dot(point, normal);
   PortSetWorldClipPlane(-normal, -d);
+  sPortHologramTransition = true;
   Draw(false, mgr, xf, flags, lights);
+  sPortHologramTransition = false;
   PortSetWorldClipPlane(normal, d);
   DrawHologram(mgr, xf, CModelFlags::Normal());
   GXSetClipPlane(GX_FALSE, NULL);
 
-  // The Dread cannon (mPortDreadCannon) went with the solid gun, below the plane.
   if (!xb0_suitArmModelData || mPortDreadCannon)
     return;
   const CTransform4f armXf =
       xf * x10_solidModelData->GetScaledLocatorTransform(rstl::string_l(skElbowLocator));
-  // Remastered's DrawUpperArmForTransition (0xca2a3c) renders the arm for the visor at the elbow
-  // in every case, no Ice exception: in thermal that is the heat model's DefaultOverride command,
-  // which CModelData::Render picks in the HDR scene.
   if (mgr.GetThermalDrawFlag() == kTD_Hot && x200_beamId != CPlayerState::kBI_Ice &&
       !CCubeMaterial::sPortSceneHdr) {
     const float a = flags.GetColorRef().GetAlpha();
     CModelFlags useFlags(CModelFlags::kT_Opaque, 1.0f);
 #ifdef TARGET_PC
-    CCubeModel::PortSetThermalOverride(a, 0.2509804f); // as Draw's
+    CCubeModel::PortSetThermalOverride(a, 0.2509804f);
 #endif
     xb0_suitArmModelData->RenderThermal(xf, CColor(a, a, a, a),
                                         CColor(static_cast< uchar >(0x40), 0x40, 0x40, 0x40),
@@ -725,9 +904,6 @@ void CGunWeapon::SpawnProjectile(const TToken< CWeaponDescription >& weapon, con
 
   const uint projectileAttribs = attribs | particleChargeAttribs;
 #ifdef TARGET_PC
-  // Remastered sizes a charged shot's effects from a per-beam floor up to 1.85 at full charge
-  // (Phazon always 1; CalculateWeaponFXScale, kb func/CGunWeaponMP1-fire-charged), when the
-  // projectile's particles are Remastered's. Damage keeps retail's factor.
   if (chargeState != CPlayerState::kCS_Normal && weapon.IsLoaded()) {
     const CWeaponDescription* desc = const_cast< TToken< CWeaponDescription >& >(weapon).GetT();
     if (desc->x34_APSM && (*desc->x34_APSM)->xPortIrnd) {
@@ -739,6 +915,34 @@ void CGunWeapon::SpawnProjectile(const TToken< CWeaponDescription >& weapon, con
       scale = factor * CVector3f(1.f, 1.f, 1.f);
     }
   }
+  const float sizeFactor = chargeState == CPlayerState::kCS_Normal ? 1.f
+                           : mPortShotOverride                    ? mPortShotSize
+                                                                  : mPortTwoHandFactor;
+  const float damageFactor = chargeState == CPlayerState::kCS_Normal ? 1.f
+                             : mPortShotOverride                    ? mPortShotDamage
+                                                                    : mPortTwoHandFactor;
+  const float twoHand = sizeFactor > damageFactor ? sizeFactor : damageFactor;
+  if (sizeFactor != 1.f || damageFactor != 1.f ||
+      (chargeState != CPlayerState::kCS_Normal && mPortShotKnock > 0.f)) {
+    static const float kTwoHandMinRadius = 1.f;
+    const float damage = dInfo.GetDamage() * damageFactor;
+    const float radius =
+        (dInfo.GetRadius() > kTwoHandMinRadius ? dInfo.GetRadius() : kTwoHandMinRadius) * sizeFactor;
+    const float radiusDamage = dInfo.GetRadiusDamage() * damageFactor > damage * 0.5f
+                                   ? dInfo.GetRadiusDamage() * damageFactor
+                                   : damage * 0.5f;
+    const float knockFactor = mPortShotKnock > 0.f ? mPortShotKnock : damageFactor;
+    CDamageInfo boosted(dInfo.GetWeaponMode(), damage, radius,
+                        dInfo.GetKnockBackPower() * knockFactor);
+    boosted.SetRadiusDamage(radiusDamage);
+    PortLog::Write("[vr] scaled charged shot: beam %d, charge %.2f, damage %.1f -> %.1f, radius "
+                   "%.2f -> %.2f, radius damage %.1f -> %.1f, size %.2f -> %.2f\n",
+                   int(x200_beamId), chargeFactor1, dInfo.GetDamage(), damage, dInfo.GetRadius(),
+                   radius, dInfo.GetRadiusDamage(), radiusDamage, scale.GetX(),
+                   scale.GetX() * sizeFactor);
+    dInfo = boosted;
+    scale = scale * sizeFactor;
+  }
 #endif
   CEnergyProjectile* proj = rs_new CEnergyProjectile(
       true, weapon, x1c0_weaponType, xf, x1c8_playerMaterial, dInfo, mgr.AllocateUniqueId(),
@@ -746,12 +950,14 @@ void CGunWeapon::SpawnProjectile(const TToken< CWeaponDescription >& weapon, con
       rstl::optional_object_null(), CSfxManager::kInternalInvalidSfxId, false);
   if (proj) {
 #ifdef TARGET_PC
-    // CGunWeaponMP1::Fire (0xca2d3c) applies GetProjectileRicochetCountOverride; only
-    // CPlasmaBeamMP1 (0xd6a3c0) has one, 1.
     if (x1c0_weaponType == kWT_Plasma) {
       proj->PortSetRemainingRicochetCount(1);
     }
     proj->Projectile().PortSetBeamTint(x200_beamId);
+    proj->PortSetTwoHandFactor(twoHand);
+    proj->PortSetImpactScale(sizeFactor);
+    proj->PortSetFullImpact(mPortShotOverride);
+    proj->PortSetMeleeImpact(mPortShotMelee);
 #endif
     mgr.AddObject(proj);
     proj->Think(dt, mgr);
@@ -818,6 +1024,10 @@ void CGunWeapon::Fire(const bool underwater, const float dt,
 #ifdef TARGET_PC
   else if (PortRemasteredMuzzle()) {
     PortStartMuzzleFlash();
+  }
+  if (chargeState == CPlayerState::kCS_Normal && mPortShotRumble > 0.f && PortVr::VrImmersive()) {
+    mgr.GetRumbleManager()->PortRumble(mgr, ERumbleFxId(9), mPortShotRumble, kRP_One,
+                                       CRumbleManager::kPRS_ArmCannon);
   }
 #endif
 
@@ -916,6 +1126,28 @@ void CGunWeapon::Unload(CStateManager& mgr) {
 }
 
 bool CGunWeapon::IsLoaded() const { return x218_26_loaded; }
+
+#ifdef TARGET_PC
+unsigned CGunWeapon::PortLoadState() const {
+  unsigned s = unsigned(x210_loadFlags) & 0xff;
+  if (x104_gunCharacter.IsLocked()) s |= 0x100;
+  if (x104_gunCharacter.IsLocked() && x104_gunCharacter.IsLoaded()) s |= 0x200;
+  if (NWeaponTypes::are_tokens_ready(x12c_deps)) s |= 0x400;
+  if (x10_solidModelData) {
+    s |= 0x800;
+    if (const_cast< CModelData& >(*x10_solidModelData).PickAnimatedModel(CModelData::kWM_Normal).GetModel()->IsLoaded(
+            x20c_shaderIdx)) {
+      s |= 0x1000;
+    }
+  }
+  if (xb0_suitArmModelData) {
+    s |= 0x2000;
+    if (xb0_suitArmModelData->IsLoaded(mPortDreadCannon ? x20c_shaderIdx : 0)) s |= 0x4000;
+  }
+  if (x218_28_suitArmLocked) s |= 0x8000;
+  return s;
+}
+#endif
 
 void CGunWeapon::AllocResPools(CPlayerState::EBeamId beam) {
   const CTweakGunRes::ResIdVec& wPair = gpTweakGunRes->GetBeamResIdVec(beam);
@@ -1058,7 +1290,7 @@ void CGunWeapon::AsyncLoadSuitArm(CStateManager& mgr) {
   int suit = NWeaponTypes::get_current_suit(mgr);
   xb0_suitArmModelData = rstl::optional_object_null();
 #ifdef TARGET_PC
-  mPortDreadCannon = false;  // the retail gun until LoadSuitArm has the new arm
+  mPortDreadCannon = false;
 #endif
   x13c_armCharacter = gpSimplePool->GetObj(skSuitArmNames[suit]);
   x13c_armCharacter.Lock();
@@ -1081,17 +1313,12 @@ void CGunWeapon::LoadSuitArm(CStateManager& mgr) {
 #endif
   xb0_suitArmModelData->SetSortThermal(true);
 #ifdef TARGET_PC
-  // Remastered draws the arm in the thermal hot pass with <Suit>Arm_Thermal (shader 1826e69d,
-  // c928a6c5's static twin; the Power arm's is plain PBR, drawn with the thermal override),
-  // which the import writes as a look of the retail arm. The Fusion arms have none.
   if (!mPortDreadCannon) {
     const CAssetId variant = PortModelVariant::Id(armId, PortModelVariant::kThermalLook);
     if (gpResourceFactory->GetResourceTypeById(variant) == 'CMDL') {
       xb0_suitArmModelData->SetInfraModel(rstl::pair< CAssetId, CAssetId >(variant, 0));
       xb0_suitArmModelData->PortSetInfraHdrOnly();
     }
-    // In X-ray it draws <Suit>Arm_XRay (the +0x2a8 slot; shader f88778c9, the Power arm's
-    // 24703d2a plain PBR) with the caller's flags, imported as look 4 of the retail arm.
     const CAssetId xray = PortModelVariant::Id(armId, PortModelVariant::kXRayLook);
     if (gpResourceFactory->GetResourceTypeById(xray) == 'CMDL') {
       xb0_suitArmModelData->SetXRayModel(rstl::pair< CAssetId, CAssetId >(xray, 0));
@@ -1117,7 +1344,6 @@ void CGunWeapon::EnableFrozenEffect(EFrozenFxType type) {
     x1b8_frozenGenerator = rs_new CElementGen(x188_frozenEffects[1]);
     x1b8_frozenGenerator->SetGlobalScale(x4_scale);
 #ifdef TARGET_PC
-    // Ice on the gun, not the beam: untinted inside the gun effects' beam colour.
     x1b8_frozenGenerator->PortSetBeamTint(PortBeamColours::kNoTint);
 #endif
     break;
@@ -1127,7 +1353,6 @@ void CGunWeapon::EnableFrozenEffect(EFrozenFxType type) {
     x1b8_frozenGenerator = rs_new CElementGen(x188_frozenEffects[0]);
     x1b8_frozenGenerator->SetGlobalScale(x4_scale);
 #ifdef TARGET_PC
-    // Ice on the gun, not the beam: untinted inside the gun effects' beam colour.
     x1b8_frozenGenerator->PortSetBeamTint(PortBeamColours::kNoTint);
 #endif
     break;
@@ -1138,7 +1363,6 @@ void CGunWeapon::EnableFrozenEffect(EFrozenFxType type) {
 }
 
 void DrawClipCube(const CAABox& aabb) {
-  // Render AABB as completely transparent object, only modifying Z-buffer
   const CColor color(1.f, 1.f, 1.f, 0.f);
   gpRender->SetBlendMode_AlphaBlended();
   CGraphics::SetCullMode(kCM_None);

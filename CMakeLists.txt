@@ -407,6 +407,8 @@ set(MP_PORT_SOURCES
     platform/port_freecam.cpp
     platform/port_third_person.cpp
     platform/port_third_person_body.cpp
+    platform/port_cannon_anim.cpp
+    platform/port_vr_helmet.cpp
     platform/port_world_holders.cpp
     platform/port_photo.cpp
     platform/port_radial.cpp
@@ -514,6 +516,8 @@ set(MP_PORT_SOURCES
     platform/port_dread_bsmat.cpp
     platform/port_dread_bctex.cpp
     platform/port_dread_reskin.cpp
+    platform/port_dread_skin_fix.cpp
+    platform/port_samus_hand.cpp
     platform/port_dread_material.cpp
     platform/port_remastered_jpeg.cpp
     platform/port_gallery.cpp
@@ -1901,7 +1905,7 @@ if(MP_BUILD_TESTS)
     mp_port_test(port_dread_samus_tests
         SOURCES tests/port_dread_samus.cpp platform/port_dread_samus.cpp platform/port_dread_material.cpp
             platform/port_dread_bctex.cpp platform/port_dread_bsmat.cpp platform/port_dread_bcmdl.cpp
-            platform/port_dread_pkg.cpp platform/port_dread_reskin.cpp
+            platform/port_dread_pkg.cpp platform/port_dread_reskin.cpp platform/port_dread_skin_fix.cpp
             platform/port_remastered_tegra_swizzle.cpp platform/port_remastered_bcdec.cpp
             platform/port_remastered_cmdl.cpp platform/port_ball_looks.cpp
         INCLUDES platform platform/include

@@ -39,7 +39,6 @@
 #include <sys/system_properties.h>
 #endif
 #if !defined(_WIN32)
-// The Quest, Linux and Apple Vision Pro (its provider offers XR_KHR_convert_timespec_time).
 #include <time.h>
 #endif
 #if defined(MP_PLATFORM_VISIONOS)
@@ -49,18 +48,6 @@
 namespace PortVr {
 namespace {
 
-// SDL holds its joystick lock for as long as an enumeration takes, and a device
-// rescan closes and reopens every HID device: 15 ms on a plain desk, over
-// 200 ms on a machine carrying several HID devices, such as a Lighthouse
-// setup's base-station dongles. The pacing thread must never wait on that,
-// because the OpenXR frame it holds open costs the compositor every display
-// slot that passes. So it leaves the gamepad here, and the game thread writes
-// it to SDL where it already polls controllers.
-//
-// The relay also owns the virtual joystick. Attaching and detaching it take the
-// same lock, so a live switch of the controller mode is followed on the game
-// thread too; only the input's creation and destruction plug it in or out
-// where they run. The joystick exists only in Gamepad mode.
 class VirtualGamepadRelay {
 public:
     struct Pad {
@@ -87,15 +74,12 @@ public:
 
     uint32_t JoystickId() const noexcept { return m_id.load(std::memory_order_relaxed); }
 
-    // Pacing thread.
     void Publish(const Pad& pad) {
         std::lock_guard lock(m_state);
         m_pad = pad;
         m_pending = true;
     }
 
-    // Game thread. Holding m_sdl here is what keeps Close from closing the
-    // joystick underneath the writes.
     void Apply() {
         std::lock_guard sdl(m_sdl);
         FollowControllerMode();
@@ -119,8 +103,6 @@ public:
     }
 
 private:
-    // m_sdl held. A joystick SDL refused is not asked for again until the mode
-    // unplugs it or the input is created anew.
     void FollowControllerMode() {
         if (!m_open) {
             return;
@@ -174,14 +156,10 @@ private:
         }
         if (id != 0) {
             SDL_DetachVirtualJoystick(id);
-            // A rumble left on when the pad went away would otherwise keep playing.
             OpenXRSetRumble(0.0f);
         }
     }
 
-    // The game's rumble on whichever port this pad was given, at the strength
-    // that port's controller tab sets, for the pacing thread to play on the
-    // controllers. SDL calls it from the thread that rumbles the pad.
     static bool SDLCALL Rumble(void*, Uint16 low_frequency, Uint16 high_frequency) {
         OpenXRSetRumble(static_cast<float>(std::max(low_frequency, high_frequency)) / 65535.0f);
         return true;
@@ -215,12 +193,6 @@ VirtualGamepadRelay& Relay() {
 }
 
 #if defined(__ANDROID__)
-// Debug-only button presses for headset experiments driven over adb, so a menu
-// can be reached without someone wearing the headset:
-//   adb shell setprop debug.primedgun.inject <sequence>:<button>
-// A new sequence number holds the button for kInjectHoldFrames XR frames.
-// Buttons: a, b, x, y, start, up, down, left, right, and `panel` for the
-// settings panel's button (opening or closing it, where `a` then selects).
 constexpr uint32_t kInjectHoldFrames = 12;
 constexpr uint32_t kInjectPollFrames = 4;
 
@@ -258,7 +230,7 @@ void PollInjection() {
     const bool first_read = press.sequence < 0;
     press.sequence = sequence;
     if (first_read) {
-        return; // A value left over from an earlier run is not a new press.
+        return;
     }
     press.button = end + 1;
     press.frames_left = kInjectHoldFrames;
@@ -277,15 +249,12 @@ bool Injected(const char*) { return false; }
 #if defined(_WIN32)
 using ConvertNowToXrTime = XrResult(XRAPI_PTR*)(XrInstance, const LARGE_INTEGER*, XrTime*);
 #else
-// Linux and Apple Vision Pro: XR_KHR_convert_timespec_time, as on the Quest.
 using ConvertNowToXrTime = XrResult(XRAPI_PTR*)(XrInstance, const struct timespec*, XrTime*);
 #endif
 #endif
 
 constexpr uint32_t kHandCount = 2;
 
-// Re-sent every frame while the game holds the motor on, so a rumble whose stop
-// never arrives (or a stalled pacing thread) dies out on its own.
 constexpr XrDuration kRumblePulseNs = 50'000'000;
 
 struct Binding {
@@ -298,7 +267,6 @@ Sint16 ToAxis(float value) noexcept {
     return static_cast<Sint16>(std::lround(clamped * 32767.0f));
 }
 
-// Trigger axes are reported by SDL gamepads on the positive half only.
 Sint16 ToTrigger(float value) noexcept {
     const float clamped = std::clamp(value, 0.0f, 1.0f);
     return static_cast<Sint16>(std::lround(clamped * 32767.0f));
@@ -327,7 +295,7 @@ OpenXRPoseState ToPoseState(const XrPosef& pose, bool valid) noexcept {
 constexpr XrSpaceLocationFlags kPoseValidFlags =
     XR_SPACE_LOCATION_POSITION_VALID_BIT | XR_SPACE_LOCATION_ORIENTATION_VALID_BIT;
 
-} // namespace
+}
 
 OpenXRControllerMode OpenXRGetControllerMode() noexcept {
     const auto settings = GetVrSettings();
@@ -412,7 +380,7 @@ bool OpenXRInput::CreateActions() {
         const char* localized;
         XrActionType type;
     };
-    const std::array<Spec, 23> specs{{
+    const std::array<Spec, 26> specs{{
         {&m_dpad_up, "dpad_up", "D-pad Up", XR_ACTION_TYPE_BOOLEAN_INPUT},
         {&m_dpad_down, "dpad_down", "D-pad Down", XR_ACTION_TYPE_BOOLEAN_INPUT},
         {&m_dpad_left, "dpad_left", "D-pad Left", XR_ACTION_TYPE_BOOLEAN_INPUT},
@@ -423,6 +391,9 @@ bool OpenXRInput::CreateActions() {
         {&m_thumbstick, "thumbstick", "Thumbstick", XR_ACTION_TYPE_VECTOR2F_INPUT},
         {&m_thumbstick_click, "thumbstick_click", "Thumbstick Click", XR_ACTION_TYPE_BOOLEAN_INPUT},
         {&m_thumbstick_touch, "thumbstick_touch", "Thumbstick Touch", XR_ACTION_TYPE_BOOLEAN_INPUT},
+        {&m_trigger_touch, "trigger_touch", "Trigger Touch", XR_ACTION_TYPE_BOOLEAN_INPUT},
+        {&m_thumbrest_touch, "thumbrest_touch", "Thumb Rest Touch", XR_ACTION_TYPE_BOOLEAN_INPUT},
+        {&m_face_touch, "face_touch", "Face Button Touch", XR_ACTION_TYPE_BOOLEAN_INPUT},
         {&m_trigger, "trigger", "Trigger", XR_ACTION_TYPE_FLOAT_INPUT},
         {&m_trigger_click, "trigger_click", "Trigger Click", XR_ACTION_TYPE_BOOLEAN_INPUT},
         {&m_squeeze, "squeeze", "Grip", XR_ACTION_TYPE_FLOAT_INPUT},
@@ -485,7 +456,6 @@ bool OpenXRInput::SuggestBindings() {
         return true;
     };
 
-    // The poses and haptics every profile has.
     const auto common = [&](std::vector<Binding>& bindings) {
         bindings.push_back({&m_aim_pose, "/user/hand/left/input/aim/pose"});
         bindings.push_back({&m_aim_pose, "/user/hand/right/input/aim/pose"});
@@ -495,7 +465,6 @@ bool OpenXRInput::SuggestBindings() {
         bindings.push_back({&m_haptic, "/user/hand/right/output/haptic"});
     };
 
-    // Meta Quest Touch controllers (Quest 2 / 3 / Pro all expose this profile).
     std::vector<Binding> touch{
         {&m_thumbstick, "/user/hand/left/input/thumbstick"},
         {&m_thumbstick, "/user/hand/right/input/thumbstick"},
@@ -514,16 +483,28 @@ bool OpenXRInput::SuggestBindings() {
         {&m_menu, "/user/hand/left/input/menu/click"},
     };
     common(touch);
-    if (!suggest("/interaction_profiles/oculus/touch_controller", touch, false)) {
-        return false;
+    std::vector<Binding> touchOnly = touch;
+    touchOnly.insert(touchOnly.end(), {
+        {&m_trigger_touch, "/user/hand/left/input/trigger/touch"},
+        {&m_trigger_touch, "/user/hand/right/input/trigger/touch"},
+        {&m_thumbrest_touch, "/user/hand/left/input/thumbrest/touch"},
+        {&m_thumbrest_touch, "/user/hand/right/input/thumbrest/touch"},
+        {&m_face_touch, "/user/hand/left/input/x/touch"},
+        {&m_face_touch, "/user/hand/left/input/y/touch"},
+        {&m_face_touch, "/user/hand/right/input/a/touch"},
+        {&m_face_touch, "/user/hand/right/input/b/touch"},
+    });
+    if (!suggest("/interaction_profiles/oculus/touch_controller", touchOnly, true)) {
+        Log(OpenXRLogLevel::Warning, "Touch profile without the touch sensors (" + m_last_error + ")");
+        m_last_error.clear();
+        if (!suggest("/interaction_profiles/oculus/touch_controller", touch, false)) {
+            return false;
+        }
     }
 
-    // Optional native PICO profiles share the same button/axis paths as Touch.
-    // A runtime need not emulate the Oculus profile to use these controllers.
     suggest("/interaction_profiles/bytedance/pico4_controller", touch, false);
     suggest("/interaction_profiles/bytedance/pico_neo3_controller", touch, false);
 
-    // Valve Index: grips and trackpads report force; A / B on both hands.
     std::vector<Binding> index{
         {&m_thumbstick, "/user/hand/left/input/thumbstick"},
         {&m_thumbstick, "/user/hand/right/input/thumbstick"},
@@ -551,7 +532,6 @@ bool OpenXRInput::SuggestBindings() {
     common(index);
     suggest("/interaction_profiles/valve/index_controller", index, false);
 
-    // Windows Mixed Reality: a thumbstick, a trackpad, a menu and a grip click.
     std::vector<Binding> wmr{
         {&m_thumbstick, "/user/hand/left/input/thumbstick"},
         {&m_thumbstick, "/user/hand/right/input/thumbstick"},
@@ -569,7 +549,6 @@ bool OpenXRInput::SuggestBindings() {
     common(wmr);
     suggest("/interaction_profiles/microsoft/motion_controller", wmr, false);
 
-    // HTC Vive wands: the trackpad stands in for the thumbstick.
     std::vector<Binding> vive{
         {&m_thumbstick, "/user/hand/left/input/trackpad"},
         {&m_thumbstick, "/user/hand/right/input/trackpad"},
@@ -589,7 +568,6 @@ bool OpenXRInput::SuggestBindings() {
     common(vive);
     suggest("/interaction_profiles/htc/vive_controller", vive, false);
 
-    // Native Steam Frame profile: retain the real D-pad and all four right face buttons.
     if (std::find(m_runtime->EnabledExtensions().begin(), m_runtime->EnabledExtensions().end(),
                   "XR_VALVE_frame_controller_interaction") != m_runtime->EnabledExtensions().end()) {
         std::vector<Binding> frame;
@@ -623,8 +601,6 @@ bool OpenXRInput::SuggestBindings() {
         suggest("/interaction_profiles/valve/frame_controller_valve", frame, false);
     }
 
-    // Minimal fallback so an unfamiliar runtime still offers a select, a menu
-    // and something to point with.
     std::vector<Binding> simple{
         {&m_button_primary, "/user/hand/right/input/select/click"},
         {&m_button_secondary, "/user/hand/left/input/select/click"},
@@ -670,10 +646,6 @@ void OpenXRInput::DestroyPoseSpaces() {
     }
 }
 
-// Poses for input are located at the measured current time, not the frame's
-// predicted display time: that lies tens of milliseconds ahead, and the runtime
-// extrapolates a fast wrist turn that far past where the hand really is, which
-// sprays the pointer and invents acceleration (DolphinXR's fast-motion fix).
 void OpenXRInput::LoadInputClock() {
     const auto& extensions = m_runtime->EnabledExtensions();
     const auto enabled = [&](const char* name) {
@@ -719,8 +691,6 @@ XrTime OpenXRInput::InputSampleTime(XrTime predicted_display_time) const {
     return now > 0 ? (std::min)(predicted_display_time, now) : predicted_display_time;
 }
 
-// Which interaction profile each hand moved to, whenever the runtime reports a
-// change (a controller picked up or put down, a bare hand on the Quest).
 void OpenXRInput::LogInteractionProfiles() {
     std::ostringstream message;
     message << "OpenXR interaction profiles:";
@@ -750,7 +720,6 @@ void OpenXRApplyVirtualGamepad() noexcept {
 void OpenXRInput::Destroy() {
     if (m_created) {
         StopRumble();
-        // The game must stop reading controllers whose session is going away.
         OpenXRInputSnapshot idle{};
         OpenXRPublishInputSnapshot(idle);
     }
@@ -759,11 +728,11 @@ void OpenXRInput::Destroy() {
     m_profile_names = {};
     DestroyPoseSpaces();
     if (m_action_set != XR_NULL_HANDLE) {
-        // Destroying the set destroys every action created from it.
         xrDestroyActionSet(m_action_set);
         m_action_set = XR_NULL_HANDLE;
     }
     m_thumbstick = m_thumbstick_click = m_thumbstick_touch = XR_NULL_HANDLE;
+    m_trigger_touch = m_thumbrest_touch = m_face_touch = XR_NULL_HANDLE;
     m_trigger = m_trigger_click = m_squeeze = m_squeeze_click = m_squeeze_force = XR_NULL_HANDLE;
     m_trackpad_click = m_trackpad_force = XR_NULL_HANDLE;
     m_button_primary = m_button_secondary = m_menu = m_haptic = XR_NULL_HANDLE;
@@ -784,7 +753,6 @@ void OpenXRInput::Idle() {
     if (!m_created) {
         return;
     }
-    // The panel stays as it was; only what the controllers were holding is forgotten.
     m_panel_controls.Reset();
     m_last_input_time = 0;
     m_menu_placement = {};
@@ -792,12 +760,11 @@ void OpenXRInput::Idle() {
     OpenXRInputSnapshot idle{};
     OpenXRPublishInputSnapshot(idle);
     StopRumble();
-    // Nothing stays held on the gamepad either while input is away.
     Relay().Publish({});
 }
 
 void OpenXRInput::Sync(XrTime predicted_display_time, const OpenXRPointerScreen& screen, bool panel_available) {
-    (void)screen; // The game picture's rectangle, for a pointer on the game's own menus.
+    (void)screen;
     if (!m_created || m_runtime == nullptr) {
         return;
     }
@@ -824,8 +791,6 @@ void OpenXRInput::Sync(XrTime predicted_display_time, const OpenXRPointerScreen&
         return;
     }
 
-    // `active`, when given, says whether the action is bound to a source the
-    // runtime has right now (a controller in that hand).
     const auto boolean = [&](XrAction action, uint32_t hand, bool* active = nullptr) {
         XrActionStateGetInfo info{XR_TYPE_ACTION_STATE_GET_INFO};
         info.action = action;
@@ -880,6 +845,9 @@ void OpenXRInput::Sync(XrTime predicted_display_time, const OpenXRPointerScreen&
         inputs.stick_y = stick.y;
         connected[hand] = trigger_active || squeeze_active || primary_active || secondary_active || menu_active;
         extra[hand].thumbstick_touch = boolean(m_thumbstick_touch, hand);
+        extra[hand].trigger_touch = boolean(m_trigger_touch, hand);
+        extra[hand].thumbrest_touch = boolean(m_thumbrest_touch, hand);
+        extra[hand].face_touch = boolean(m_face_touch, hand);
         extra[hand].trigger_click = boolean(m_trigger_click, hand);
         extra[hand].squeeze_click = boolean(m_squeeze_click, hand);
         bool squeeze_force_active = false;
@@ -930,8 +898,6 @@ void OpenXRInput::Sync(XrTime predicted_display_time, const OpenXRPointerScreen&
     if (Injected("a")) {
         panel_hands[1].primary = true;
     }
-    // The game thread may open or close the menu too; only a change made here
-    // is written back.
     const bool was_open = OpenXRSettingsPanelOpen();
     bool open = was_open;
     const OpenXRControllerMode mode = OpenXRGetControllerMode();
@@ -946,8 +912,6 @@ void OpenXRInput::Sync(XrTime predicted_display_time, const OpenXRPointerScreen&
             controls[h].primary = hands[h].primary; controls[h].secondary = hands[h].secondary;
             controls[h].menu = hands[h].menu; controls[h].thumbstick_click = hands[h].thumbstick_click;
             controls[h].trigger_value = hands[h].trigger;
-            // Custom grip bindings keep their own threshold, applied to Index
-            // pressure rather than finger closure.
             controls[h].squeeze_value = m_profile_names[h].find("valve/index_controller") != std::string::npos
                 ? extra[h].squeeze_force : hands[h].squeeze;
             controls[h].thumbstick_x = hands[h].stick_x; controls[h].thumbstick_y = hands[h].stick_y;
@@ -960,8 +924,6 @@ void OpenXRInput::Sync(XrTime predicted_display_time, const OpenXRPointerScreen&
         : static_cast<float>(VrMenu::kLongPressSeconds);
     options.needs_head_zone = !settings.custom_layout_enabled && settings.vr_menu_requires_head_zone;
     if (options.needs_head_zone && !was_open) {
-        // PrimedGun's LeftControllerNearHead: the physical left hand's aim pose in the
-        // visor gesture's zone.
         screen_math::Pose head{};
         screen_math::Pose hand{};
         options.hand_near_head =
@@ -971,16 +933,12 @@ void OpenXRInput::Sync(XrTime predicted_display_time, const OpenXRPointerScreen&
                                     settings.xr_dpad_head_y_below);
     }
     const settings_panel::Frame panel = m_panel_controls.Update(panel_hands, open, dt_seconds, mode, options);
-    // While the menu has the controllers, and always when they are nothing to
-    // the game, the game sees them idle.
     const bool withheld = panel.withheld || mode == OpenXRControllerMode::None;
-    // Pointer first: the game thread reads it as soon as it sees the menu open.
     PlaceMenu(input_time, panel, settings);
     if (open != was_open) {
         OpenXRSetSettingsPanelOpen(open);
     }
 
-    // What the game sees of the controllers: nothing held while they are withheld.
     static const std::array<HandInputs, kHands> kIdleHands{};
     const auto& game_hands = withheld ? kIdleHands : hands;
     const auto injected = [withheld](const char* button) { return !withheld && Injected(button); };
@@ -989,7 +947,6 @@ void OpenXRInput::Sync(XrTime predicted_display_time, const OpenXRPointerScreen&
         const HandInputs& left = game_hands[0];
         const HandInputs& right = game_hands[1];
         VirtualGamepadRelay::Pad pad;
-        // OpenXR thumbsticks report +Y up; SDL gamepads report +Y down.
         pad.axes[SDL_GAMEPAD_AXIS_LEFTX] = ToAxis(left.stick_x);
         pad.axes[SDL_GAMEPAD_AXIS_LEFTY] = ToAxis(-left.stick_y);
         pad.axes[SDL_GAMEPAD_AXIS_RIGHTX] = ToAxis(right.stick_x);
@@ -1009,7 +966,6 @@ void OpenXRInput::Sync(XrTime predicted_display_time, const OpenXRPointerScreen&
         Relay().Publish(pad);
     }
 
-    // The snapshot for the game thread, with the profile-specific extras folded in.
     std::array<HandInputs, kHands> snapshot_hands = game_hands;
     if (!withheld) {
         for (uint32_t hand = 0; hand < kHands; ++hand) {
@@ -1038,10 +994,6 @@ bool OpenXRInput::Locate(XrSpace space, XrTime time, screen_math::Pose& pose) co
     return screen_math::NormalizePose(pose);
 }
 
-// PrimedGun's menu placement (UpdateVrMenu): on the off hand's grip, or, when
-// detached, latched 2.7 m ahead of the head as it opens. The cannon hand's aim
-// ray picks the canvas point (texture pixels) and draws the laser, with a
-// short tick in that hand when a click starts.
 void OpenXRInput::PlaceMenu(XrTime input_time, const settings_panel::Frame& frame, const PortVrSettings& settings) {
     m_menu_placement = {};
     if (!frame.open) {
@@ -1056,7 +1008,6 @@ void OpenXRInput::PlaceMenu(XrTime input_time, const settings_panel::Frame& fram
     float width = 0.0f;
     float height = 0.0f;
     if (settings.vr_menu_floating) {
-        // Latched when it opens, or when it is detached while open.
         if (!m_floating_valid && head_valid) {
             m_floating_valid = VrMenu::FloatingPoseFromHead(head, m_floating_pose);
         }
@@ -1129,10 +1080,6 @@ void OpenXRInput::PublishSnapshot(XrTime input_time, const std::array<HandInputs
         state = m_pending_extra[hand];
         state.connected = connected[hand];
 #if defined(MP_PLATFORM_VISIONOS)
-        // Bare hands answer the bindings too (pinches, the look-and-pinch
-        // ray), which the in-headset menu above still uses. To the game they
-        // are no controllers: with a gamepad in them they must not place the
-        // cannon or press the pad's buttons. Only a Sense controller is one.
         state.connected = state.connected && xr_visionos_hand_has_controller(hand);
 #endif
         const HandInputs& inputs = hands[hand];
@@ -1145,7 +1092,6 @@ void OpenXRInput::PublishSnapshot(XrTime input_time, const std::array<HandInputs
         state.thumbstick_x = inputs.stick_x;
         state.thumbstick_y = inputs.stick_y;
         if (withheld) {
-            // The panel has the controllers: poses still track, nothing is held.
             state.thumbstick_touch = state.trigger_click = state.squeeze_click = state.trackpad_click = false;
             state.squeeze_force = state.trackpad_force = 0.0f;
             state.dpad_up = state.dpad_down = state.dpad_left = state.dpad_right = false;
@@ -1177,9 +1123,6 @@ void OpenXRInput::PublishSnapshot(XrTime input_time, const std::array<HandInputs
     OpenXRPublishInputSnapshot(snapshot);
 }
 
-// PrimedGun's rumble: the game's requested amplitude, scaled by the intensity
-// setting, re-applied every frame on the chosen hand(s) while it is non-zero.
-// The split target gives each hand its own (vr_rumble.h).
 void OpenXRInput::UpdateRumble() {
     const PortVrSettings settings = GetVrSettings();
     if (!settings.rumble_enabled) {
@@ -1224,8 +1167,17 @@ void OpenXRInput::ApplyHaptic(uint32_t hand, float amplitude, XrDuration duratio
         xrStopHapticFeedback(m_runtime->Session(), &info);
         return;
     }
-    xrApplyHapticFeedback(m_runtime->Session(), &info,
-                          reinterpret_cast<const XrHapticBaseHeader*>(&vibration));
+    const XrResult result = xrApplyHapticFeedback(m_runtime->Session(), &info,
+                                                  reinterpret_cast<const XrHapticBaseHeader*>(&vibration));
+    static XrResult s_lastResult[kHandCount] = {XR_SUCCESS, XR_SUCCESS};
+    if (result != s_lastResult[hand]) {
+        std::ostringstream message;
+        message << "haptics: " << (hand == 0 ? "left" : "right") << " hand pulse "
+                << (XR_SUCCEEDED(result) ? "accepted again" : "REFUSED") << " (XrResult " << int(result)
+                << ')';
+        Log(XR_SUCCEEDED(result) ? OpenXRLogLevel::Info : OpenXRLogLevel::Warning, message.str());
+        s_lastResult[hand] = result;
+    }
 }
 
 bool OpenXRInput::Check(XrResult result, const char* operation) {
@@ -1252,6 +1204,6 @@ void OpenXRInput::Log(OpenXRLogLevel level, const std::string& message) const no
     }
 }
 
-} // namespace PortVr
+}
 
-#endif // defined(MP_ENABLE_OPENXR)
+#endif

@@ -1,7 +1,3 @@
-// Mods folder startup (port_mods.h): finds the mods, works out which disc files
-// they replace and which PAKs their loose resources patch, and registers the
-// result with Aurora's DVD overlays.
-
 #include "port_mods.h"
 #include "port_retail_placement.h"
 #include "port_env.h"
@@ -17,6 +13,8 @@
 #include "port_hud_bars.h"
 #include "port_log.h"
 #include "port_remastered_import.h"
+#include "port_remastered_disc_looks.h"
+#include "port_dread_samus.h"
 #include "port_dread_samus_mod.h"
 #include "port_echoes_suits_mod.h"
 #include "port_room_env.h"
@@ -53,17 +51,13 @@ namespace PortMods {
 namespace {
 
 Status sStatus;
-// Registered with Aurora; filled once, so the pointers handed out stay put.
 std::vector<std::shared_ptr<const VirtualFile>> sFiles;
 std::vector<std::string> sOverlayNames;
 
-// <id>.dds files, and the textures (by owner) currently drawn from one.
 std::unordered_map<uint32_t, std::string> sNativeTextures;
-// <MREA id>.roomenv files, by area.
 std::unordered_map<uint32_t, std::string> sRoomEnvs;
 std::unordered_map<uint32_t, std::string> sMaterialCubes;
 std::string sBrdfLut;
-// gallery/NNN.jpg files, by file name, so a later mod's picture replaces an earlier one's.
 std::map<std::string, std::string> sGallery;
 std::vector<std::string> sRoomLods;
 std::string sFont;
@@ -73,36 +67,26 @@ std::unordered_map<uint32_t, std::string> sRoomEffects;
 std::map<std::pair<uint32_t, uint32_t>, std::string> sResourceProviders;
 std::unordered_map<uint32_t, std::string> sRoomEffectsProviders;
 uint64_t sResourceGeneration = 0;
-// <FRME id>.hudbars files, by frame.
 std::unordered_map<uint32_t, std::string> sHudBars;
-// The CMDLs the dread-samus mod serves (PortDreadSamus::Replaces).
 std::set<uint32_t> sDreadBodies;
 std::set<uint32_t> sDreadBalls;
 std::set<uint32_t> sDreadLowBalls;
-std::set<uint32_t> sDreadCannons;  // first-person cannon variants (PortDreadSamus::FirstPersonCannon)
-// The Dread-proportioned CINFs it serves (PortDreadSamus::Skeleton).
+std::set<uint32_t> sDreadCannons;
+std::array<PortDreadSamus::CannonFit, 4> sDreadCannonFits{};
+std::array<bool, 4> sDreadCannonFitValid{};
 std::set<uint32_t> sDreadSkeletons;
-// The CMDLs the echoes-suits mod serves (PortDreadSamus::Replaces too: its bodies carry their boots
-// and visor, though not the suits' cannon).
 std::set<uint32_t> sEchoesBodies;
-// Of those, the ones Dark Samus stands in for: her body carries her cannon (PortDreadSamus::HasOwnCannon).
 std::set<uint32_t> sDarkSamusBodies;
-// The beam ANCS whose Echoes cannon variant it serves (PortEchoesSuits::GunAncs).
 std::set<uint32_t> sEchoesGuns;
-// Whether it serves Dark Samus in place of the suit bodies (PortEchoesSuits::DarkSamusServed).
 bool sDarkSamusServed = false;
-bool sPlayAsDarkSamus = false;  // the setting echoes_dark_samus
-// thermal.lut: the thermal visor's heat gradient (port_thermal.h).
+bool sPlayAsDarkSamus = false;
+PortDreadSamus::SuitOverride sDreadSuitOverride = PortDreadSamus::SuitOverride::Auto;
+std::array<int, 4> sDreadServedSuitModel{0, 1, 2, 3};
 std::string sThermalLut;
-// envfx.bin: Remastered's EnvironmentFX textures (port_envfx_assets.h).
 std::string sEnvFx;
-// shell.bin: Remastered's silhouette-shell textures (port_shell_assets.h).
 std::string sShell;
-// icy.bin: Remastered's frozen-enemy material (port_icy_assets.h).
 std::string sIcy;
-// retailplacements.bin: the transforms objects draw Remastered's per-object retail models through (port_retail_placement.h).
 std::string sRetailPlacements;
-// effectids.map: the retail effect ids a mod gives a second user its own effect for. Loaded on first use.
 std::string sEffectIdMapPath;
 std::mutex sEffectIdsMutex;
 bool sEffectIdsLoaded = false;
@@ -112,10 +96,8 @@ struct BoundTexture {
   uint32_t id = 0;
 };
 std::unordered_map<const void*, BoundTexture> sBoundTextures;
-// Reload: the textures that were bound, to bind again from the new set.
 std::vector<std::pair<const void*, uint32_t>> sRebind;
 bool sOverlaysRegistered = false;
-// PortMods<n>.pak files served (ExtraPakCount); never goes down.
 int sExtraPaks = 0;
 
 std::string PathString(const fs::path& path) {
@@ -127,8 +109,6 @@ fs::path PathFromString(const std::string& text) { return fs::path(std::u8string
 
 using port::EndsWith;
 using port::Lower;
-
-// --- Base disc access -------------------------------------------------------
 
 struct BaseFile {
   void* handle = nullptr;
@@ -184,7 +164,6 @@ int64_t OverlaySeek(void* handle, int64_t offset, int32_t whence) {
   return static_cast<Reader*>(handle)->Seek(offset, whence);
 }
 
-// The PAK's header: its first bytes, read until the table fits.
 bool ReadPakHeader(const std::string& hostPath, int32_t entry, std::vector<uint8_t>& header, uint64_t& size,
                    PakTable& table) {
   VirtualFile probe;
@@ -253,20 +232,16 @@ void Message(std::string text) {
   sStatus.messages.push_back(std::move(text));
 }
 
-// A mod's own notes are not disc files, and saying so for each is noise.
 bool IsDocument(const std::string& name) {
   const std::string lower = Lower(name);
   return EndsWith(lower, ".txt") || EndsWith(lower, ".md") || EndsWith(lower, ".json") ||
          EndsWith(lower, ".png") || EndsWith(lower, ".jpg") || EndsWith(lower, ".ini") || lower == "license";
 }
 
-// The kImportParts entry a file of a Remastered import belongs to, by its folder and then its
-// type; nullptr for one that always loads (textures, material cubes, the gallery).
 const char* ImportPartOf(const fs::path& relative) {
   const std::string name = PathString(relative.filename());
   uint32_t type = 0;
   uint32_t id = 0;
-  // By type first, as the scan's geometry check: room geometry in any folder.
   if (PortRoomGeo::ParseFileName(name, id) || PortRoomLiquid::ParseFileName(name, id)) {
     return "geometry";
   }
@@ -276,7 +251,6 @@ const char* ImportPartOf(const fs::path& relative) {
       return "geometry";
     }
     if (folder == "roomenv") {
-      // A room's lighting goes with its geometry: Remastered's lights are made for its rooms.
       return PortRoomEffects::ParseFileName(name, id) ? "effects" : "geometry";
     }
     if (folder == PortRemastered::kHudFolder) {
@@ -300,15 +274,15 @@ const char* ImportPartOf(const fs::path& relative) {
     return nullptr;
   }
   switch (type) {
-  case 0x54585452: // 'TXTR'
+  case 0x54585452:
     return nullptr;
-  case 0x50415254: // 'PART'
-  case 0x454C5343: // 'ELSC'
-  case 0x53574843: // 'SWHC'
-  case 0x57505343: // 'WPSC'
-  case 0x43525343: // 'CRSC'
-  case 0x44505343: // 'DPSC'
-  case 0x56454346: // 'VECF'
+  case 0x50415254:
+  case 0x454C5343:
+  case 0x53574843:
+  case 0x57505343:
+  case 0x43525343:
+  case 0x44505343:
+  case 0x56454346:
     return "effects";
   default:
     return "models";
@@ -321,14 +295,10 @@ struct Replacement {
   size_t mod = 0;
 };
 
-} // namespace
+}
 
 namespace {
 
-// The mod folders a scan loads: the mods folder's own folders, plus the built-in Remastered import
-// when it is installed outside it (port_remastered_storage.h). The import takes part in the same
-// name order as the others - a later name still wins - and a shared mod of the same name never
-// shadows it; a legacy shared import keeps standing in until a private one is installed.
 std::vector<PortRemasteredStorage::ModFolder> ScanModFolders(const std::string& sharedFolder) {
   return PortRemasteredStorage::ScanFolders(sharedFolder, PortRemastered::InstalledModFolder());
 }
@@ -349,7 +319,7 @@ bool HasRoomGeometryNow(const std::vector<PortRemasteredStorage::ModFolder>& mod
   return false;
 }
 
-} // namespace
+}
 
 std::string Folder() {
   std::string dir;
@@ -368,8 +338,6 @@ std::string Folder() {
 }
 
 bool HasRoomGeometry() {
-  // The same folders the scan loads, the built-in import included: the frame buffers and the arena
-  // are sized from this before there is a renderer (main.cpp).
   return HasRoomGeometryNow(ScanModFolders(Folder()));
 }
 
@@ -412,9 +380,6 @@ void SetSuspended(bool suspended) { sSuspended = suspended; }
 
 bool Suspended() { return sSuspended; }
 
-// Every .pak on the disc, as (entryNum, path). On Trilogy the root is MP1/; the disc's
-// other top-level folders stay reachable beside it, but they are the menu's and the
-// other games' (MP3-format paks, and MP2 ids that would clash with Prime's), not ours.
 std::vector<std::pair<int32_t, std::string>> DiscPaks() {
   std::vector<std::pair<int32_t, std::string>> paks;
   const bool trilogy = PortDisc::IsTrilogy(PortDisc::Current());
@@ -454,7 +419,7 @@ std::string ExtraPakName(int index) { return "PortMods" + std::to_string(index +
 
 bool HasNativeTexture(uint32_t id) { return sNativeTextures.count(id) != 0; }
 
-}  // namespace PortMods
+}
 
 bool PortDreadSamus::Replaces(uint32_t bodyCmdl) {
   return bodyCmdl != 0 && (PortMods::sDreadBodies.count(bodyCmdl) != 0 || PortMods::sEchoesBodies.count(bodyCmdl) != 0);
@@ -476,6 +441,36 @@ bool sDreadCannonShown = true;
 }
 void PortDreadSamus::SetFirstPersonCannonShown(bool shown) { sDreadCannonShown = shown; }
 bool PortDreadSamus::FirstPersonCannonShown() { return sDreadCannonShown; }
+bool PortDreadSamus::FirstPersonCannonFit(int suit, CannonFit& out) {
+  const int model = ServedSuitModel(suit);
+  if (model < 0 || model >= 4 || !PortMods::sDreadCannonFitValid[model]) {
+    return false;
+  }
+  out = PortMods::sDreadCannonFits[model];
+  return true;
+}
+namespace {
+constexpr const char* kSuitOverrideNames[PortDreadSamus::kSuitOverrideCount] = {
+    "auto", "imported", "power", "varia", "gravity", "metroid", "prime_remastered", "fusion"};
+}
+const char* PortDreadSamus::SuitOverrideName(SuitOverride o) {
+  const int i = int(o);
+  return i >= 0 && i < kSuitOverrideCount ? kSuitOverrideNames[i] : kSuitOverrideNames[0];
+}
+bool PortDreadSamus::ParseSuitOverride(const char* text, SuitOverride& out) {
+  for (int i = 0; text != nullptr && i < kSuitOverrideCount; ++i) {
+    if (SDL_strcasecmp(text, kSuitOverrideNames[i]) == 0) {
+      out = SuitOverride(i);
+      return true;
+    }
+  }
+  return false;
+}
+void PortDreadSamus::SetSuitOverride(SuitOverride o) { PortMods::sDreadSuitOverride = o; }
+PortDreadSamus::SuitOverride PortDreadSamus::GetSuitOverride() { return PortMods::sDreadSuitOverride; }
+int PortDreadSamus::ServedSuitModel(int suit) {
+  return suit >= 0 && suit < 4 ? PortMods::sDreadServedSuitModel[size_t(suit)] : suit;
+}
 bool PortDreadSamus::ReplacesFirstPersonCannon(int suit) {
   const uint32_t id = FirstPersonCannon(suit);
   return sDreadCannonShown && id != 0 && PortMods::sDreadCannons.count(id) != 0;
@@ -613,7 +608,6 @@ size_t NativeTextureCount() { return sNativeTextures.size(); }
 size_t NativeTexturesBound() { return sBoundTextures.size(); }
 
 void BeginReload() {
-  // Its models go while the pool they came from is still there.
   PortRoomGeo::Reset();
   PortRoomLiquid::Reset();
   sRebind.clear();
@@ -629,7 +623,6 @@ void FinishReload() {
   PortRoomEnv::Reset();
   PortHdFont::Reset();
   PortHudBars::Reset();
-  // A texture whose image is gone keeps its stub until the game loads it again.
   for (const auto& [owner, id] : sRebind) {
     BindTexture(owner, id);
   }
@@ -660,6 +653,7 @@ void Initialize() {
   sDreadBodies.clear();
   sDreadBalls.clear();
   sDreadCannons.clear();
+  sDreadCannonFitValid.fill(false);
   sDreadLowBalls.clear();
   sDreadSkeletons.clear();
   sEchoesBodies.clear();
@@ -674,11 +668,8 @@ void Initialize() {
   }
   sStatus.folder = Folder();
   sStatus.active = PortDebug::ModsEnabled() && !sSuspended;
-  // The built-in Remastered import can live outside the mods folder (Android,
-  // port_remastered_storage.h): it loads as a mod either way.
   const std::vector<PortRemasteredStorage::ModFolder> scan = ScanModFolders(sStatus.folder);
   if (sStatus.folder.empty() && scan.empty()) {
-    // No user folder: the generated layer has nowhere to keep its cache either.
     PortBallLooks::SetState(false, 0);
     PortSuitColours::SetServed({});
     return;
@@ -692,18 +683,15 @@ void Initialize() {
     modDirs.push_back(PathFromString(mod.path));
   }
 
-  // Keyed by disc entry and by (type, id); a later mod overwrites an earlier.
   std::map<int32_t, Replacement> replaced;
-  std::map<std::string, std::pair<std::string, Replacement>> addedMovies; // by lower-case disc path
+  std::map<std::string, std::pair<std::string, Replacement>> addedMovies;
   std::map<std::pair<uint32_t, uint32_t>, LooseResource> loose;
   std::map<std::pair<uint32_t, uint32_t>, size_t> looseMod;
-  std::string dreadDir;  // the Dread Samus import's folder, when it is on
+  std::string dreadDir;
   for (const fs::path& modDir : modDirs) {
     ModInfo& info = sStatus.mods.emplace_back();
     info.name = PathString(modDir.filename());
     info.enabled = sStatus.active && std::find(disabled.begin(), disabled.end(), info.name) == disabled.end();
-    // An import is told by its stamp, or by the folder name an import without one (before the
-    // stamp existed) was installed under. Checked even when disabled: it is still out of date.
     {
       std::ifstream stamp(modDir / PortRemastered::kImportStampName);
       const bool stamped = stamp.is_open();
@@ -738,10 +726,6 @@ void Initialize() {
       dreadDir = PathString(modDir);
     }
     const size_t modIndex = sStatus.mods.size() - 1;
-    // An import's text tables are copies of the disc it was made from (kTextDiscName): on
-    // another disc, or with no record of it (an older import), the disc's own tables stay.
-    // Its HUD frames likewise (kHudDiscName): one built from another disc's frame names assets
-    // this disc lacks, and the game aborts loading it.
     bool textFits = true;
     bool hudFits = true;
     int textLeftOut = 0;
@@ -755,8 +739,6 @@ void Initialize() {
       hudFits = madeOn(PortRemastered::kHudFolder, PortRemastered::kHudDiscName);
       info.hidden = PortDebug::RemasteredHidden();
     }
-    // The parts the import leaves out, before the geometry check below: with its room geometry
-    // left out, an import loads without the reserved buffers.
     const auto hiddenPart = [&](const fs::path& path) {
       if (info.hidden.empty()) {
         return false;
@@ -765,6 +747,8 @@ void Initialize() {
       return part != nullptr && ImportPartHidden(info.hidden, part);
     };
     int partsLeftOut = 0;
+    const bool discLooks = info.import && !port::EnvFlag("MP_REMASTERED_ALL_LOOKS");
+    int discLooksLeftOut = 0;
     std::vector<fs::path> files;
     for (fs::recursive_directory_iterator it(modDir, fs::directory_options::skip_permission_denied, ec), end;
          !ec && it != end; it.increment(ec)) {
@@ -775,7 +759,6 @@ void Initialize() {
         }
         continue;
       }
-      // The Remastered import's diagnostics (reports/*.tsv), not game files.
       if (it.depth() == 0 && name == "reports" && it->is_directory(ec)) {
         it.disable_recursion_pending();
         continue;
@@ -785,16 +768,23 @@ void Initialize() {
           ++partsLeftOut;
           continue;
         }
+        uint32_t looseType = 0;
+        uint32_t looseId = 0;
+        if (discLooks && it.depth() == 0 && ParseLooseName(name, looseType, looseId) &&
+            PortRemastered::KeepsDiscLook(looseId)) {
+          ++discLooksLeftOut;
+          continue;
+        }
         files.push_back(it->path());
       }
     }
     if (partsLeftOut > 0) {
       Message(info.name + ": " + std::to_string(partsLeftOut) + " files left out (" + info.hidden + ")");
     }
-    // Geometry buffers are reserved at process startup (main.cpp) unless MP_FRAME_BUFFERS
-    // pins them at 1. Defer the WHOLE mod then, before even textures/sidecars can register:
-    // a partially active Remastered import is not a usable fallback. Keep mods_disabled as
-    // saved so the next process loads it. Reuse the file list (no second walk).
+    if (discLooksLeftOut > 0) {
+      Message(info.name + ": " + std::to_string(discLooksLeftOut) +
+              " files left on the disc version (bosses, Space Pirates, wet visor; MP_REMASTERED_ALL_LOOKS=1 serves them)");
+    }
     const bool roomGeometry = std::any_of(files.begin(), files.end(), [](const fs::path& file) {
       uint32_t id = 0;
       return PortRoomGeo::ParseFileName(PathString(file.filename()), id);
@@ -806,8 +796,6 @@ void Initialize() {
       continue;
     }
     if (roomGeometry) {
-      // A phone started without room geometry runs at the unscaled frame buffers; the
-      // reserved ones are taken before the next frame, ahead of the room that draws it.
       aurora_reserve_frame_buffers();
     }
     std::sort(files.begin(), files.end());
@@ -877,7 +865,7 @@ void Initialize() {
       }
       if (PortHudBars::ParseFileName(name, id)) {
         if (!hudFits) {
-          continue;  // the bars of a frame left out below
+          continue;
         }
         sHudBars[id] = PathString(file);
         continue;
@@ -908,12 +896,12 @@ void Initialize() {
           Message(info.name + ": " + relative + " is too big; ignored");
           continue;
         }
-        if (!textFits && type == 0x53545247 && // 'STRG'
+        if (!textFits && type == 0x53545247 &&
             PathString(file.parent_path().filename()) == PortRemastered::kTextFolder) {
           ++textLeftOut;
           continue;
         }
-        if (!hudFits && type == 0x46524D45 && // 'FRME'
+        if (!hudFits && type == 0x46524D45 &&
             PathString(file.parent_path().filename()) == PortRemastered::kHudFolder) {
           ++hudLeftOut;
           continue;
@@ -921,7 +909,7 @@ void Initialize() {
         loose[{type, id}] = {type, id, PathString(file), size, info.name};
         sResourceProviders[{type, id}] = PathString(modDir);
         looseMod[{type, id}] = modIndex;
-        if (type == 0x54585452) { // 'TXTR': an earlier mod's image was made for another texture
+        if (type == 0x54585452) {
           sNativeTextures.erase(id);
         }
         continue;
@@ -929,9 +917,6 @@ void Initialize() {
       const int32_t entry = DVDConvertPathToEntrynum(("/" + relative).c_str());
       DVDDir dir;
       if (entry < 0 || entry >= aurora_dvd_base_entry_count() || DVDFastOpenDir(entry, &dir)) {
-        // A movie the disc lacks is added: the game opens movies by name, and
-        // Trilogy's MP1 has none of the GameCube ones (the front end falls back
-        // to its own only when the GameCube name is missing).
         if (EndsWith(Lower(name), ".thp") && (entry < 0 || entry >= aurora_dvd_base_entry_count()) && size > 0 &&
             size <= kMaxFileSize) {
           addedMovies[Lower("/" + relative)] = {"/" + relative, {PathString(file), size, modIndex}};
@@ -963,8 +948,80 @@ void Initialize() {
     }
   }
 
-  // Dark Samus (PortEchoesSuits::kDarkBodies): the Echoes import's fit for each skeleton under
-  // every suit body of it, over whichever mod served that body, when the setting is on.
+  sDreadServedSuitModel = {0, 1, 2, 3};
+  if (!dreadDir.empty()) {
+    const PortDreadSamus::SuitOverride over = sDreadSuitOverride;
+    std::array<int, 4> model{};
+    bool exchanged = false;
+    for (int suit = 0; suit < 4; ++suit) {
+      model[size_t(suit)] = PortDreadSamus::SuitModelFor(over, suit);
+      exchanged = exchanged || model[size_t(suit)] != suit;
+    }
+    if (exchanged) {
+      std::vector<LooseResource> writes;
+      size_t missing = 0;
+      const auto serve = [&](uint32_t type, uint32_t to, uint32_t from) {
+        if (to == 0 || from == 0 || to == from) return;
+        const auto it = loose.find({type, from});
+        if (it == loose.end() || it->second.mod != PortDreadSamus::kModName) {
+          ++missing;
+          return;
+        }
+        LooseResource resource = it->second;
+        resource.id = to;
+        writes.push_back(std::move(resource));
+      };
+      const auto stemSuit = [](const char* stem) {
+        static constexpr const char* kStems[4] = {"samuspower", "samusgravity", "samusvaria", "samushyper"};
+        for (int i = 0; i < 4; ++i) {
+          if (std::strcmp(stem, kStems[i]) == 0) return i;
+        }
+        return -1;
+      };
+      constexpr uint32_t kCMDL = 0x434D444Cu, kCSKR = 0x43534B52u, kCINF = 0x43494E46u, kANCS = 0x414E4353u;
+      for (int suit = 0; suit < 4; ++suit) {
+        const int from = model[size_t(suit)];
+        if (from == suit) continue;
+        for (const auto& to : PortDreadSamus::kTargets) {
+          if (stemSuit(to.suit) != suit) continue;
+          for (const auto& src : PortDreadSamus::kTargets) {
+            if (stemSuit(src.suit) != from || src.cinf != to.cinf) continue;
+            serve(kCMDL, to.cmdl, src.cmdl);
+            serve(kCINF, PortDreadSamus::DreadCinf(to.cmdl), PortDreadSamus::DreadCinf(src.cmdl));
+            for (int slot = 0; slot < 2; ++slot) {
+              serve(kCSKR, to.cskr[slot], src.cskr[slot] != 0 ? src.cskr[slot] : src.cskr[0]);
+            }
+          }
+        }
+        if (suit == 3) {
+          serve(kCMDL, PortDreadSamus::kPhazonCutsceneAlias, PortDreadSamus::CutsceneBody(from));
+        }
+        serve(kCMDL, PortDreadSamus::FirstPersonCannon(suit), PortDreadSamus::FirstPersonCannon(from));
+        for (const auto& to : PortDreadSamus::kBallTargets) {
+          if (to.suit != suit) continue;
+          for (const auto& src : PortDreadSamus::kBallTargets) {
+            if (src.suit != from || src.spider != to.spider || src.ancs != to.ancs || src.cmdl != to.cmdl) continue;
+            serve(kANCS, PortModelVariant::Id(to.ancs, suit), PortModelVariant::Id(src.ancs, from));
+            serve(kCMDL, PortModelVariant::Id(to.low, suit), PortModelVariant::Id(src.low, from));
+          }
+        }
+      }
+      for (LooseResource& resource : writes) {
+        const uint32_t type = resource.type, id = resource.id;
+        loose[{type, id}] = std::move(resource);
+        sResourceProviders[{type, id}] = dreadDir;
+      }
+      sDreadServedSuitModel = model;
+      static constexpr const char* kModelNames[4] = {"Power", "Gravity", "Varia", "Metroid"};
+      PortLog::Write("dread: suit override %s%s: Power wears %s, Gravity %s, Varia %s, Phazon %s (%zu files, %zu "
+                     "missing)\n",
+                     PortDreadSamus::SuitOverrideName(over),
+                     PortDreadSamus::SuitOverridePlaceholder(over) ? " (not rigged yet: served as auto)" : "",
+                     kModelNames[model[0]], kModelNames[model[1]], kModelNames[model[2]], kModelNames[model[3]],
+                     writes.size(), missing);
+    }
+  }
+
   if (sPlayAsDarkSamus) {
     const auto echoes = [&](uint32_t type, uint32_t id) -> const LooseResource* {
       const auto it = loose.find({type, id});
@@ -972,8 +1029,8 @@ void Initialize() {
     };
     size_t served = 0;
     for (const auto& body : PortEchoesSuits::kDarkBodies) {
-      const LooseResource* cmdl = echoes(0x434D444Cu, PortEchoesSuits::DarkSamusId(body.cinf));      // 'CMDL'
-      const LooseResource* cskr = echoes(0x43534B52u, PortEchoesSuits::DarkSamusSkinId(body.cinf));  // 'CSKR'
+      const LooseResource* cmdl = echoes(0x434D444Cu, PortEchoesSuits::DarkSamusId(body.cinf));
+      const LooseResource* cskr = echoes(0x43534B52u, PortEchoesSuits::DarkSamusSkinId(body.cinf));
       if (cmdl == nullptr || cskr == nullptr) continue;
       for (const auto& [from, to] : {std::pair{cmdl, body.cmdl}, std::pair{cskr, body.cskr}}) {
         if (to == 0) continue;
@@ -984,7 +1041,6 @@ void Initialize() {
           sResourceProviders[{from->type, to}] = provider->second;
         }
       }
-      // Her own boots, visor and cannon: PortDreadSamus::Replaces, HasOwnCannon.
       if (body.cmdl != 0) {
         sEchoesBodies.insert(body.cmdl);
         sDarkSamusBodies.insert(body.cmdl);
@@ -997,9 +1053,6 @@ void Initialize() {
     }
   }
 
-  // The generated ball looks (port_ball_looks.h): with mods on or off, under
-  // every mod. A mod with a look of its own of a ball (the Remastered import)
-  // keeps all of it; the other looks are still made.
   {
     const bool wanted = PortDebug::GeneratedBallLooks() && !sSuspended;
     unsigned active = 0;
@@ -1021,21 +1074,16 @@ void Initialize() {
     PortBallLooks::SetState(wanted, active);
   }
 
-  // The picked suit colours (port_suit_colours.h): after the ball looks, whose
-  // generated textures they recolour too, and under every mod's own.
   {
     std::array<std::string, PortSuitColours::kSuitCount> served{};
     if (!sSuspended && !PortDebug::OriginalExperience()) {
       for (int suit = 0; suit < PortSuitColours::kSuitCount; ++suit) {
-        // One snapshot: the UI may change the picks meanwhile. Recorded even
-        // when nothing could be made, so Apply does not stay pending.
         const PortSuitColours::Picks picks = PortSuitColours::SuitPicks(suit);
         served[suit] = PortSuitColours::PicksKey(suit, picks);
         if (suit >= PortSuitColours::kDreadFirst) {
           if (dreadDir.empty()) {
             continue;
           }
-          // Only the import's own images: a later mod's stays.
           const auto source = [&](uint32_t id) {
             const auto found = sNativeTextures.find(id);
             return found != sNativeTextures.end() &&
@@ -1057,7 +1105,6 @@ void Initialize() {
     PortSuitColours::SetServed(served);
   }
 
-  // The bodies the Dread Samus import serves, for the game to leave out Prime's cannon on them.
   {
     std::string ids;
     for (const auto& t : PortDreadSamus::kBallTargets) {
@@ -1070,13 +1117,31 @@ void Initialize() {
       if (ownership.low) sDreadLowBalls.insert(model);
     }
     for (int suit = 0; suit < 4; ++suit) {
-      const auto it = loose.find({0x434D444Cu, PortDreadSamus::FirstPersonCannon(suit)});  // 'CMDL'
+      const auto it = loose.find({0x434D444Cu, PortDreadSamus::FirstPersonCannon(suit)});
       if (it != loose.end() && it->second.mod == PortDreadSamus::kModName) {
         sDreadCannons.insert(it->first.second);
       }
     }
+    if (!dreadDir.empty()) {
+      std::ifstream fits(PathFromString(dreadDir) / PortDreadSamus::kCannonFitName);
+      std::string line;
+      int read = 0;
+      while (fits.is_open() && std::getline(fits, line)) {
+        PortDreadSamus::CannonFit f;
+        int suit = -1;
+        if (std::sscanf(line.c_str(), "%d tip %f %f %f axis %f %f %f scale %f elbow %f %f %f", &suit, &f.tip[0],
+                        &f.tip[1], &f.tip[2], &f.axis[0], &f.axis[1], &f.axis[2], &f.scale, &f.elbow[0],
+                        &f.elbow[1], &f.elbow[2]) == 11 &&
+            suit >= 0 && suit < 4 && f.scale > 0.f) {
+          sDreadCannonFits[suit] = f;
+          sDreadCannonFitValid[suit] = true;
+          ++read;
+        }
+      }
+      PortLog::Write("dread: %d cannon fits (%s)\n", read, PortDreadSamus::kCannonFitName);
+    }
     for (const auto& [key, resource] : loose) {
-      if (key.first == 0x434D444C && resource.mod == PortDreadSamus::kModName) { // 'CMDL'
+      if (key.first == 0x434D444C && resource.mod == PortDreadSamus::kModName) {
         if (!PortDreadSamus::IsBody(key.second)) continue;
         sDreadBodies.insert(key.second);
         char text[12];
@@ -1085,7 +1150,7 @@ void Initialize() {
       }
     }
     for (const auto& [key, resource] : loose) {
-      if (key.first == 0x43494E46 && resource.mod == PortDreadSamus::kModName) { // 'CINF'
+      if (key.first == 0x43494E46 && resource.mod == PortDreadSamus::kModName) {
         sDreadSkeletons.insert(key.second);
       }
     }
@@ -1106,25 +1171,22 @@ void Initialize() {
       PortLog::Write("mods: %s serves %zu Samus body model(s):%s\n", PortEchoesSuits::kModName, sEchoesBodies.size(),
                      ids.c_str());
     }
-    // A beam's cannon variant: its ANCS and both models it names, all the mod's.
     const auto echoes = [&](uint32_t type, uint32_t id) {
       const auto it = loose.find({type, id});
       return it != loose.end() && it->second.mod == PortEchoesSuits::kModName;
     };
     bool gunModels = true;
     for (const auto& gun : PortEchoesSuits::kGuns) {
-      gunModels = gunModels && echoes(0x434D444Cu, PortEchoesSuits::Cannon(gun.cmdl));  // 'CMDL'
+      gunModels = gunModels && echoes(0x434D444Cu, PortEchoesSuits::Cannon(gun.cmdl));
     }
     for (const uint32_t ancs : PortEchoesSuits::kBeamAncs) {
-      if (gunModels && echoes(0x414E4353u, PortEchoesSuits::Cannon(ancs))) sEchoesGuns.insert(ancs);  // 'ANCS'
+      if (gunModels && echoes(0x414E4353u, PortEchoesSuits::Cannon(ancs))) sEchoesGuns.insert(ancs);
     }
     if (!sEchoesGuns.empty()) {
       PortLog::Write("mods: %s serves the arm cannon of %zu beam(s)\n", PortEchoesSuits::kModName, sEchoesGuns.size());
     }
   }
 
-  // Which loose resources each PAK takes. Ids no PAK holds are added to
-  // NoARAM.pak, which the game keeps loaded from boot.
   std::set<std::pair<uint32_t, uint32_t>> used;
   std::map<int32_t, std::shared_ptr<VirtualFile>> patched;
   std::vector<std::shared_ptr<VirtualFile>> extra;
@@ -1143,7 +1205,7 @@ void Initialize() {
     int32_t homeEntry = -1;
     for (const auto& [entry, path] : DiscPaks()) {
       if (entry >= aurora_dvd_base_entry_count()) {
-        continue; // a PortMods<n>.pak from before a reload
+        continue;
       }
       const auto whole = replaced.find(entry);
       Pending pak{entry, path, whole != replaced.end() ? whole->second.hostPath : std::string()};
@@ -1167,8 +1229,6 @@ void Initialize() {
       }
       pending.push_back(std::move(pak));
     }
-    // Resources are found by id alone, so an added id must not repeat under
-    // another type: a model would get the texture's bytes.
     std::vector<const LooseResource*> added;
     std::set<uint32_t> addedIds;
     for (const auto& [key, resource] : loose) {
@@ -1185,7 +1245,6 @@ void Initialize() {
         used.insert(key);
       }
     }
-    // NoARAM.pak takes what fits under kMaxFileSize, PortMods<n>.pak the rest.
     std::vector<std::vector<const LooseResource*>> groups(1);
     for (const Pending& pak : pending) {
       if (pak.entry == homeEntry) {
@@ -1230,7 +1289,6 @@ void Initialize() {
     PortLog::Write("mods: %d native texture(s)\n", int(sNativeTextures.size()));
   }
 
-  // Aurora holds pointers into the previous set until the new one is registered.
   const std::vector<std::shared_ptr<const VirtualFile>> previous = std::move(sFiles);
   sFiles.clear();
   sOverlayNames.clear();
@@ -1270,8 +1328,6 @@ void Initialize() {
   for (auto& [entry, file] : patched) {
     sFiles.push_back(std::move(file));
   }
-  // The game reopens every PAK it had at a reload, so a PortMods<n>.pak no longer
-  // needed stays, empty.
   while (int(extra.size()) < sExtraPaks) {
     auto file = std::make_shared<VirtualFile>(NewPak({}));
     file->discPath = "/" + ExtraPakName(int(extra.size())) + ".pak";
@@ -1319,4 +1375,4 @@ void Initialize() {
   PortLog::Write("mods: %d disc file(s) served from %s\n", sStatus.overlays, sStatus.folder.c_str());
 }
 
-} // namespace PortMods
+}

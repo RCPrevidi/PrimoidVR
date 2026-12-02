@@ -59,20 +59,17 @@ public:
 CHECK_SIZEOF(CBouncyGrenadeData, 0x3c)
 
 class CBouncyGrenade : public CPhysicsActor {
-  friend struct PortEntitySchema; // save-state field schema (platform/include/port_entity_schema.h)
+  friend struct PortEntitySchema;
 public:
-  // CEntity
   ~CBouncyGrenade() override;
   DECLARE_TYPES_MATCH_OR_ACCEPT;
   void Think(float dt, CStateManager& mgr) override;
 
-  // CActor
   void AddToRenderer(const CFrustumPlanes& frustum, const CStateManager& mgr) const override;
   void Render(const CStateManager& mgr) const override;
   rstl::optional_object< CAABox > GetTouchBounds() const override;
   void Touch(CActor& act, CStateManager& mgr) override;
 
-  // CPhysicsActor
   void CollidedWith(const TUniqueId& id, const CCollisionInfoList& list,
                     CStateManager& mgr) override;
 
@@ -80,6 +77,10 @@ public:
                  const CTransform4f& xf, const CModelData& mData, const CActorParameters& actParams,
                  TUniqueId parentId, const CBouncyGrenadeData& data, float velocity,
                  float explodePlayerDistance);
+
+#ifdef TARGET_PC
+  bool PortExplodeHarmless(CStateManager& mgr);
+#endif
 
 private:
   void Explode(CStateManager& mgr, TUniqueId uid);
@@ -98,4 +99,4 @@ private:
 };
 CHECK_SIZEOF(CBouncyGrenade, (VERSION >= VERSION_GM8P_00 ? 0x2c8 : 0x2b8))
 
-#endif // _CBOUNCYGRENADE
+#endif

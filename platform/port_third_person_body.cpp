@@ -1,12 +1,15 @@
-// The third-person camera's animated body; see port_third_person_body.h.
 #include "port_third_person_body.h"
+#include "port_cannon_anim.h"
+#include "port_samus_hand.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
 
 #include "port_dread_samus_mod.h"
+#include "port_log.h"
 #include "port_shell.h"
 #include "port_third_person.h"
 
@@ -18,6 +21,7 @@
 #include "Kyoto/Math/CRelAngle.hpp"
 #include "MetroidPrime/TCastTo.hpp"
 #include "Kyoto/Graphics/CModel.hpp"
+#include "Kyoto/Graphics/CCubeModel.hpp"
 #include "Kyoto/Math/CTransform4f.hpp"
 #include "Kyoto/Math/CMath.hpp"
 #include "Kyoto/Math/CVector3f.hpp"
@@ -38,6 +42,15 @@
 #include "MetroidPrime/Player/CPlayer.hpp"
 #include "MetroidPrime/Player/CPlayerState.hpp"
 #include "MetroidPrime/Tweaks/CTweakPlayerRes.hpp"
+#include "MetroidPrime/Weapons/WeaponCommon.hpp"
+#include "port_freecam.h"
+#include "Kyoto/Graphics/CGX.hpp"
+#include "Kyoto/Animation/CSkinRules.hpp"
+#include "Kyoto/Animation/CSkinnedModel.hpp"
+#include "MetroidPrime/CRainSplashGenerator.hpp"
+#include "samus_kick_stomp.h"
+#include "samus_run_cycle.h"
+#include "port_samus_grip_data.inc"
 
 #include <dolphin/gx.h>
 
@@ -48,33 +61,18 @@
 namespace PortThirdPersonBody {
 namespace {
 
-// The cutscene Samus ANCS that carry the locomotion clips, best first. C2E1F513 has them all
-// (it is in the Metroid1-6 paks); the rest only the ready pose, so the body stands in them.
 constexpr uint32_t kAncsCandidates[] = {0xC2E1F513, 0x1413466E, 0x27550808,
                                         0x0C6B791C, 0x58673D8D, 0xC2BF3133};
-// The suit CScriptPlayerActor draws with the Phazon indirect-texture pass.
 constexpr int kPhazonChar = 3;
-// The scale the game's own CScriptPlayerActor cutscene Samus uses in its SCLY (1.799, measured; the
-// clip is 1.756 m tall at scale 1). The suit and cannon are scaled alike, so the locators follow.
 constexpr float kBodyScale = 1.799f;
 
 struct ClipNames {
   const char* a;
   const char* b;
 };
-// Standing: the relaxed ready, the pose the stop ends in (B_ready_samus, the cannon levelled,
-// stands in a lunge side-on, and turning into it from the stop's end swung the body a quarter
-// turn). Walking back keeps B_ready_samus above the hips (s.ready).
 constexpr ClipNames kIdle{"B_rready_samus", "B_ready_samus"};
 constexpr ClipNames kStop{"B_intorreadyfromwalk_samus", "B_rready_samus"};
-// The walk clips (B_walkgun_samus is not one: the aim clips over the legs raise the cannon at
-// any speed), each with the one that stands in where a set lacks it. The other sets give the
-// ones the body's lacks: a walk back (the Phazon struggle's) and a sprint (Thardus's). The
-// snow walks (B_walk_samus_snow, B_walk_insnow_samus) are not: they are the walk's frames.
-// Each plays by the ground covered, backward when the body moves the other way; the walk back
-// plays forward as the body moves back.
 enum LocoSlot { kWalkBack, kSlowWalk, kWalk, kSlowRun, kFastRun, kLocoSlots };
-// How fast the legs turn to a new strafe direction (radians per second): a quarter turn in 0.2 s.
 constexpr float kLegTurnSpeed = 8.f;
 constexpr ClipNames kLoco[kLocoSlots] = {{"Phazon_Struggle_walkback", nullptr},
                                          {"B_slowwalk_samus", "B_walk_samus"},
@@ -82,23 +80,10 @@ constexpr ClipNames kLoco[kLocoSlots] = {{"Phazon_Struggle_walkback", nullptr},
                                          {"B_slowrunloop_samus", "B_walk_samus"},
                                          {"Thardus_fastrun_samus", nullptr}};
 constexpr float kLocoDir[kLocoSlots] = {-1.f, 1.f, 1.f, 1.f, 1.f};
-// How finely Measure samples the feet: over a walk loop, and over the Stop clip.
 constexpr int kLeadSamples = 16;
 constexpr int kStopSamples = 32;
-// The walk clips by speed, slowest first (LocoWeights): forward, and back (the walk back alone,
-// played as fast as the ground goes: there is no shipped run back; the forward ones reversed
-// without it).
 constexpr LocoSlot kForwardTiers[] = {kSlowWalk, kWalk, kSlowRun, kFastRun};
 constexpr LocoSlot kBackTiers[] = {kWalkBack};
-// The clips played once (or held) for a stance or over the upper body, as phases of the clip:
-// from, to (held there once reached). The jump is the run-and-jump's push-off into its tuck; the
-// fall the hangar landing's descent, the legs reaching down for the ground, under the tuck's upper
-// body (held; the tuck alone read as a frozen hunch, and the landing's own upper body leans back
-// out of a flip; the crater jump's drop is a dive, crouched with an arm flung up); the landing
-// that clip's touchdown on from there, its crouch and rise (after it she turns to the ship), so
-// the fall flows into it; the flinch the Omega intro's lean back from the blast; the scan the
-// scan cutscene's hand at the visor. Their root height is held at the skeleton's (Ground): the
-// player's own movement carries the body.
 struct OneShot {
   const char* name;
   float from;
@@ -107,30 +92,14 @@ struct OneShot {
 constexpr OneShot kJump{"01_Intro_Hanger_runandjump_samus", 0.66f, 0.7f};
 constexpr OneShot kFall{"01_Intro_Hanger_landintoship_samus", 0.03f, 0.04f};
 constexpr OneShot kLand{"01_Intro_Hanger_landintoship_samus", 0.05f, 0.3f};
-// The flinch ends back at the ready (0.36): from 0.38 she raises the cannon overhead.
 constexpr OneShot kFlinch{"Omega_Intro_Samus_01_flinch", 0.2f, 0.36f};
 constexpr OneShot kScan{"Scan_Cine_forward", 0.03f, 0.03f};
-// Turning in place, the turn clip's legs step around as far as the player has turned (TurnPhase):
-// B_180turn_samus, half a turn (its root carries the turn, which the body drops: the player's
-// own turn carries it). samus_turnaround does not turn: the cutscene turns the actor. The
-// clip's root turn is sampled this finely (Measure).
 constexpr const char* kTurn = "B_180turn_samus";
 constexpr int kTurnSamples = 32;
-// Facing turning faster than this (radians a second) turns the legs.
 constexpr float kTurnRate = 0.5f;
-// A hit of at least this much flinches the body: what makes the first-person cannon jolt
-// (CPlayerGun::TakeDamage), so heat and poison don't.
 constexpr float kFlinchDamage = 10.f;
-// The flinch eases in and out over these, in seconds.
 constexpr float kFlinchIn = 0.1f;
 constexpr float kFlinchOut = 0.3f;
-// The aim clips by cell of the 3x3 grid (AimGridWeights: row 0 down, 1 level, 2 up; columns as
-// named, which Build checks against where each clip points the cannon). Each clip turns the
-// cannon from the ready aim to its own and holds it from about 60% on: the body takes the held
-// pose (kAimHold). B_ready_samus is the level aim. The ANCS has no level-left clip, so that cell
-// is the level aim too (the shoulder turns the rest of the way, AimArm; half of downl and upl
-// points the cannon only 30 degrees left, their arms are too far apart to blend), and no
-// down-centre clip, so that one is half of each down clip.
 constexpr const char* kReady = "B_ready_samus";
 constexpr float kAimHold = 0.999f;
 constexpr const char* kAimNames[9][2] = {
@@ -139,8 +108,6 @@ constexpr const char* kAimNames[9][2] = {
     {kReady, nullptr},                {"B_aimrright_samus", nullptr},
     {"B_aimr45upl_samus", nullptr},   {"B_aimr45upc_samus", nullptr},
     {"B_aimr45upr_samus", nullptr}};
-// A clip's pose: each segment's rotation and offset as RecalcPoseBuilder puts them in the pose
-// builder. Segment ids are small (CAnimData keeps 100 for its pose history).
 constexpr int kSegs = 128;
 struct Pose {
   CQuaternion rot[kSegs];
@@ -150,14 +117,10 @@ struct AimCell {
   int clip[2];
   float weight[2];
 };
-// The other cutscene ANCS on the body's skeleton (CINF 19C53902's segments): the jumps, landings,
-// turns and walks back the body's own set lacks. Each is sampled by an animation tree of its own
-// (a CModelData never drawn) and its pose put on the body's bones.
 constexpr uint32_t kSkeletonSets[] = {
     0xC2E1F513, 0x1413466E, 0x7FE82575, 0xBD389167, 0xA7C039CB, 0x863C1B6A, 0xBAD39B59,
     0xF7EF3A25, 0x58673D8D, 0x4082E602, 0x27550808, 0x2170BFFC, 0x3B448D15, 0xFD49BDDE,
     0x0FA35B51, 0xD31EFEFE, 0x0C6B791C, 0xC8943F0F, 0xA64B8017, 0xDF9B8A9B, 0x62F4E61D};
-// A clip of any of those sets.
 struct Clip {
   CAnimData* data = nullptr;
   int index = -1;
@@ -166,80 +129,66 @@ struct Clip {
 };
 
 struct State {
-  // Loading (as CScriptPlayerActor::LoadSuit).
   int wantChar = -1;
   int loadedChar = -1;
   uint32_t ancs = 0;
   std::unique_ptr<TCachedToken<CModel>> suitModel;
   std::unique_ptr<TToken<CSkinRules>> suitSkin;
-  // Built.
   std::unique_ptr<CModelData> body;
-  rstl::vector<CSegId> segs; // the segments RecalcPoseBuilder poses
-  bool posed[kSegs] = {};     // which segments segs holds
-  bool upper[kSegs] = {};     // Spine_1 and everything under it: what the aim clips pose
-  bool freeArm[kSegs] = {};   // the arm without the cannon: it swings with the walk while aiming
-  CSegId hips = CSegId::Invalid(); // the top posed bone, which carries a clip's height
-  float hipsHeight = 0.f;          // its height in the skeleton
-  CSegId spine = CSegId::Invalid(); // Spine_1, the upper body's top bone
+  rstl::vector<CSegId> segs;
+  bool posed[kSegs] = {};
+  bool upper[kSegs] = {};
+  bool freeArm[kSegs] = {};
+  CSegId hips = CSegId::Invalid();
+  float hipsHeight = 0.f;
+  CSegId spine = CSegId::Invalid();
   int idle = -1;
-  int ready = -1; // B_ready_samus, the cannon levelled: the backpedal's and walk-back's upper body
+  int ready = -1;
   int stop = -1;
   Clip loco[kLocoSlots];
-  // Measured by Build: each walk clip's ground speed (world units per second), the ground one
-  // loop covers, and where in the loop the left foot is furthest forward (Measure).
   float locoSpeed[kLocoSlots] = {};
   float locoStride[kLocoSlots] = {};
   float locoPeak[kLocoSlots] = {};
-  // The left ankle's lead over the right along the facing (model units), over each walk clip's
-  // loop and over the whole Stop clip (Measure; StopStart).
   float locoLead[kLocoSlots][kLeadSamples] = {};
   float stopLead[kStopSamples] = {};
-  float stopStart = 0.f; // the Stop clip's phase this stop began at (StopStart)
+  float stopStart = 0.f;
   Clip jump, fall, land, flinch, scan, turn;
-  float turnYaw[kTurnSamples + 1] = {}; // the turn clip's root turn at each sample, unwrapped
-  // Turning in place: the facing last tick (radians), how far the body has turned since it
-  // started (TurnPhase), and the turn clip's share of the idle, eased.
+  float turnYaw[kTurnSamples + 1] = {};
   bool haveYaw = false;
   float lastYaw = 0.f, turned = 0.f, turnWeight = 0.f;
   AimCell aim[9] = {};
   bool aimLayer = false;
-  // The cannon's yaw and pitch in each aim cell (radians, model space, + right and up), and
-  // the grid's extents about the ready pose's (aimCentre).
   float aimYaw[9] = {};
   float aimPitch[9] = {};
   float gridLeft = 0.f, gridRight = 0.f, gridDown = 0.f, gridUp = 0.f;
-  // Animating.
   Stance stance = Stance::Idle;
   float stanceWeight[int(Stance::Count)] = {1.f};
   float locoWeight[kLocoSlots] = {};
-  float stride = 0.f;     // where the feet are, in loops; each walk clip is at stride + its peak
-  bool legsBack = false;  // the legs walk back (LegsBackward)
-  // The procedural backpedal (Backpedal): each leg's hip, knee, ankle and ball (left, right), their
-  // lengths, and the ready pose's ankles and balls (model space, unscaled), measured by Build.
+  float stride = 0.f;
+  bool legsBack = false;
   CSegId leg[2][4] = {{CSegId::Invalid(), CSegId::Invalid(), CSegId::Invalid(), CSegId::Invalid()},
                       {CSegId::Invalid(), CSegId::Invalid(), CSegId::Invalid(), CSegId::Invalid()}};
   bool legs = false;
+  bool underRightHip[kSegs] = {};
   float thigh[2] = {}, shin[2] = {};
   CVector3f restAnkle[2] = {CVector3f::Zero(), CVector3f::Zero()};
-  CVector3f restBall[2] = {CVector3f::Zero(), CVector3f::Zero()}; // from the ankle
-  float backLoop = 0.f;   // ground one backpedal loop covers (world units)
-  float backDuty = kBackDuty; // the share of a loop each foot is planted, last pose
-  float backWeight = 0.f; // the backpedal's share of the walk, eased
-  float backCrouch = 0.f; // how far it lowered the hips last pose (model units; thirdperson feet)
-  float stepAngle = 3.14159265f; // the way the procedural gait goes from the facing (+ right), eased
-  float legYaw = 0.f;     // the legs' turn from the facing (LegYaw), eased
-  float clock = 0.f;      // seconds, for the clips that play by time (ready, aim)
-  float stanceTime[int(Stance::Count)] = {}; // seconds since each stance was last entered
-  float airTime = 0.f;    // seconds off the ground
-  float slowTime = 0.f;   // seconds under kStandSpeed
-  float brakeTime = 0.f;  // seconds braking (kBrakeDecel), the time under kBrakeHold after it too
-  float lastSpeed = 0.f;  // ground speed last tick
-  // Where the player and the platform it rides stood last tick (GroundVelocity).
+  CVector3f restBall[2] = {CVector3f::Zero(), CVector3f::Zero()};
+  float backLoop = 0.f;
+  float backDuty = kBackDuty;
+  float backWeight = 0.f;
+  float backCrouch = 0.f;
+  float stepAngle = 3.14159265f;
+  float legYaw = 0.f;
+  float clock = 0.f;
+  float stanceTime[int(Stance::Count)] = {};
+  float airTime = 0.f;
+  float slowTime = 0.f;
+  float brakeTime = 0.f;
+  float lastSpeed = 0.f;
   bool haveLast = false;
   CVector3f lastPos = CVector3f::Zero(), lastPlatformPos = CVector3f::Zero();
   CVector3f lastVelocity = CVector3f::Zero();
   TUniqueId lastPlatform = kInvalidUniqueId;
-  // The last stance changes, oldest first (thirdperson feet): when, to what, at what speeds.
   struct Change {
     float clock;
     Stance to;
@@ -247,35 +196,29 @@ struct State {
   };
   Change changes[8] = {};
   int changeCount = 0;
-  float flinchTime = -1.f; // seconds into the flinch; < 0 none
+  float flinchTime = -1.f;
   float scanWeight = 0.f;
-  float gunUp = 0.f;      // seconds the cannon stays raised (NoteShot)
+  float gunUp = 0.f;
   float gridU = 0.f, gridV = 0.f, gridSpeedU = 0.f, gridSpeedV = 0.f;
-  // How far the shoulder turned the aim clips' cannon onto the aim, and how far it still misses
-  // (radians; thirdperson feet).
   float armTurn = 0.f, armMiss = 0.f;
   float poseYaw = 0.f, posePitch = 0.f, aimYawNow = 0.f, aimPitchNow = 0.f;
-  CVector3f pivot = CVector3f::Zero(); // the shoulder, as last posed (model space, unscaled)
+  CVector3f pivot = CVector3f::Zero();
   bool animating = false;
-  // The other sets (kSkeletonSets), built once the body is.
+  bool legOnly = false;
   std::vector<std::pair<uint32_t, std::unique_ptr<CModelData>>> sets;
   bool allSets = false;
-  std::string setNotes; // the sets left out, and why (thirdperson clips)
-  // Debug (PinClip): the clip held instead of the movement's, and where in it.
+  std::string setNotes;
   Clip pinned;
   float pinPhase = 0.f;
-  float pinYaw = 0.f; // degrees, to look at a pinned pose from the front
-  // Aiming the cannon: the shoulder that turns, the locators that give the cannon's axis.
+  float pinYaw = 0.f;
   CSegId shoulder = CSegId::Invalid();
   CSegId gunSeg = CSegId::Invalid();
   CSegId muzzleSeg = CSegId::Invalid();
-  CQuaternion shoulderPose = CQuaternion::NoRotation(); // the clips', before the aim
-  bool advanced = false; // the pose was rebuilt since the last AimArm (shoulderPose is stale)
+  CQuaternion shoulderPose = CQuaternion::NoRotation();
+  bool advanced = false;
   bool haveAim = false;
   CVector3f aimPoint = CVector3f::Zero();
   float aimWeight = 0.f;
-  // The grapple: the other arm reaches for the grapple point while the beam is out (no Samus
-  // ANCS has a grapple clip). Its shoulder and elbow turn; the hand is the beam's end.
   CSegId reachShoulder = CSegId::Invalid();
   CSegId reachElbow = CSegId::Invalid();
   CSegId reachHand = CSegId::Invalid();
@@ -283,21 +226,15 @@ struct State {
   CQuaternion reachElbowPose = CQuaternion::NoRotation();
   CVector3f reachPoint = CVector3f::Zero();
   float reachWeight = 0.f;
-  // The Phazon suit's indirect-texture pass (as CScriptPlayerActor's).
   rstl::optional_object<TCachedToken<CTexture>> phazonTex;
   float phazonAngle = 0.f;
-  // The cannon.
   int beam = -1;
   std::unique_ptr<TToken<CModel>> beamModel;
   std::unique_ptr<CModelData> beamData;
-  // The muzzle as Render last posed it, for the charge effect (TakeMuzzle).
   CTransform4f muzzle = CTransform4f::Identity();
   bool muzzleDrawn = false;
 };
 State s;
-// The procedural backpedal: the walk-back clip covers 0.88 u/s, so at Samus's ~1.9 u/s backward
-// it plays over twice its speed, and its stance stays splayed; the forward walks reversed swing
-// the arms and land heel first, which reads as a moonwalk (#216).
 BackWalk sBackWalk = BackWalk::Procedural;
 
 int CharIdx(const CStateManager& mgr) {
@@ -324,7 +261,10 @@ int CharIdx(const CStateManager& mgr) {
   return charIdx;
 }
 
+void VrForgetBody();
+
 void Drop() {
+  VrForgetBody();
   s.suitModel.reset();
   s.suitSkin.reset();
   s.pinned = Clip();
@@ -391,7 +331,13 @@ bool IsAncestor(const CCharLayoutInfo& layout, CSegId ancestor, CSegId seg) {
   return false;
 }
 
-// The cannon arm: the shoulder above GUN_LCTR (the cannon's mount), Charge_LCTR its muzzle.
+constexpr int kLayoutSegs = 100;
+void SubtreeTable(const CCharLayoutInfo& layout, CSegId root, bool out[kSegs]) {
+  for (int i = 0; i < kSegs; ++i) {
+    out[i] = i < kLayoutSegs && root != CSegId::Invalid() && IsAncestor(layout, root, CSegId(i));
+  }
+}
+
 void FindAimBones(const CAnimData& data) {
   const CCharLayoutInfo& layout = *data.GetCharLayoutInfo();
   s.shoulder = CSegId::Invalid();
@@ -410,7 +356,6 @@ void FindAimBones(const CAnimData& data) {
   }
 }
 
-// The grapple arm: the left one, the hand's knuckles (L_middle_1) its end.
 void FindReachBones(const CAnimData& data) {
   const CCharLayoutInfo& layout = *data.GetCharLayoutInfo();
   s.reachShoulder = layout.GetSegIdFromString(rstl::string_l("L_shoulder"));
@@ -423,8 +368,6 @@ void FindReachBones(const CAnimData& data) {
   }
 }
 
-// Turns seg by the model-space turn over its local pose (composed as BuildTransform composes
-// the parents' rotations, root first).
 void TurnSeg(CHierarchyPoseBuilder& pb, const CCharLayoutInfo& layout, CSegId seg, const CQuaternion& pose,
              const CQuaternion& turn) {
   CQuaternion parentRot = CQuaternion::NoRotation();
@@ -434,24 +377,15 @@ void TurnSeg(CHierarchyPoseBuilder& pb, const CCharLayoutInfo& layout, CSegId se
   pb.Insert(seg, parentRot.BuildInverted() * turn * parentRot * pose);
 }
 
-// The cannon's muzzle for GUN_LCTR at `gun` and Charge_LCTR at `charge` (one space; `scale` turns
-// the cannon box's metres into it): its bore is GUN_LCTR toward the result. The cinematic beam,
-// drawn at GUN_LCTR, has its barrel along its own +X through its origin, the muzzle at the box's
-// far end; Charge_LCTR sits off that line, above the barrel, so its line would aim and fire from
-// beside the cannon. The dread-samus body's own cannon: Charge_LCTR. The echoes-suits bodies are
-// skinned to Prime's skeleton, their cannon where Prime's beam would be: the beam's reach.
 CVector3f BoreTip(const CTransform4f& gun, const CVector3f& charge, float scale) {
   if (PortDreadSamus::ReplacesWithDread(PortDreadSamus::CutsceneBody(s.loadedChar))) {
     return charge;
   }
-  // Until the beam's model loads, as far out as Charge_LCTR.
   const float reach =
       s.beamData ? s.beamData->GetBounds().GetMaxPoint().GetX() * scale : gun.TransposeMultiply(charge).GetX();
   return gun * CVector3f(reach, 0.f, 0.f);
 }
 
-// Turns the shoulder so the cannon's bore (BoreTip) runs through the aim point, by s.aimWeight,
-// over the clip's pose. All in the body's unscaled model space.
 void AimArm(const CStateManager& mgr, CAnimData& data) {
   if (s.shoulder == CSegId::Invalid()) {
     return;
@@ -466,7 +400,6 @@ void AimArm(const CStateManager& mgr, CAnimData& data) {
   if (s.aimWeight <= 0.f) {
     return;
   }
-  // The body's transform, as CPlayer::Render places it.
   const CPlayer& player = *mgr.GetPlayer();
   CTransform4f bodyXf = player.GetTransform();
   CVector3f origin = bodyXf.GetTranslation();
@@ -490,7 +423,6 @@ void AimArm(const CStateManager& mgr, CAnimData& data) {
   if (!(muzzle - gun).CanBeNormalized() || (target - pivot).Magnitude() < 1.f) {
     return;
   }
-  // Turning about the shoulder moves the muzzle too: a few passes settle on the line.
   CQuaternion turn = CQuaternion::NoRotation();
   for (int i = 0; i < 3; ++i) {
     const CVector3f axis = turn.Transform(muzzle - gun).AsNormalized();
@@ -507,8 +439,6 @@ void AimArm(const CStateManager& mgr, CAnimData& data) {
     weight *= kAimMaxRadians / angle;
   }
   turn = CQuaternion::Slerp(CQuaternion::NoRotation(), turn, weight);
-  // The turn is in model space; the shoulder's rotation is local to its parent's.
-  // (Composed as BuildTransform composes them, root first.)
   const CCharLayoutInfo& layout = *data.GetCharLayoutInfo();
   CQuaternion parentRot = CQuaternion::NoRotation();
   for (CSegId seg = layout.GetOriginalParent(s.shoulder); seg != CSegId::Character();
@@ -523,9 +453,6 @@ void AimArm(const CStateManager& mgr, CAnimData& data) {
                   : 0.f;
 }
 
-// Points the grapple arm at the grapple point by s.reachWeight: the shoulder puts the hand on the
-// line to it, then the elbow straightens the forearm along it. fresh: the clip pose was rebuilt
-// since the last call (the saved poses are stale).
 void ReachArm(const CStateManager& mgr, CAnimData& data, bool fresh) {
   if (s.reachShoulder == CSegId::Invalid()) {
     return;
@@ -562,9 +489,6 @@ void ReachArm(const CStateManager& mgr, CAnimData& data, bool fresh) {
   if (!upper.CanBeNormalized() || !fore.CanBeNormalized() || !line.CanBeNormalized()) {
     return;
   }
-  // Two-bone IK: the hand on the line to the point, the arm nearly straight, the elbow bent down
-  // and out (toward the hint) whatever the clip had the arm doing. One shortest arc from the clip's
-  // arm, often hanging back, twisted the whole arm about and turned it as the clip moved.
   const float l1 = upper.Magnitude();
   const float l2 = fore.Magnitude();
   const CVector3f dir = line.AsNormalized();
@@ -579,7 +503,6 @@ void ReachArm(const CStateManager& mgr, CAnimData& data, bool fresh) {
   pole = pole.AsNormalized();
   const CVector3f wantElbow = shoulder + dir * along + pole * out;
   const CVector3f wantHand = shoulder + dir * reach;
-  // The shoulder carries the upper arm onto the new elbow and turns the bend into the new plane.
   const CVector3f wantUpper = (wantElbow - shoulder).AsNormalized();
   CQuaternion turn = CQuaternion::ShortestRotationArc(upper.AsNormalized(), wantUpper);
   const CVector3f bend = turn.Transform(fore);
@@ -591,7 +514,6 @@ void ReachArm(const CStateManager& mgr, CAnimData& data, bool fresh) {
   }
   TurnSeg(pb, layout, s.reachShoulder, s.reachShoulderPose,
           CQuaternion::Slerp(CQuaternion::NoRotation(), turn, s.reachWeight));
-  // The elbow then hinges the hand onto the line.
   const CVector3f pivot = position(s.reachElbow);
   const CVector3f nowFore = position(s.reachHand) - pivot;
   const CVector3f toHand = wantHand - pivot;
@@ -604,12 +526,10 @@ void ReachArm(const CStateManager& mgr, CAnimData& data, bool fresh) {
 
 float Wrap(float phase) { return phase - std::floor(phase); }
 
-// a to b by t on the short way, as CAnimTreeBlend slerps its two children.
 CQuaternion Blend(const CQuaternion& a, const CQuaternion& b, float t) {
   const float dot = CQuaternion::Dot(a, b);
   const CQuaternion to = dot < 0.f ? CQuaternion(-b.GetScalar(), -b.GetVector()) : b;
   if (std::fabs(dot) > 0.9995f) {
-    // Too close for Slerp's 1/sin: the straight line, normalized.
     return CQuaternion((1.f - t) * a.GetScalar() + t * to.GetScalar(),
                        (1.f - t) * a.GetVector() + t * to.GetVector())
         .BuildNormalized();
@@ -617,11 +537,10 @@ CQuaternion Blend(const CQuaternion& a, const CQuaternion& b, float t) {
   return CQuaternion::Slerp(a, to, t);
 }
 
-// The pose of clip at phase 0..1, sampled by the body's own animation tree into the pose
-// builder (offsets first back to the skeleton's, as a clip without an offset track leaves them).
-// A clip of another set is sampled by that set's tree, its offsets moved onto the body's bones (a
-// suit's bones may be longer or shorter than the set's: each keeps the clip's change to it).
+unsigned sSamples = 0;
+
 void Sample(const Clip& clip, float phase, Pose& out) {
+  ++sSamples;
   CAnimData& data = *clip.data;
   data.SetAnimation(CAnimPlaybackParms(clip.index, -1, 1.f, true), true);
   data.SetPhase(phase);
@@ -646,15 +565,11 @@ void Sample(const Clip& clip, float phase, Pose& out) {
 
 void Sample(CAnimData& data, int clip, float phase, Pose& out) { Sample(Clip{&data, clip}, phase, out); }
 
-// Whether the body plays a clip of set id (the rest are built only to list and pin): the walk
-// back, the sprint, the jump and landing, the fall, the flinch.
 bool SetWired(uint32_t id) {
   return id == 0xA7C039CB || id == 0xBD389167 || id == 0x1413466E || id == 0x7FE82575 ||
          id == 0x58673D8D;
 }
 
-// Builds the other sets (all of kSkeletonSets with all, else only those the body plays from),
-// each in the body's suit where it has it.
 void BuildSets(bool all) {
   if (all && s.allSets) {
     return;
@@ -664,7 +579,6 @@ void BuildSets(bool all) {
         std::any_of(s.sets.begin(), s.sets.end(), [id](const auto& e) { return e.first == id; })) {
       continue;
     }
-    // Most are in one world's PAK, which only that world has loaded: those come off the disc.
     if (!gpResourceFactory->GetResLoader().PortLoadable(id)) {
       char line[80];
       std::snprintf(line, sizeof(line), "%08X not on the disc\n", id);
@@ -677,7 +591,6 @@ void BuildSets(bool all) {
     const CAnimRes res(id, charIdx, CVector3f(kBodyScale, kBodyScale, kBodyScale), 0, true);
     std::unique_ptr<CModelData> set(new CModelData(res));
     const CCharLayoutInfo& layout = *set->GetAnimationData()->GetCharLayoutInfo();
-    // Only a set with every bone the body poses.
     const auto missing = std::count_if(s.segs.begin(), s.segs.end(),
                                        [&](const CSegId& seg) { return !layout.ContainsSegment(seg); });
     if (missing == 0) {
@@ -691,7 +604,6 @@ void BuildSets(bool all) {
   s.allSets = s.allSets || all;
 }
 
-// The clip called name in the body's set, else the first other set that has it.
 Clip FindClip(const char* name) {
   CAnimData* body = s.body->AnimationData();
   int i = body->GetCharacterInfo().GetAnimationIndex(rstl::string_l(name));
@@ -708,15 +620,11 @@ Clip FindClip(const char* name) {
   return Clip();
 }
 
-// The clip with the first name, else the second.
 Clip FindClip(const ClipNames& n) {
   const Clip clip = FindClip(n.a);
   return clip.Valid() || n.b == nullptr ? clip : FindClip(n.b);
 }
 
-// Holds pose p's hips at most at the skeleton's height: a clip's jump or fall carries the body
-// up and down by its hips (6 m up in the run-and-jump, 18 m down the crater), the player's own
-// movement does here. Crouches stay.
 void Ground(Pose& p) {
   if (s.hips != CSegId::Invalid()) {
     CVector3f& off = p.off[s.hips.val()];
@@ -726,13 +634,11 @@ void Ground(Pose& p) {
 
 float Duration(const Clip& clip) { return std::max(clip.data->GetAnimationDuration(clip.index), 0.1f); }
 
-// How long shot plays in clip before it holds, in seconds, and its phase t seconds in.
 float ShotSeconds(const Clip& clip, const OneShot& shot) { return (shot.to - shot.from) * Duration(clip); }
 float ShotPhase(const Clip& clip, const OneShot& shot, float t) {
   return std::min(shot.from + t / Duration(clip), shot.to);
 }
 
-// Blends pose p over acc by w (the upper body's bones only, with upperOnly).
 void Overlay(Pose& acc, const Pose& p, float w, bool upperOnly) {
   if (w <= 0.f) {
     return;
@@ -747,7 +653,6 @@ void Overlay(Pose& acc, const Pose& p, float w, bool upperOnly) {
   }
 }
 
-// Puts pose p on the body.
 void ApplyPose(CAnimData& data, const Pose& p) {
   CHierarchyPoseBuilder& pb = data.PoseBuilder();
   for (const CSegId& seg : s.segs) {
@@ -757,8 +662,6 @@ void ApplyPose(CAnimData& data, const Pose& p) {
   data.SetPoseBuilderValid(false);
 }
 
-// Adds pose p at weight w to the running blend acc (of total weight total so far): each
-// addition slerps toward it by its share, so two poses blend as CAnimTreeBlend blends them.
 void Mix(Pose& acc, float& total, const Pose& p, float w, bool upperOnly) {
   if (w <= 0.f) {
     return;
@@ -786,7 +689,6 @@ CVector3f SegPosition(const CAnimData& data, CSegId seg) {
   return xf.GetTranslation();
 }
 
-// Pose (built last) as the cannon's yaw and pitch: its bore (BoreTip).
 void CannonAngles(const CAnimData& data, float& yaw, float& pitch) {
   CTransform4f gun = CTransform4f::Identity();
   data.GetPoseBuilder().BuildTransform(s.gunSeg, gun);
@@ -804,8 +706,6 @@ Pose sBlended;
 Pose sUpper;
 Pose sFreeArm;
 
-// Pose p with each rotation turned into the model's frame (its parents' rotations times its
-// own); a segment RecalcPoseBuilder doesn't set keeps the pose builder's rotation.
 void ModelRotations(const CAnimData& data, const Pose& p, Pose& out) {
   const CHierarchyPoseBuilder& pb = data.GetPoseBuilder();
   const CCharLayoutInfo& layout = **pb.CharLayoutInfo();
@@ -826,8 +726,6 @@ void ModelRotations(const CAnimData& data, const Pose& p, Pose& out) {
   }
 }
 
-// What the blend needs to know about the clips, measured on them: the walk clips' speeds,
-// strides and foot phases, the aim clips' directions.
 void Measure(CAnimData& data) {
   const CCharLayoutInfo& layout = *data.GetCharLayoutInfo();
   const CSegId lFoot = layout.GetSegIdFromString(rstl::string_l("L_ankle"));
@@ -844,7 +742,6 @@ void Measure(CAnimData& data) {
     if (lFoot == CSegId::Invalid() || rFoot == CSegId::Invalid()) {
       continue;
     }
-    // The left ankle's lead over the right along the facing, over one loop.
     float* lead = s.locoLead[i];
     for (int k = 0; k < kLeadSamples; ++k) {
       Sample(clip, float(k) / kLeadSamples, sTmp);
@@ -862,7 +759,6 @@ void Measure(CAnimData& data) {
 
   s.stopStart = 0.f;
 
-  // The turn clip's root turn about the model's up (+ right), unwrapped.
   std::fill(std::begin(s.turnYaw), std::end(s.turnYaw), 0.f);
   const CSegId root = s.hips != CSegId::Invalid() ? layout.GetOriginalParent(s.hips) : CSegId::Invalid();
   if (s.turn.Valid() && root != CSegId::Invalid() && root != CSegId::Character()) {
@@ -876,8 +772,6 @@ void Measure(CAnimData& data) {
     }
   }
 
-  // The aim grid: every cell its clips (missing ones the ready pose), then each row's columns
-  // put on the side their cannon points to.
   const int ready = data.GetCharacterInfo().GetAnimationIndex(rstl::string_l(kReady));
   const int centre = ready >= 0 ? ready : s.idle;
   for (int c = 0; c < 9; ++c) {
@@ -902,11 +796,9 @@ void Measure(CAnimData& data) {
         Mix(sAcc, total, sModel, s.aim[c].weight[k], false);
       }
     }
-    // Blended as PoseBody blends them, in the model's frame.
     const CCharLayoutInfo& poseLayout = **data.PoseBuilder().CharLayoutInfo();
     for (const CSegId& seg : s.segs) {
       const CSegId parent = poseLayout.GetOriginalParent(seg);
-      // (The one segment segs lacks, 3, is a root: its rotation is its model one.)
       const CQuaternion parentModel = parent == CSegId::Character() ? CQuaternion::NoRotation()
                                       : s.posed[parent.val()]
                                           ? sAcc.rot[parent.val()]
@@ -923,8 +815,6 @@ void Measure(CAnimData& data) {
       std::swap(s.aimPitch[row * 3], s.aimPitch[row * 3 + 2]);
     }
   }
-  // The extents: how far from the ready pose's cannon the outer cells' clips point it (the
-  // filled cells don't count), a quarter turn where no clip says.
   const float yaw0 = s.aimYaw[4];
   const float pitch0 = s.aimPitch[4];
   const auto extent = [](float sum, int n) { return n > 0 && sum / n > 0.1f ? sum / n : 0.785f; };
@@ -951,26 +841,18 @@ void Measure(CAnimData& data) {
   s.gridUp = extent(up, nu);
 }
 
-// The procedural backpedal's shape, in leg lengths (hip to ankle): how high a swinging foot
-// lifts, how far the pelvis bobs, and the least it crouches; the torso's forward lean (radians).
 constexpr float kBackLift = 0.1f;
 constexpr float kBackBob = 0.02f;
 constexpr float kBackCrouch = 0.03f;
-constexpr float kBackReach = 0.96f; // the longest a leg stretches
+constexpr float kBackReach = 0.96f;
 constexpr float kBackLean = 0.1f;
-// The furthest a planted foot travels either side of under her, in leg lengths, and the most
-// loops a second (faster, the loop lengthens; past what a foot covers planted, she runs).
 constexpr float kBackHalf = 0.3f;
 constexpr float kBackCadence = 3.f;
-// Sidestepping (the gait across the facing; between, mixed by its share across), the planted
-// foot's travel, the loop as a share of the forward walk's stride, and the most loops a second.
-// The feet stay kStepGap legs apart at least (StepWiden).
 constexpr float kSideHalf = 0.32f;
 constexpr float kSideLoop = 0.8f;
 constexpr float kSideCadence = 2.4f;
 constexpr float kStepGap = 0.12f;
 
-// The legs' bones and lengths, and the relaxed ready's feet, for Backpedal (s.legs if all there).
 void FindLegBones(CAnimData& data) {
   const CCharLayoutInfo& layout = *data.GetCharLayoutInfo();
   static const char* const kNames[2][4] = {{"L_hip", "L_knee", "L_ankle", "L_ball"},
@@ -984,6 +866,7 @@ void FindLegBones(CAnimData& data) {
     s.legs = s.legs && IsAncestor(layout, s.leg[f][0], s.leg[f][1]) && IsAncestor(layout, s.leg[f][1], s.leg[f][2]) &&
              IsAncestor(layout, s.leg[f][2], s.leg[f][3]);
   }
+  SubtreeTable(layout, s.leg[1][0], s.underRightHip);
   if (!s.legs) {
     return;
   }
@@ -997,8 +880,6 @@ void FindLegBones(CAnimData& data) {
     s.shin[f] = (s.restAnkle[f] - knee).Magnitude();
     s.legs = s.legs && s.thigh[f] > 1e-3f && s.shin[f] > 1e-3f;
   }
-  // Walking, her feet fall under the hips (B_slowwalk_samus, about ±0.09), not at the ready's
-  // standing ±0.27: the gait's feet take the slow walk's mean across a loop, the rest kept.
   const Clip& walk = s.loco[kSlowWalk];
   if (walk.Valid()) {
     constexpr int kSamples = 16;
@@ -1015,7 +896,6 @@ void FindLegBones(CAnimData& data) {
   }
 }
 
-// seg's rotation in the model, as the pose builder holds it now.
 CQuaternion ModelRotation(const CHierarchyPoseBuilder& pb, const CCharLayoutInfo& layout, CSegId seg) {
   CQuaternion rot = pb.GetSegRotation(seg);
   for (CSegId p = layout.GetOriginalParent(seg); p != CSegId::Character(); p = layout.GetOriginalParent(p)) {
@@ -1024,8 +904,6 @@ CQuaternion ModelRotation(const CHierarchyPoseBuilder& pb, const CCharLayoutInfo
   return rot;
 }
 
-// upper's upper body over out's legs, the spine kept as it faces in the model in upper, so the
-// torso does not lean with the other clip's hips.
 void UpperOver(CAnimData& data, Pose& out, const Pose& upper) {
   if (s.spine == CSegId::Invalid()) {
     Overlay(out, upper, 1.f, true);
@@ -1040,17 +918,55 @@ void UpperOver(CAnimData& data, Pose& out, const Pose& upper) {
   out.rot[sp] = parent.BuildInverted() * spine;
 }
 
-// Walking any way but forward, posed rather than sampled (no clip walks backward well, #216, and
-// none sidesteps): the ready pose above the hips, the cannon held (the free arm swinging or
-// hanging), and below them each foot on its
-// BackpedalFoot path along the way she goes (s.stepAngle), planted feet sliding the other way under
-// her at her ground speed (s.stride runs a loop per s.backLoop of ground). Two-bone IK puts each
-// ankle there, its knee bent forward; the hips crouch so the stretched leg reaches, and bob at
-// each step. Sidestepping, the feet stand wider so they never cross (StepWiden), and land flat.
+void SolveLeg(CAnimData& data, int f, const CVector3f& target, const CVector3f& pole, float pitch,
+              const CQuaternion* undo = nullptr) {
+  CHierarchyPoseBuilder& pb = data.PoseBuilder();
+  const CCharLayoutInfo& layout = *data.GetCharLayoutInfo();
+  const CSegId hipSeg = s.leg[f][0];
+  const CSegId kneeSeg = s.leg[f][1];
+  const CSegId ankleSeg = s.leg[f][2];
+  const CQuaternion ankleReady =
+      undo != nullptr ? (*undo * ModelRotation(pb, layout, ankleSeg)).BuildNormalized() : ModelRotation(pb, layout, ankleSeg);
+
+  {
+    const CVector3f hip = SegPosition(data, hipSeg);
+    const CVector3f knee = SegPosition(data, kneeSeg);
+    const CVector3f ankle = SegPosition(data, ankleSeg);
+    const CVector3f up = hip - knee;
+    const CVector3f down = ankle - knee;
+    const float reach = s.thigh[f] + s.shin[f];
+    const float d = std::clamp((target - hip).Magnitude(), 0.05f * reach, 0.999f * reach);
+    const float want = KneeAngle(s.thigh[f], s.shin[f], d);
+    float now = std::acos(std::clamp(CVector3f::Dot(up.AsNormalized(), down.AsNormalized()), -1.f, 1.f));
+    CVector3f axis = CVector3f::Cross(up, down);
+    if (!axis.CanBeNormalized() || axis.GetX() <= 0.f) {
+      now = axis.CanBeNormalized() ? 2.f * 3.14159265f - now : 3.14159265f;
+      axis = CVector3f(1.f, 0.f, 0.f);
+    }
+    TurnSeg(pb, layout, kneeSeg, pb.GetSegRotation(kneeSeg),
+            CQuaternion::AxisAngle(CUnitVector3f(axis.AsNormalized()), CRelAngle::FromRadians(want - now)));
+  }
+  const CVector3f hip = SegPosition(data, hipSeg);
+  const CVector3f toAnkle = SegPosition(data, ankleSeg) - hip;
+  const CVector3f toTarget = target - hip;
+  if (toAnkle.CanBeNormalized() && toTarget.CanBeNormalized()) {
+    TurnSeg(pb, layout, hipSeg, pb.GetSegRotation(hipSeg),
+            CQuaternion::ShortestRotationArc(toAnkle.AsNormalized(), toTarget.AsNormalized()));
+    const CVector3f line = toTarget.AsNormalized();
+    const CVector3f kneeDir = SegPosition(data, kneeSeg) - hip;
+    const CVector3f a = kneeDir - line * CVector3f::Dot(kneeDir, line);
+    const CVector3f b = pole - line * CVector3f::Dot(pole, line);
+    if (a.CanBeNormalized() && b.CanBeNormalized()) {
+      TurnSeg(pb, layout, hipSeg, pb.GetSegRotation(hipSeg),
+              CQuaternion::ShortestRotationArc(a.AsNormalized(), b.AsNormalized()));
+    }
+  }
+  const CQuaternion ankleNow = ModelRotation(pb, layout, ankleSeg);
+  TurnSeg(pb, layout, ankleSeg, pb.GetSegRotation(ankleSeg),
+          CQuaternion::XRotation(CRelAngle::FromRadians(pitch)) * ankleReady * ankleNow.BuildInverted());
+}
+
 void Backpedal(CAnimData& data, Pose& out) {
-  // Below the hips the relaxed ready (s.idle) she stands in: B_ready_samus stands in a side-on
-  // lunge, and stepping from it splayed the legs wide and low. Above them the ready pose, the
-  // spine kept as it faces in the model so the cannon stays levelled over the other hips.
   const float readyDuration = std::max(data.GetAnimationDuration(s.ready), 0.1f);
   Sample(data, s.ready, Wrap(s.clock / readyDuration), sUpper);
   const float idleDuration = std::max(data.GetAnimationDuration(s.idle), 0.1f);
@@ -1058,14 +974,10 @@ void Backpedal(CAnimData& data, Pose& out) {
   sFreeArm = out;
   UpperOver(data, out, sUpper);
   CHierarchyPoseBuilder& pb = data.PoseBuilder();
-  const CCharLayoutInfo& layout = *data.GetCharLayoutInfo();
   const float leg = 0.5f * (s.thigh[0] + s.shin[0] + s.thigh[1] + s.shin[1]);
-  // The way she goes in the model (x right, y forward).
   const float dirX = std::sin(s.stepAngle);
   const float dirY = std::cos(s.stepAngle);
   const float across = std::fabs(dirX);
-  // The free arm not held out as in the ready pose: the walk's swing in step with the feet (the
-  // left foot furthest forward at stride 0, as below), hanging as in the relaxed ready sideways.
   if (s.loco[kWalk].Valid()) {
     Sample(s.loco[kWalk], Wrap(s.stride + s.locoPeak[kWalk]), sUpper);
     for (const CSegId& seg : s.segs) {
@@ -1083,12 +995,9 @@ void Backpedal(CAnimData& data, Pose& out) {
       out.off[i] = sFreeArm.off[i];
     }
   }
-  // A foot is planted while it covers 2 * kBackHalf legs of ground (kSideHalf across), at most
-  // kBackDuty of a loop.
   const float maxHalf = kBackHalf + (kSideHalf - kBackHalf) * across;
   const float duty = std::clamp(2.f * maxHalf * leg * kBodyScale / std::max(s.backLoop, 0.1f), 0.2f, kBackDuty);
   s.backDuty = duty;
-  // Left foot furthest forward at stride 0, as the walk clips are at their peaks.
   const float phaseL = Wrap(duty - s.stride);
   const float phase[2] = {phaseL, Wrap(phaseL + 0.5f)};
   const float half = duty * s.backLoop / (2.f * kBodyScale);
@@ -1096,10 +1005,8 @@ void Backpedal(CAnimData& data, Pose& out) {
   const float widen = StepWiden(dirX, half, std::fabs(s.restAnkle[0].GetX() - s.restAnkle[1].GetX()), kStepGap * leg);
   const float outX[2] = {s.restAnkle[0].GetX() < s.restAnkle[1].GetX() ? -widen : widen,
                          s.restAnkle[1].GetX() < s.restAnkle[0].GetX() ? -widen : widen};
-  // Running, the feet lift higher.
   const float lift = kBackLift * leg * (1.f + 4.f * (kBackDuty - duty));
 
-  // Crouch so the leg furthest from under its hip still reaches.
   float crouch = kBackCrouch * leg;
   for (int f = 0; f < 2; ++f) {
     const CVector3f hip = SegPosition(data, s.leg[f][0]);
@@ -1117,62 +1024,14 @@ void Backpedal(CAnimData& data, Pose& out) {
   pb.Insert(s.hips, hipsOff);
 
   for (int f = 0; f < 2; ++f) {
-    const CSegId hipSeg = s.leg[f][0];
-    const CSegId kneeSeg = s.leg[f][1];
-    const CSegId ankleSeg = s.leg[f][2];
     BackFoot foot = BackpedalFoot(phase[f], duty);
-    // Stepping back it lands toe first; to the side flat.
     foot.pitch *= std::max(-dirY, 0.f);
-    // The ankle's place: the foot turns about its ball landing toe first, about its heel (under
-    // the ankle) rolling up onto the toe.
     const CVector3f& ball = s.restBall[f];
     const CVector3f pivot = foot.pitch < 0.f ? ball : CVector3f(0.f, -0.35f * std::fabs(ball.GetY()), -s.restAnkle[f].GetZ());
     const CVector3f roll = pivot - CQuaternion::XRotation(CRelAngle::FromRadians(foot.pitch)).Transform(pivot);
     const CVector3f target(s.restAnkle[f].GetX() + outX[f] - dirX * foot.y * half, midY - dirY * foot.y * half + roll.GetY(),
                            s.restAnkle[f].GetZ() + foot.lift * lift + roll.GetZ());
-    const CQuaternion ankleReady = ModelRotation(pb, layout, ankleSeg);
-
-    // The knee bends to the hip-to-target distance.
-    {
-      const CVector3f hip = SegPosition(data, hipSeg);
-      const CVector3f knee = SegPosition(data, kneeSeg);
-      const CVector3f ankle = SegPosition(data, ankleSeg);
-      const CVector3f up = hip - knee;
-      const CVector3f down = ankle - knee;
-      const float reach = s.thigh[f] + s.shin[f];
-      const float d = std::clamp((target - hip).Magnitude(), 0.05f * reach, 0.999f * reach);
-      const float want = KneeAngle(s.thigh[f], s.shin[f], d);
-      float now = std::acos(std::clamp(CVector3f::Dot(up.AsNormalized(), down.AsNormalized()), -1.f, 1.f));
-      CVector3f axis = CVector3f::Cross(up, down);
-      if (!axis.CanBeNormalized() || axis.GetX() <= 0.f) {
-        // Straight or bent backward: about the model's right, the way a knee bends.
-        now = axis.CanBeNormalized() ? 2.f * 3.14159265f - now : 3.14159265f;
-        axis = CVector3f(1.f, 0.f, 0.f);
-      }
-      TurnSeg(pb, layout, kneeSeg, pb.GetSegRotation(kneeSeg),
-              CQuaternion::AxisAngle(CUnitVector3f(axis.AsNormalized()), CRelAngle::FromRadians(want - now)));
-    }
-    // The hip swings the ankle onto the target, then twists the knee forward (a little out).
-    const CVector3f hip = SegPosition(data, hipSeg);
-    const CVector3f toAnkle = SegPosition(data, ankleSeg) - hip;
-    const CVector3f toTarget = target - hip;
-    if (toAnkle.CanBeNormalized() && toTarget.CanBeNormalized()) {
-      TurnSeg(pb, layout, hipSeg, pb.GetSegRotation(hipSeg),
-              CQuaternion::ShortestRotationArc(toAnkle.AsNormalized(), toTarget.AsNormalized()));
-      const CVector3f line = toTarget.AsNormalized();
-      const CVector3f kneeDir = SegPosition(data, kneeSeg) - hip;
-      const CVector3f pole(s.restAnkle[f].GetX() < 0.f ? -0.2f : 0.2f, 1.f, 0.f);
-      const CVector3f a = kneeDir - line * CVector3f::Dot(kneeDir, line);
-      const CVector3f b = pole - line * CVector3f::Dot(pole, line);
-      if (a.CanBeNormalized() && b.CanBeNormalized()) {
-        TurnSeg(pb, layout, hipSeg, pb.GetSegRotation(hipSeg),
-                CQuaternion::ShortestRotationArc(a.AsNormalized(), b.AsNormalized()));
-      }
-    }
-    // The foot keeps the ready pose's orientation in the model, pitched.
-    const CQuaternion ankleNow = ModelRotation(pb, layout, ankleSeg);
-    TurnSeg(pb, layout, ankleSeg, pb.GetSegRotation(ankleSeg),
-            CQuaternion::XRotation(CRelAngle::FromRadians(foot.pitch)) * ankleReady * ankleNow.BuildInverted());
+    SolveLeg(data, f, target, CVector3f(s.restAnkle[f].GetX() < 0.f ? -0.2f : 0.2f, 1.f, 0.f), foot.pitch);
     for (int b = 0; b < 3; ++b) {
       out.rot[s.leg[f][b].val()] = pb.GetSegRotation(s.leg[f][b]);
     }
@@ -1180,10 +1039,6 @@ void Backpedal(CAnimData& data, Pose& out) {
   out.off[s.hips.val()] = hipsOff;
 }
 
-// Poses the body into its pose builder: the legs' stances blended by their weights (the walk
-// clips by speed, in step), then, with the cannon raised, the aim clips over the upper body.
-// The forward walk's left-ankle lead at stride, as a share of its widest (-1..1), its clips
-// mixed by their weights; false when no forward clip walks.
 bool WalkLead(float stride, float& lead) {
   float sum = 0.f, amp = 0.f;
   for (int i = 0; i < kLocoSlots; ++i) {
@@ -1220,7 +1075,6 @@ void PoseBody(CAnimData& data) {
     }
   }
   if (s.stanceWeight[int(Stance::Stop)] > 0.f) {
-    // Played once: held on its last frame (phase 1 would wrap to its first).
     const float duration = std::max(data.GetAnimationDuration(s.stop), 0.1f);
     Sample(data, s.stop, std::min(s.stopStart + s.stanceTime[int(Stance::Stop)] / duration, 0.999f), sTmp);
     Mix(sAcc, total, sTmp, s.stanceWeight[int(Stance::Stop)], false);
@@ -1235,8 +1089,6 @@ void PoseBody(CAnimData& data) {
     if (w > 0.f) {
       Sample(s.loco[i], Wrap(kLocoDir[i] * s.stride + s.locoPeak[i]), sTmp);
       if (kLocoDir[i] < 0.f) {
-        // The walk-back is Samus struggling in the Phazon: its arms clutch the helmet and
-        // fling out. Only its legs; above them the ready pose.
         Sample(data, s.ready, Wrap(s.clock / std::max(data.GetAnimationDuration(s.ready), 0.1f)), sUpper);
         Overlay(sTmp, sUpper, 1.f, true);
       }
@@ -1253,8 +1105,6 @@ void PoseBody(CAnimData& data) {
     if (w > 0.f && e.clip.Valid()) {
       Sample(e.clip, ShotPhase(e.clip, e.shot, s.stanceTime[int(e.stance)]), sTmp);
       if (e.stance == Stance::Fall && s.jump.Valid()) {
-        // The descent's legs under the jump's tucked upper body: the landing clip comes out of a
-        // flip, leaning back with an arm flung up.
         Sample(s.jump, kJump.to, sUpper);
         UpperOver(data, sTmp, sUpper);
       }
@@ -1263,10 +1113,8 @@ void PoseBody(CAnimData& data) {
     }
   }
   if (total <= 0.f) {
-    // Only stances whose clip is missing: the ready pose.
     Sample(data, s.idle, Wrap(s.clock / idleDuration), sAcc);
   }
-  // Over the legs' upper body: the hand to the visor while scanning, a flinch from a hit.
   if (s.scanWeight > 0.f && s.scan.Valid()) {
     Sample(s.scan, kScan.from, sTmp);
     Overlay(sAcc, sTmp, s.scanWeight, true);
@@ -1280,7 +1128,6 @@ void PoseBody(CAnimData& data) {
   if (s.aimLayer && s.aimWeight > 0.f) {
     float cellWeight[9];
     AimGridWeights(s.gridU, s.gridV, cellWeight);
-    // Each clip once, at its summed weight.
     int clips[18];
     float weights[18];
     int n = 0;
@@ -1301,10 +1148,6 @@ void PoseBody(CAnimData& data) {
         weights[j] += w;
       }
     }
-    // Blended in the model's frame, each bone's orientation there: a bone blended in its
-    // parent's frame swings the cannon off the line between the clips' aims when the clips'
-    // arms differ a lot (the right shoulder turns 156 degrees from the ready pose to downl).
-    // Then back into the parents' frames, the upper body's parent the legs'.
     float armsTotal = 0.f;
     for (int j = 0; j < n; ++j) {
       Sample(data, clips[j], kAimHold, sTmp);
@@ -1312,8 +1155,6 @@ void PoseBody(CAnimData& data) {
       Mix(sArms, armsTotal, sModel, weights[j], true);
     }
     if (armsTotal > 0.f) {
-      // The free arm keeps the legs' pose under the aimed shoulders (the walk's swing, the relaxed
-      // ready's hang): the aim clips hold it straight out, frozen at kAimHold.
       ModelRotations(data, sAcc, sModel);
       const CCharLayoutInfo& layout = **data.PoseBuilder().CharLayoutInfo();
       for (const CSegId& seg : s.segs) {
@@ -1335,7 +1176,6 @@ void PoseBody(CAnimData& data) {
       }
     }
   }
-  // Backpedalling, the torso leans forward over the feet (over the aim, which AimArm corrects).
   if (backWeight > 0.f && s.spine != CSegId::Invalid()) {
     ModelRotations(data, sAcc, sModel);
     const int sp = s.spine.val();
@@ -1344,8 +1184,6 @@ void PoseBody(CAnimData& data) {
         CQuaternion::XRotation(CRelAngle::FromRadians(-kBackLean * backWeight * std::max(-std::cos(s.stepAngle), 0.f)));
     sAcc.rot[sp] = parent.BuildInverted() * lean * sModel.rot[sp];
   }
-  // Strafing: the hips turn the legs the way they walk (about the model's up), and Spine_1
-  // turns back, so the upper body keeps its orientation in the model.
   if (std::fabs(s.legYaw) > 1e-4f && s.hips != CSegId::Invalid() && s.spine != CSegId::Invalid()) {
     ModelRotations(data, sAcc, sModel);
     const CQuaternion turn = CQuaternion::ZRotation(CRelAngle::FromRadians(s.legYaw));
@@ -1371,7 +1209,6 @@ void PoseBody(CAnimData& data) {
   s.advanced = true;
 }
 
-// Idle, nothing raised or played: how the body starts, built or back from a pause.
 void StandStill() {
   s.backWeight = 0.f;
   s.stance = Stance::Idle;
@@ -1391,9 +1228,11 @@ void StandStill() {
   s.turned = s.turnWeight = 0.f;
 }
 
-void Build(CStateManager& mgr) {
+void Build(CStateManager& mgr, bool legOnly = false) {
+  s.pinned = Clip();
   const CAnimRes res(s.ancs, s.loadedChar, CVector3f(kBodyScale, kBodyScale, kBodyScale), 0, true);
   s.body.reset(new CModelData(res));
+  s.legOnly = legOnly;
   CAnimData* data = s.body->AnimationData();
   s.idle = Find(*data, kIdle);
   s.animating = s.idle >= 0;
@@ -1408,7 +1247,6 @@ void Build(CStateManager& mgr) {
   if (s.stop < 0) {
     s.stop = s.idle;
   }
-  // The segments RecalcPoseBuilder sets (it never sets 3), and which of them the aim clips own.
   const CCharLayoutInfo& layout = *data->GetCharLayoutInfo();
   const CSegId spine = layout.GetSegIdFromString(rstl::string_l("Spine_1"));
   s.segs.clear();
@@ -1437,7 +1275,6 @@ void Build(CStateManager& mgr) {
   for (const char* name : {"L_shoulder", "R_shoulder"}) {
     CSegId arm = layout.GetSegIdFromString(rstl::string_l(name));
     if (arm != CSegId::Invalid() && s.shoulder != CSegId::Invalid() && arm != s.shoulder) {
-      // From where the arm leaves the spine: the aim clips raise the collarbone too.
       for (int depth = 0; depth < 64; ++depth) {
         const CSegId parent = layout.GetOriginalParent(arm);
         if (!s.upper[parent.val()] || IsAncestor(layout, parent, s.shoulder)) {
@@ -1451,9 +1288,18 @@ void Build(CStateManager& mgr) {
       break;
     }
   }
+  if (legOnly) {
+    for (Clip& clip : s.loco) {
+      clip = Clip();
+    }
+    s.jump = s.fall = s.land = s.flinch = s.scan = s.turn = Clip();
+    FindLegBones(*data);
+    StandStill();
+    s.suitModel.reset();
+    s.suitSkin.reset();
+    return;
+  }
   BuildSets(false);
-  // A missing walk clip stands in by its fallback, else the walk (the ready pose without one);
-  // a missing walk back or sprint drops out of its tiers (Update).
   const Clip walk = FindClip(kLoco[kWalk]);
   for (int i = 0; i < kLocoSlots; ++i) {
     s.loco[i] = FindClip(kLoco[i]);
@@ -1488,21 +1334,14 @@ void PumpBeam(const CStateManager& mgr) {
     }
   }
   if (s.beamModel && !s.beamData && s.beamModel->IsLoaded()) {
-    // The id is the one the token was made from.
     const CAssetId id = gpTweakPlayerRes->GetCinematicBeamResId(CPlayerState::EBeamId(s.beam));
     s.beamData.reset(new CModelData(CStaticRes(id, CVector3f(kBodyScale, kBodyScale, kBodyScale))));
   }
 }
 
-// Faster than this (world units per second) the player warped rather than moved.
 constexpr float kWarpSpeed = 60.f;
-// On the ground the run tops out near 13 and dashes leave the ground, so faster over it is a
-// short warp too (a debug tp nearby read 32), which would otherwise brake into a Stop.
 constexpr float kWarpGroundSpeed = 20.f;
 
-// How fast the player goes over the ground: how far it moved since last tick, less the ride of
-// the platform it stands on. Not its velocity: walking into a wall that swings between the
-// walk's speed and none every tick, the collision undoing each step, while the player stays put.
 CVector3f GroundVelocity(const CStateManager& mgr, const CPlayer& player, float dt) {
   const CVector3f pos = player.GetTranslation();
   const TUniqueId platformId = player.GetRidingPlatformId();
@@ -1533,8 +1372,6 @@ CVector3f GroundVelocity(const CStateManager& mgr, const CPlayer& player, float 
   return v;
 }
 
-// The aim point (the one the shots head for, CPlayerGun::PortShotFromThirdPersonCannon) while
-// the gun is up, and its place on the aim grid, eased toward over `dt` once the arm is up.
 void Aim(const CStateManager& mgr, bool gunUp, float dt) {
   const CPlayer& player = *mgr.GetPlayer();
   s.haveAim = false;
@@ -1548,7 +1385,6 @@ void Aim(const CStateManager& mgr, bool gunUp, float dt) {
     }
   }
   if (s.haveAim && s.aimLayer) {
-    // Where the aim point is from the shoulder, as a place on the aim grid.
     CTransform4f bodyXf = player.GetTransform();
     CVector3f origin = bodyXf.GetTranslation();
     origin.SetZ(player.GetBoundingBox().GetMinPoint().GetZ());
@@ -1562,7 +1398,6 @@ void Aim(const CStateManager& mgr, bool gunUp, float dt) {
     const float u = std::clamp(yaw >= 0.f ? yaw / s.gridRight : yaw / s.gridLeft, -1.f, 1.f);
     const float v = std::clamp(pitch >= 0.f ? pitch / s.gridUp : pitch / s.gridDown, -1.f, 1.f);
     if (s.aimWeight <= 0.f) {
-      // Raised from the side: straight to the aim.
       s.gridU = u;
       s.gridV = v;
       s.gridSpeedU = s.gridSpeedV = 0.f;
@@ -1573,7 +1408,85 @@ void Aim(const CStateManager& mgr, bool gunUp, float dt) {
   }
 }
 
-} // namespace
+struct StompLeg {
+  bool load = false;
+  bool show = false;
+  float raise = 0.f, slam = 0.f, retract = 0.f, lift = 0.5f;
+  CVector3f foot = CVector3f::Zero();
+  CVector3f shift = CVector3f::Zero();
+  bool loggedNoAncs = false;
+  const CAnimData* idleData = nullptr;
+  unsigned idleSamples = 0;
+};
+StompLeg sLeg;
+Pose sLegIdle;
+
+CTransform4f BodyTransform(const CPlayer& player) {
+  CTransform4f bodyXf = player.GetTransform();
+  CVector3f origin = bodyXf.GetTranslation();
+  origin.SetZ(player.GetBoundingBox().GetMinPoint().GetZ());
+  bodyXf.SetTranslation(origin);
+  return bodyXf;
+}
+
+void StompLegTarget(const CTransform4f& bodyXf, float scale, CVector3f& target, float& pitch);
+
+void PoseStompLeg(CAnimData& data, const CTransform4f& bodyXf) {
+  constexpr int f = 1;
+  if (sLeg.idleData != &data || sLeg.idleSamples != sSamples) {
+    Sample(data, s.idle, 0.f, sLegIdle);
+    sLeg.idleData = &data;
+    sLeg.idleSamples = sSamples;
+  }
+  for (const CSegId& seg : s.segs) {
+    sAcc.rot[seg.val()] = sLegIdle.rot[seg.val()];
+    sAcc.off[seg.val()] = sLegIdle.off[seg.val()];
+  }
+  ApplyPose(data, sAcc);
+  CVector3f target;
+  float pitch = 0.f;
+  StompLegTarget(bodyXf, kBodyScale, target, pitch);
+  const CVector3f rest = s.restAnkle[f];
+  const CVector3f pole(rest.GetX() < 0.f ? -0.2f : 0.2f, 1.f, 0.4f);
+  SolveLeg(data, f, target, pole, pitch);
+  data.SetPoseBuilderValid(false);
+  data.BuildPose();
+}
+
+void StompLegTarget(const CTransform4f& bodyXf, float scale, CVector3f& target, float& pitch) {
+  constexpr int f = 1;
+  const CVector3f rest = s.restAnkle[f];
+  const CVector3f spot = bodyXf.TransposeMultiply(sLeg.foot) * (1.f / scale);
+  const CVector3f slamTarget(spot.GetX(), spot.GetY(), rest.GetZ() + spot.GetZ());
+  const CVector3f raised =
+      rest + (slamTarget - rest) * kStompLegAhead + CVector3f(0.f, 0.f, sLeg.lift / scale);
+  const auto ease = [](float t) {
+    t = std::clamp(t, 0.f, 1.f);
+    return t * t * (3.f - 2.f * t);
+  };
+  const auto lerp = [](const CVector3f& a, const CVector3f& b, float t) { return a + (b - a) * t; };
+  target = lerp(rest, raised, ease(sLeg.raise));
+  target = lerp(target, slamTarget, std::clamp(sLeg.slam, 0.f, 1.f));
+  target = lerp(target, rest, ease(sLeg.retract));
+  pitch = 0.25f * ease(sLeg.raise) * (1.f - std::clamp(sLeg.slam, 0.f, 1.f));
+}
+
+void CollapseToLeg(CAnimData& data) {
+  using Map = TSegIdMapVariableSize< CPoseAsTransforms::CElementType >;
+  Map& map = const_cast< Map& >(data.GetPose().GetTransforms());
+  const CSegId hip = s.leg[1][0];
+  if (!map.ContainsDataFor(hip)) {
+    return;
+  }
+  const CPoseAsTransforms::CElementType gone(CMatrix3f::Scale(1e-3f), map.GetElementAt(hip).GetOffset());
+  for (CSegId id = map.GetFirstElementPresent(); id != CSegId::Null(); id = map.GetIdAfter(id)) {
+    if (id != hip && !s.underRightHip[id.val()]) {
+      map.AccessElement(map.GetStorageIndex(id)) = gone;
+    }
+  }
+}
+
+}
 
 void Update(CStateManager& mgr, float dt) {
   const int charIdx = CharIdx(mgr);
@@ -1583,6 +1496,8 @@ void Update(CStateManager& mgr, float dt) {
   if (s.suitModel && s.suitModel->TryCache() && s.suitSkin->IsLoaded() &&
       s.suitModel->IsLoaded()) {
     s.suitModel->GetObject()->Touch(0);
+    Build(mgr);
+  } else if (s.body && s.legOnly) {
     Build(mgr);
   }
   if (!s.body || !s.animating) {
@@ -1612,7 +1527,6 @@ void Update(CStateManager& mgr, float dt) {
   s.gunUp = std::max(s.gunUp - dt, 0.f);
   const bool gunUp = s.gunUp > 0.f || player.GetPlayerGun()->IsCharging();
 
-  // The legs. Every stance fades in over kBlendSeconds while the others fade out.
   const float stanceDone = s.stance == Stance::Stop
                                ? s.body->GetAnimationData()->GetAnimationDuration(s.stop) * (1.f - s.stopStart)
                            : s.stance == Stance::Land && s.land.Valid() ? ShotSeconds(s.land, kLand)
@@ -1620,7 +1534,6 @@ void Update(CStateManager& mgr, float dt) {
   const float speed = std::sqrt(fwd * fwd + side * side);
   s.slowTime = speed < kStandSpeed ? s.slowTime + dt : 0.f;
   if (dt > 0.f) {
-    // Only a walk brakes: kept through idle, the hold would stop the next walk as it starts.
     const bool walking = s.stance == Stance::Loco || s.stance == Stance::Stop;
     const bool slowing = speed <= s.lastSpeed - kBrakeDecel * dt;
     s.brakeTime = walking && (slowing || (speed < kBrakeHold && s.brakeTime > 0.f)) ? s.brakeTime + dt : 0.f;
@@ -1632,10 +1545,9 @@ void Update(CStateManager& mgr, float dt) {
                                      s.airTime >= kLandAirSeconds, s.slowTime >= kSettleSeconds,
                                      braking);
   if (stance == Stance::Loco && s.stance == Stance::Stop) {
-    s.brakeTime = 0.f; // walking on after a stop played out: only a new slowdown brakes
+    s.brakeTime = 0.f;
   }
   if (stance == Stance::Stop && stance != s.stance) {
-    // Stepping out of a forward walk, the Stop clip starts where its feet carry on from the walk's.
     float lead = 0.f, ahead = 0.f;
     s.stopStart = s.stance == Stance::Loco && !s.legsBack && s.backWeight < 0.5f &&
                           WalkLead(s.stride, lead) && WalkLead(s.stride + 0.01f, ahead)
@@ -1650,8 +1562,6 @@ void Update(CStateManager& mgr, float dt) {
     s.changes[s.changeCount++] = {s.clock, stance, fwd, side, vel.GetZ()};
   }
   s.stance = stance;
-  // Turning on the spot: the turn clip steps the legs around as far as the facing turned, so
-  // the planted feet stay put while the body turns over them.
   const CVector3f facing = xf.GetForward();
   const float yaw = std::atan2(facing.GetX(), facing.GetY());
   const float turn = s.haveYaw ? std::remainder(yaw - s.lastYaw, 2.f * 3.14159265f) : 0.f;
@@ -1674,7 +1584,6 @@ void Update(CStateManager& mgr, float dt) {
   }
   s.airTime = grounded ? 0.f : s.airTime + dt;
   s.clock += dt;
-  // Over the legs: a hard hit flinches (not again until it is over), scanning raises the hand.
   if (s.flinchTime >= 0.f) {
     s.flinchTime += dt;
     if (!s.flinch.Valid() || s.flinchTime >= ShotSeconds(s.flinch, kFlinch)) {
@@ -1686,11 +1595,6 @@ void Update(CStateManager& mgr, float dt) {
   }
   const bool scanning = player.GetPlayerScanState() == CPlayer::kSS_Scanning;
   s.scanWeight = Approach(s.scanWeight, scanning ? 1.f : 0.f, dt / kBlendSeconds);
-  // Walking, the legs turn the way the body goes (strafing: LegYaw) and the ground speed picks
-  // the walk clips' weights (kept while the walk fades out) from the tiers for the way they
-  // walk, and the feet move a loop for each stride of ground covered: the clips play at the
-  // speed the body moves, in step with each other.
-  // Procedural: every way but the front steps (Backpedal), the hips facing forward.
   const bool procedural = sBackWalk == BackWalk::Procedural && s.legs;
   if (stance == Stance::Loco) {
     s.legsBack = procedural ? Stepping(fwd, side, s.legsBack) : LegsBackward(fwd, side, s.legsBack);
@@ -1729,9 +1633,6 @@ void Update(CStateManager& mgr, float dt) {
   }
   const float legYaw = stance == Stance::Loco && !(s.legsBack && procedural) ? LegYaw(fwd, side, s.legsBack) : 0.f;
   s.legYaw = s.legYaw + std::clamp(legYaw - s.legYaw, -kLegTurnSpeed * dt, kLegTurnSpeed * dt);
-  // Stepping posed (Backpedal): a loop is half a walk's backward (kSideLoop of it sideways), the
-  // steps short and quick, and lengthens once that would step more than kBackCadence
-  // (kSideCadence) loops a second.
   const float across = std::fabs(std::sin(s.stepAngle));
   s.backLoop = std::max((0.5f + (kSideLoop - 0.5f) * across) * s.locoStride[kWalk],
                         speed / (kBackCadence + (kSideCadence - kBackCadence) * across));
@@ -1750,8 +1651,6 @@ void Update(CStateManager& mgr, float dt) {
   s.aimWeight = s.haveAim ? std::min(s.aimWeight + dt / kAimInSeconds, 1.f)
                           : std::max(s.aimWeight - dt / kAimOutSeconds, 0.f);
 
-  // The grapple arm reaches from the first-person arm's wind-up on, so it is up when the beam
-  // leaves the hand, and while the beam is out.
   const CGrappleArm& arm = player.GetPlayerGun()->GetGrappleArm();
   const bool reach = arm.GetActive() && (arm.BeamActive() || player.GetGrappleState() != CPlayer::kGS_None);
   if (arm.BeamActive()) {
@@ -1771,10 +1670,8 @@ void NoteShot(const CStateManager& mgr) {
   if (!Ready() || s.pinned.Valid() || s.aimWeight >= 1.f) {
     return;
   }
-  // Fired from the lowered (or still rising) arm: up at once, posed now, so the shot leaves the
-  // cannon where the next frame draws it, not from the hanging arm the cannon then swings off.
   const float weight = s.aimWeight;
-  s.aimWeight = 0.f; // the grid straight to the aim (Aim)
+  s.aimWeight = 0.f;
   Aim(mgr, true, 0.f);
   if (!s.haveAim) {
     s.aimWeight = weight;
@@ -1807,7 +1704,6 @@ void PreRender(const CStateManager& mgr) {
   }
 }
 
-// The cannon's muzzle for the body at `xf`, facing down the bore (BoreTip).
 CTransform4f Muzzle(const CTransform4f& xf) {
   const CTransform4f gun = xf * s.body->GetScaledLocatorTransform("GUN_LCTR");
   const CVector3f charge = (xf * s.body->GetScaledLocatorTransform("Charge_LCTR")).GetTranslation();
@@ -1824,7 +1720,6 @@ bool Render(const CStateManager& mgr, const CTransform4f& feet, const CActorLigh
     return false;
   }
   const bool phazon = s.phazonTex && s.phazonTex->IsLoaded();
-  // Remastered's shell, as CScriptPlayerActor::Render (port_shell.h).
   const bool shell =
       phazon && CModelData::GetRenderingModel(mgr) == CModelData::kWM_Normal && PortShell::Enabled();
   if (phazon && !shell) {
@@ -1832,7 +1727,6 @@ bool Render(const CStateManager& mgr, const CTransform4f& feet, const CActorLigh
   }
   const CTransform4f xf =
       s.pinned.Valid() ? feet * CTransform4f::RotateZ(CRelAngle::FromDegrees(s.pinYaw)) : feet;
-  // A camera pulled in by a wall behind her ends up in her: the body fades as it nears.
   float cam[3];
   PortThirdPerson::GetCameraPosition(cam);
   const CAABox box = s.body->GetBounds(xf);
@@ -1845,7 +1739,6 @@ bool Render(const CStateManager& mgr, const CTransform4f& feet, const CActorLigh
   const CModelFlags flags = fade < 1.f ? CModelFlags(CModelFlags::kT_Blend, fade) : CModelFlags::Normal();
   s.body->Touch(mgr, 0);
   s.body->Render(mgr, xf, lights, flags);
-  // Prime's cannon at the hand locator, unless a mod's body carries its own.
   const bool drawGun = s.beamData && !PortDreadSamus::HasOwnCannon(PortDreadSamus::CutsceneBody(s.loadedChar));
   const CTransform4f gun = drawGun ? xf * s.body->GetScaledLocatorTransform("GUN_LCTR") : xf;
   if (drawGun) {
@@ -1855,7 +1748,6 @@ bool Render(const CStateManager& mgr, const CTransform4f& feet, const CActorLigh
   s.muzzle = Muzzle(xf);
   s.muzzleDrawn = true;
   if (shell) {
-    // The lights are the player's, alive until the frame's Flush; the body is this file's.
     const CStateManager* const pmgr = &mgr;
     PortShell::Defer(PortShell::kBody, box, [pmgr, xf, lights, flags] {
       if (s.body) {
@@ -1870,7 +1762,6 @@ bool Render(const CStateManager& mgr, const CTransform4f& feet, const CActorLigh
       });
     }
   } else if (phazon) {
-    // As CScriptPlayerActor::Render.
     gpRender->CopyTex(1, true, CGraphics::GetDolphinSpareBuffer(), GX_TF_RGB565, false);
     const CVector3f delta = s.body->GetBounds(xf).GetCenterPoint() -
                             mgr.GetCameraManager()->GetCurrentCamera(mgr).GetTranslation();
@@ -1886,12 +1777,10 @@ bool CannonPosition(const CPlayer& player, CVector3f& out) {
   if (!Ready()) {
     return false;
   }
-  // The body stands where CPlayer::Render puts it: on the floor of the player's box.
   CTransform4f bodyXf = player.GetTransform();
   CVector3f origin = bodyXf.GetTranslation();
   origin.SetZ(player.GetBoundingBox().GetMinPoint().GetZ());
   bodyXf.SetTranslation(origin);
-  // Where the charge forms (Render, TakeMuzzle).
   out = Muzzle(bodyXf).GetTranslation();
   return true;
 }
@@ -1905,7 +1794,12 @@ bool TakeMuzzle(CTransform4f& out) {
   return drawn;
 }
 
+bool VrGrappleHand(CVector3f& out);
+
 bool GrappleHand(const CPlayer& player, CVector3f& out) {
+  if (VrGrappleHand(out)) {
+    return true;
+  }
   if (!PortThirdPerson::Active() || !Ready() || s.reachShoulder == CSegId::Invalid()) {
     return false;
   }
@@ -1922,6 +1816,2026 @@ void Release() { Drop(); }
 void Suspend() {
   if (s.body && s.animating) {
     StandStill();
+  }
+}
+
+void SetStompLeg(bool load, bool show, float raise, float slam, float retract, float lift, float footX,
+                 float footY, float footZ, float shiftX, float shiftY) {
+  sLeg.shift = CVector3f(shiftX, shiftY, 0.f);
+  sLeg.load = load;
+  sLeg.show = show && load;
+  sLeg.raise = raise;
+  sLeg.slam = slam;
+  sLeg.retract = retract;
+  sLeg.lift = lift;
+  sLeg.foot = CVector3f(footX, footY, footZ);
+}
+
+bool VrBodyWanted();
+
+bool StompLegWanted() { return sLeg.load || VrBodyWanted(); }
+
+void UpdateStompLeg(CStateManager& mgr) {
+  const int charIdx = CharIdx(mgr);
+  if (charIdx != s.wantChar) {
+    StartLoad(charIdx);
+    if (s.ancs == 0 && !sLeg.loggedNoAncs) {
+      sLeg.loggedNoAncs = true;
+      PortLog::Write("[vr] stomp leg: no cutscene Samus (ANCS) in this world's paks, no leg\n");
+    }
+  }
+  if (s.suitModel && s.suitModel->TryCache() && s.suitSkin->IsLoaded() && s.suitModel->IsLoaded()) {
+    s.suitModel->GetObject()->Touch(0);
+    Build(mgr, true);
+    PortLog::Write("[vr] stomp leg: built ANCS %08X suit %d, idle clip %d, leg bones %s (thigh %.2f, shin %.2f)\n",
+                   s.ancs, s.loadedChar, s.idle, s.legs ? "found" : "MISSING", s.thigh[1], s.shin[1]);
+  }
+}
+
+bool StompLegShown() {
+  return sLeg.show && s.body && s.animating && s.legs && !PortThirdPerson::Active() && !VrBodyShown();
+}
+
+void RenderStompLeg(const CStateManager& mgr) {
+  if (!StompLegShown()) {
+    return;
+  }
+  const CPlayer& player = *mgr.GetPlayer();
+  CTransform4f bodyXf = BodyTransform(player);
+  bodyXf.SetTranslation(bodyXf.GetTranslation() + sLeg.shift);
+  CAnimData& data = *s.body->AnimationData();
+  PoseStompLeg(data, bodyXf);
+  CollapseToLeg(data);
+  s.body->Touch(mgr, 0);
+  s.body->Render(mgr, bodyXf, player.GetActorLights(), CModelFlags::Normal());
+}
+
+namespace {
+struct VrBody {
+  VrBodyInputs in;
+  const CModelData* built = nullptr;
+  bool bones = false;
+  CSegId lShoulder = CSegId::Invalid(), lElbow = CSegId::Invalid(), lWrist = CSegId::Invalid();
+  CSegId rShoulder = CSegId::Invalid(), rElbow = CSegId::Invalid();
+  CSegId lCollar = CSegId::Invalid(), rCollar = CSegId::Invalid();
+  CSegId neck = CSegId::Invalid(), head = CSegId::Invalid(), eye = CSegId::Invalid();
+  CSegId fingers[SamusHand::kJointCount] = {CSegId::Invalid(), CSegId::Invalid(), CSegId::Invalid(), CSegId::Invalid(),
+                                            CSegId::Invalid(), CSegId::Invalid(), CSegId::Invalid(), CSegId::Invalid(),
+                                            CSegId::Invalid(), CSegId::Invalid()};
+  bool haveFingers = false;
+  CVector3f eyeRest = CVector3f::Zero();
+  CVector3f hipsRest = CVector3f::Zero();
+  CVector3f bindHipR = CVector3f::Zero();
+  CVector3f kickPoint = CVector3f::Zero();
+  bool haveKickPoint = false;
+  int frames = -1;
+  bool underNeck[kSegs] = {};
+  bool underLWrist[kSegs] = {};
+  bool underRElbow[kSegs] = {};
+  bool planted = false;
+  CVector3f foot[2] = {CVector3f::Zero(), CVector3f::Zero()};
+  CVector3f stepFrom[2] = {CVector3f::Zero(), CVector3f::Zero()};
+  float stepT = 0.f;
+  int stepping = -1;
+  CVector3f footPrev[2] = {CVector3f::Zero(), CVector3f::Zero()};
+  CVector3f lastOrigin = CVector3f::Zero();
+  CVector3f velocity = CVector3f::Zero();
+  bool running = false;
+  float runPhase = 0.f;
+  float runCycles = 0.f;
+  float runSpeed = 0.f;
+  float runDt = 0.f;
+  CVector3f runDir = CVector3f(0.f, 1.f, 0.f);
+  float runWeight = 0.f;
+  SamusRun::V3 bindAnkle[2] = {};
+  SamusRun::V3 bindBall[2] = {};
+  CSegId handPoint = CSegId::Invalid();
+  CVector3f handWorld = CVector3f::Zero();
+  int handFrame = -1;
+  bool inAir = false;
+  int airJump = 0;
+  float airTime = 0.f;
+  float fallTime = 0.f;
+  float lastVz = 0.f;
+  float airPitch[2] = {0.f, 0.f};
+  CVector3f airModel[2] = {CVector3f::Zero(), CVector3f::Zero()};
+  bool terrainOn = false;
+  bool groundValid[2] = {false, false};
+  float groundZ[2] = {0.f, 0.f};
+  float groundPitch[2] = {0.f, 0.f};
+  float stepToZ = 0.f;
+  float stepToPitch = 0.f;
+  float stepFromPitch = 0.f;
+  bool runWasStance[2] = {false, false};
+  float runToeZ[2] = {0.f, 0.f};
+  float runLandZ[2] = {0.f, 0.f};
+  float runLandPitch[2] = {0.f, 0.f};
+  float runPathZ[2] = {0.f, 0.f};
+  unsigned stepTicks = 0;
+  unsigned runSampledAt[2] = {0u, 0u};
+  float terrainDrop = 0.f;
+};
+constexpr float kVrRunSpeed = 1.2f;
+VrBody sVr;
+void VrForgetBody() {
+  sVr.built = nullptr;
+  sVr.bones = false;
+}
+struct VrHandAnchor {
+  bool set = false;
+  int grab = 0;
+  CVector3f wrist = CVector3f::Zero();
+  CVector3f wristRaw = CVector3f::Zero();
+  float snapped = 0.f;
+  CVector3f right = CVector3f::Zero();
+  CVector3f forward = CVector3f::Zero();
+  float gap = -1.f;
+  int ticksSinceDraw = 0;
+};
+VrHandAnchor sVrAnchor;
+struct VrGripReuse {
+  bool valid = false;
+  int suit = 0;
+  float localPerModel = 0.f;
+  float frame[5][12] = {};
+  SamusHand::HandDeg in;
+  float out[SamusHand::kJointCount] = {};
+};
+VrGripReuse sVrGripReuse;
+
+float VrSmooth(float x) {
+  x = std::clamp(x, 0.f, 1.f);
+  return x * x * (3.f - 2.f * x);
+}
+
+struct VrRunPose {
+  CVector3f ankle[2] = {CVector3f::Zero(), CVector3f::Zero()};
+  float pitch[2] = {0.f, 0.f};
+  bool toesFlat[2] = {false, false};
+  bool stance[2] = {false, false};
+  float u[2] = {0.f, 0.f};
+  float up[2] = {0.f, 0.f};
+  SamusRun::Pelvis pelvis = {0.f, 0.f, 0.f};
+  SamusRun::Params params = {};
+};
+VrRunPose VrRunAt(float phaseL, float speed, const CVector3f& dir) {
+  VrRunPose out;
+  out.params = SamusRun::FromSpeed(speed);
+  SamusRun::Foot feet[2];
+  for (int f = 0; f < 2; ++f) {
+    const SamusRun::V3& a = sVr.bindAnkle[f];
+    feet[f] = SamusRun::FootAt(out.params, Wrap(phaseL + 0.5f * f), a, sVr.bindBall[f]);
+    const float along = feet[f].target.y - a.y;
+    const float up = feet[f].target.z - a.z;
+    const float width = std::min(std::fabs(a.x), 0.2617f * out.params.widthScale);
+    out.ankle[f] = CVector3f(a.x < 0.f ? -width : width, a.y, a.z) + dir * along + CVector3f(0.f, 0.f, up);
+    out.pitch[f] = feet[f].pitch;
+    out.toesFlat[f] = feet[f].toesFlat;
+    out.stance[f] = feet[f].stance;
+    out.u[f] = feet[f].u;
+    out.up[f] = up;
+  }
+  out.pelvis = SamusRun::PelvisAt(speed, phaseL, feet[0], feet[1]);
+  return out;
+}
+
+struct VrPlace {
+  CTransform4f xf = CTransform4f::Identity();
+  float upm = 1.55f;
+  float drop = 0.f;
+  float eyeHeight = 0.f;
+  float sizeScale = 1.f;
+  float eyeGap = 0.f;
+  float crouchPitch = 0.f;
+  float hipsBack = 0.f;
+  float hipsDrop = 0.f;
+};
+VrPlace VrPlaceBody(const VrBodyInputs& in) {
+  VrPlace out;
+  const CVector3f eye(in.eye[0], in.eye[1], in.eye[2]);
+  CVector3f fwd(in.facing[0], in.facing[1], 0.f);
+  fwd = fwd.CanBeNormalized() ? fwd.AsNormalized() : CVector3f(0.f, 1.f, 0.f);
+  const CVector3f right(fwd.GetY(), -fwd.GetX(), 0.f);
+  const CVector3f up(0.f, 0.f, 1.f);
+  constexpr float kEyeOfHeight = 0.935f;
+  const float baseUpm = in.unitsPerMeter > 0.01f ? in.unitsPerMeter : 1.55f;
+  out.sizeScale = sVr.eyeRest.GetZ() > 0.5f ? kEyeOfHeight * in.samusHeight / sVr.eyeRest.GetZ() : 1.f;
+  out.upm = baseUpm * out.sizeScale;
+  out.eyeGap = kEyeOfHeight * (in.playerHeight - in.samusHeight);
+  const CVector3f eyeAt = eye - CVector3f(0.f, 0.f, out.eyeGap * baseUpm);
+  out.eyeHeight = (eyeAt.GetZ() - in.floorZ) / out.upm;
+  out.drop = std::clamp(sVr.eyeRest.GetZ() - out.eyeHeight, 0.f, 0.6f * sVr.eyeRest.GetZ());
+  const float deep = std::clamp((out.drop / (0.6f * sVr.eyeRest.GetZ()) - 0.05f) / 0.95f, 0.f, 1.f);
+  out.crouchPitch = 85.f * (3.14159265f / 180.f) * std::pow(deep, 1.3f);
+  const CVector3f v = sVr.eyeRest - sVr.hipsRest;
+  const float sn = std::sin(out.crouchPitch);
+  const float cs = std::cos(out.crouchPitch);
+  const CVector3f vTurned(v.GetX(), v.GetY() * cs + v.GetZ() * sn, -v.GetY() * sn + v.GetZ() * cs);
+  out.hipsBack = 0.7f * v.GetZ() * sn;
+  const float eyeZ = std::min(out.eyeHeight, sVr.eyeRest.GetZ());
+  out.hipsDrop = std::clamp(sVr.hipsRest.GetZ() - (eyeZ - vTurned.GetZ()), 0.f, 0.7f * sVr.hipsRest.GetZ());
+  const CVector3f eyeModel = sVr.hipsRest + CVector3f(0.f, -out.hipsBack, -out.hipsDrop) + vTurned;
+  const CTransform4f turnXf = CTransform4f::FromColumns(right, fwd, up, CVector3f::Zero());
+  CVector3f origin = eyeAt - fwd * (in.back * out.upm) - turnXf * (eyeModel * out.upm);
+  origin.SetZ(in.floorZ);
+  out.xf = CTransform4f::FromColumns(right, fwd, up, origin);
+  return out;
+}
+
+const CMaterialFilter& VrFloorFilter() {
+  static const CMaterialFilter filter = CMaterialFilter::MakeIncludeExclude(
+      CMaterialList(kMT_Solid), CMaterialList(kMT_ProjectilePassthrough, kMT_Player));
+  return filter;
+}
+
+bool VrFloorRay(const CStateManager& mgr, CVector3f at, float floorZ, float upm, float& z, CVector3f* normal) {
+  at.SetZ(floorZ + 1.f * upm);
+  const CRayCastResult hit = mgr.RayStaticIntersection(at, CVector3f(0.f, 0.f, -1.f), 1.5f * upm, VrFloorFilter());
+  if (!hit.IsValid()) {
+    return false;
+  }
+  z = hit.GetPoint().GetZ();
+  if (normal != nullptr) {
+    *normal = hit.GetPlane().GetNormal();
+  }
+  return true;
+}
+
+bool VrFootSupport(const CStateManager& mgr, const CVector3f& mid, const CVector3f& fwd, float floorZ, float upm,
+                   float& z, float& pitch) {
+  const float offs[4] = {-0.08f, 0.f, 0.07f, 0.13f};
+  const CVector3f centre = mid + fwd * (0.02f * upm);
+  float h[4] = {0.f, 0.f, 0.f, 0.f};
+  bool have[4] = {false, false, false, false};
+  CVector3f normal(0.f, 0.f, 1.f);
+  float lo = 1e9f;
+  float hi = -1e9f;
+  for (int i = 0; i < 4; ++i) {
+    have[i] = VrFloorRay(mgr, centre + fwd * (offs[i] * upm), floorZ, upm, h[i], i == 1 ? &normal : nullptr);
+    if (have[i]) {
+      lo = std::min(lo, h[i]);
+      hi = std::max(hi, h[i]);
+    }
+  }
+  if (hi < lo) {
+    return false;
+  }
+  const float slope = normal.GetZ() > 0.2f ? -CVector3f::Dot(normal, fwd) / normal.GetZ() : 0.f;
+  const float limit = 25.f * (3.14159265f / 180.f);
+  if (have[1] && (hi - lo) / upm <= std::fabs(slope) * 0.22f + 0.01f) {
+    z = h[1];
+    pitch = std::clamp(std::atan(slope), -limit, limit);
+  } else {
+    z = hi;
+    pitch = 0.f;
+  }
+  z = std::clamp(z, floorZ - 0.5f * upm, floorZ + 0.5f * upm);
+  return true;
+}
+
+float VrPathTop(const CStateManager& mgr, const CVector3f& from, const CVector3f& dir, float ahead, float floorZ,
+                float upm) {
+  float top = -1e9f;
+  for (int i = 0; i < 4; ++i) {
+    float z = 0.f;
+    const float d = -0.08f + (ahead + 0.08f) * (i / 3.f);
+    if (VrFloorRay(mgr, from + dir * (d * upm), floorZ, upm, z, nullptr)) {
+      top = std::max(top, z);
+    }
+  }
+  return top > -1e8f ? std::clamp(top, floorZ - 0.5f * upm, floorZ + 0.5f * upm) : floorZ;
+}
+
+VrRunPose VrRunWorld(const VrPlace& place, float phaseL, CVector3f feet[2]) {
+  CVector3f dir = place.xf.TransposeRotate(sVr.runDir);
+  dir.SetZ(0.f);
+  dir = dir.CanBeNormalized() ? dir.AsNormalized() : CVector3f(0.f, 1.f, 0.f);
+  const VrRunPose pose = VrRunAt(phaseL, sVr.runSpeed, dir);
+  for (int f = 0; f < 2; ++f) {
+    feet[f] = place.xf * (pose.ankle[f] * place.upm);
+  }
+  return pose;
+}
+
+float VrRunTerrain(int f, const VrRunPose& pose, float floorZ, float upm, float& pitch) {
+  pitch = 0.f;
+  if (!sVr.terrainOn) {
+    return 0.f;
+  }
+  const float limit = 0.5f * upm;
+  if (pose.stance[f]) {
+    pitch = sVr.groundValid[f] ? sVr.groundPitch[f] : 0.f;
+    return sVr.groundValid[f] ? std::clamp(sVr.groundZ[f] - floorZ, -limit, limit) : 0.f;
+  }
+  const float s = pose.u[f];
+  const float w = VrSmooth(s);
+  const float base = sVr.runToeZ[f] + (sVr.runLandZ[f] - sVr.runToeZ[f]) * w;
+  const float clear = sVr.runPathZ[f] + 0.04f * upm * std::sin(3.14159265f * s);
+  const float lift = std::clamp(clear - (base + pose.up[f] * upm), 0.f, limit);
+  pitch = sVr.runLandPitch[f] * w;
+  return std::clamp(base - floorZ, -limit, limit) + lift;
+}
+
+void VrStepFeet(const VrBodyInputs& in, const CStateManager* mgr) {
+  ++sVr.stepTicks;
+  const VrPlace place = VrPlaceBody(in);
+  const float upm = place.upm;
+  const CVector3f origin = place.xf.GetTranslation();
+  CVector3f rest[2];
+  for (int f = 0; f < 2; ++f) {
+    rest[f] = place.xf * (s.restAnkle[f] * upm);
+    sVr.footPrev[f] = sVr.foot[f];
+  }
+  const bool fresh = !sVr.planted || (origin - sVr.lastOrigin).Magnitude() > 3.f * upm;
+  if (in.dt > 0.f && !fresh) {
+    const CVector3f v = (origin - sVr.lastOrigin) * (1.f / in.dt);
+    sVr.velocity = sVr.velocity * 0.7f + CVector3f(v.GetX(), v.GetY(), 0.f) * 0.3f;
+  }
+  sVr.lastOrigin = origin;
+  const bool terrain = in.terrain && mgr != nullptr;
+  sVr.terrainOn = terrain;
+  const CVector3f fwd = place.xf.GetColumn(kDY);
+  const float floorZ = in.floorZ;
+  const float ankleH[2] = {s.restAnkle[0].GetZ() * upm, s.restAnkle[1].GetZ() * upm};
+  for (int f = 0; f < 2; ++f) {
+    if (!terrain || (sVr.groundValid[f] && std::fabs(sVr.groundZ[f] - floorZ) > 0.55f * upm)) {
+      sVr.groundValid[f] = false;
+    }
+  }
+  const auto easeDrop = [&](float lowestSupport) {
+    const float want = std::min(0.8f * std::max(0.f, (floorZ - lowestSupport) / upm), 0.12f);
+    sVr.terrainDrop += (want - sVr.terrainDrop) * (in.dt > 0.f ? 1.f - std::exp(-in.dt / 0.08f) : 1.f);
+  };
+  const float vz = in.vz / upm;
+  if (!in.onGround && !fresh) {
+    if (!sVr.inAir) {
+      sVr.inAir = true;
+      sVr.airJump = 0;
+      sVr.airTime = 0.f;
+      sVr.fallTime = 0.f;
+      for (int f = 0; f < 2; ++f) {
+        sVr.airPitch[f] = 0.f;
+        sVr.airModel[f] = place.xf.TransposeMultiply(sVr.foot[f]) * (1.f / upm);
+      }
+    }
+    sVr.airTime += in.dt;
+    if (sVr.airJump == 0 && sVr.airTime < 0.3f && vz > 1.f) {
+      sVr.airJump = 1;
+    } else if (sVr.airJump != 2 && vz > 1.f && vz - sVr.lastVz > 2.f && sVr.airTime > (sVr.airJump == 1 ? 0.25f : 0.3f)) {
+      sVr.airJump = 2;
+      sVr.airTime = 0.f;
+    }
+    sVr.fallTime = vz < 0.f ? sVr.fallTime + in.dt : 0.f;
+  } else {
+    sVr.inAir = false;
+  }
+  sVr.lastVz = vz;
+  if (fresh || !in.onGround) {
+    if (fresh || in.dt <= 0.f) {
+      for (int f = 0; f < 2; ++f) {
+        sVr.foot[f] = rest[f] + (in.onGround ? CVector3f::Zero() : CVector3f(0.f, 0.f, 0.1f * upm));
+        sVr.airPitch[f] = 0.f;
+      }
+    } else {
+      CVector3f off[2];
+      float pitch[2];
+      const float t = sVr.airTime;
+      if (sVr.airJump == 2) {
+        for (int f = 0; f < 2; ++f) {
+          const float side = s.restAnkle[f].GetX() < 0.f ? 1.f : -1.f;
+          off[f] = CVector3f(side * 0.4f * std::fabs(s.restAnkle[f].GetX()), -0.08f + 0.02f * f,
+                             0.04f + 0.02f * std::sin(7.f * t + 1.6f * f));
+          pitch[f] = -0.7f;
+        }
+      } else if (sVr.airJump == 1) {
+        const float tuck = VrSmooth((t - 0.08f) / 0.2f) * (1.f - VrSmooth(sVr.fallTime / 0.3f));
+        const float land = VrSmooth(sVr.fallTime / 0.3f);
+        const CVector3f push[2] = {CVector3f(0.f, -0.04f, 0.f), CVector3f(0.f, -0.06f, 0.f)};
+        const CVector3f tucked[2] = {CVector3f(0.f, 0.06f, 0.38f), CVector3f(0.f, -0.01f, 0.30f)};
+        const CVector3f landing(0.f, 0.08f, 0.06f);
+        for (int f = 0; f < 2; ++f) {
+          off[f] = push[f] + (tucked[f] - push[f]) * tuck;
+          off[f] = off[f] + (landing - off[f]) * land;
+          pitch[f] = -0.6f + 0.3f * tuck + (0.1f - (-0.6f + 0.3f * tuck)) * land;
+        }
+      } else {
+        for (int f = 0; f < 2; ++f) {
+          off[f] = CVector3f(0.f, 0.f, 0.1f);
+          pitch[f] = 0.f;
+        }
+      }
+      const float ease = 1.f - std::exp(-in.dt / 0.08f);
+      for (int f = 0; f < 2; ++f) {
+        sVr.airModel[f] = sVr.airModel[f] + (s.restAnkle[f] + off[f] - sVr.airModel[f]) * ease;
+        sVr.airPitch[f] += (pitch[f] - sVr.airPitch[f]) * ease;
+        sVr.foot[f] = place.xf * (sVr.airModel[f] * upm);
+      }
+    }
+    sVr.planted = true;
+    sVr.stepping = -1;
+    sVr.running = false;
+    for (int f = 0; f < 2; ++f) {
+      sVr.groundValid[f] = false;
+      sVr.runWasStance[f] = false;
+    }
+    easeDrop(floorZ);
+    if (fresh) {
+      sVr.velocity = CVector3f::Zero();
+      for (int f = 0; f < 2; ++f) {
+        sVr.footPrev[f] = sVr.foot[f];
+      }
+    }
+    return;
+  }
+  if (in.dt <= 0.f) {
+    return;
+  }
+  const float speed = sVr.velocity.Magnitude() / upm;
+  if (speed > kVrRunSpeed) {
+    sVr.runSpeed = speed;
+    sVr.runCycles = SamusRun::FromSpeed(speed).cyclesPerS;
+    sVr.runPhase = Wrap(sVr.runPhase + sVr.runCycles * in.dt);
+    sVr.runDt = in.dt;
+    sVr.runDir = sVr.velocity * (1.f / sVr.velocity.Magnitude());
+    const VrRunPose pose = VrRunWorld(place, sVr.runPhase, sVr.foot);
+    if (terrain) {
+      CVector3f dir = sVr.runDir;
+      dir.SetZ(0.f);
+      dir = dir.CanBeNormalized() ? dir.AsNormalized() : fwd;
+      float lowest = 1e9f;
+      for (int f = 0; f < 2; ++f) {
+        if (pose.stance[f] && !sVr.runWasStance[f]) {
+          float z = floorZ, p = 0.f;
+          sVr.groundValid[f] = VrFootSupport(*mgr, sVr.foot[f], fwd, floorZ, upm, z, p);
+          sVr.groundZ[f] = sVr.groundValid[f] ? z : floorZ;
+          sVr.groundPitch[f] = sVr.groundValid[f] ? p : 0.f;
+          sVr.groundValid[f] = true;
+        } else if (!pose.stance[f] && sVr.runWasStance[f]) {
+          sVr.runToeZ[f] = sVr.groundValid[f] ? sVr.groundZ[f] : floorZ;
+        }
+        if (!pose.stance[f]) {
+          if (!sVr.runWasStance[f] && !sVr.groundValid[f]) {
+            sVr.runToeZ[f] = floorZ;
+          }
+          if (!sVr.running || sVr.runWasStance[f] || sVr.stepTicks - sVr.runSampledAt[f] > 1u ||
+              ((sVr.stepTicks + unsigned(f)) & 1u) == 0u) {
+            sVr.runSampledAt[f] = sVr.stepTicks;
+            const float footPhase = Wrap(sVr.runPhase + 0.5f * f);
+            const float timeLeft = (1.f - footPhase) / std::max(sVr.runCycles, 0.1f);
+            CVector3f land[2];
+            VrRunWorld(place, Wrap(-0.5f * f), land);
+            const CVector3f landSpot = land[f] + sVr.velocity * timeLeft;
+            float z = floorZ, p = 0.f;
+            if (!VrFootSupport(*mgr, landSpot, fwd, floorZ, upm, z, p)) {
+              z = floorZ;
+              p = 0.f;
+            }
+            sVr.runLandZ[f] = z;
+            sVr.runLandPitch[f] = p;
+            sVr.runPathZ[f] = VrPathTop(*mgr, sVr.foot[f], dir, 0.17f + 0.08f * speed, floorZ, upm);
+          }
+        }
+        sVr.runWasStance[f] = pose.stance[f];
+        if (pose.stance[f] && pose.u[f] < 0.75f) {
+          lowest = std::min(lowest, sVr.groundZ[f]);
+        } else if (!pose.stance[f] && pose.u[f] > 0.75f) {
+          lowest = std::min(lowest, sVr.runLandZ[f]);
+        }
+        float pitch = 0.f;
+        sVr.foot[f].SetZ(sVr.foot[f].GetZ() + VrRunTerrain(f, pose, floorZ, upm, pitch));
+      }
+      easeDrop(lowest < 1e8f ? lowest : floorZ);
+    } else {
+      easeDrop(floorZ);
+    }
+    sVr.stepping = -1;
+    sVr.running = true;
+    return;
+  }
+  if (sVr.running) {
+    sVr.running = false;
+    for (int f = 0; f < 2; ++f) {
+      sVr.foot[f].SetZ(rest[f].GetZ());
+      sVr.groundValid[f] = false;
+      sVr.runWasStance[f] = false;
+    }
+  }
+  const float stepTime = std::max(std::min(in.stepTime - 0.02f * speed, in.stepTime), 0.1f);
+  const auto target = [&](int f) { return rest[f] + sVr.velocity * (0.5f * stepTime); };
+  const auto flat = [](const CVector3f& a) { return CVector3f(a.GetX(), a.GetY(), 0.f); };
+  if (sVr.stepping < 0) {
+    float worst = in.stepDistance * upm;
+    for (int f = 0; f < 2; ++f) {
+      const float off = flat(sVr.foot[f] - rest[f]).Magnitude();
+      if (off > worst) {
+        worst = off;
+        sVr.stepping = f;
+      }
+    }
+    if (sVr.stepping >= 0) {
+      sVr.stepFrom[sVr.stepping] = sVr.foot[sVr.stepping];
+      sVr.stepFromPitch = sVr.groundValid[sVr.stepping] ? sVr.groundPitch[sVr.stepping] : 0.f;
+      sVr.stepT = 0.f;
+    }
+  }
+  if (sVr.stepping >= 0) {
+    const int f = sVr.stepping;
+    sVr.stepT = std::min(sVr.stepT + in.dt / stepTime, 1.f);
+    const float t = sVr.stepT * sVr.stepT * (3.f - 2.f * sVr.stepT);
+    CVector3f to = target(f);
+    float arc = in.stepLift * upm;
+    if (terrain) {
+      float z = floorZ, p = 0.f;
+      if (!VrFootSupport(*mgr, to, fwd, floorZ, upm, z, p)) {
+        z = floorZ;
+        p = 0.f;
+      }
+      sVr.stepToZ = z;
+      sVr.stepToPitch = p;
+      to.SetZ(z + ankleH[f]);
+      arc += 0.6f * std::max(0.f, z - (sVr.stepFrom[f].GetZ() - ankleH[f]));
+    }
+    sVr.foot[f] = sVr.stepFrom[f] + (to - sVr.stepFrom[f]) * t + CVector3f(0.f, 0.f, std::sin(3.14159265f * sVr.stepT) * arc);
+    if (sVr.stepT >= 1.f) {
+      sVr.foot[f] = to;
+      sVr.stepping = -1;
+      if (terrain) {
+        sVr.groundZ[f] = sVr.stepToZ;
+        sVr.groundPitch[f] = sVr.stepToPitch;
+        sVr.groundValid[f] = true;
+      }
+    }
+  }
+  float lowest = 1e9f;
+  for (int f = 0; f < 2; ++f) {
+    if (f == sVr.stepping) {
+      if (terrain && sVr.stepT > 0.75f) {
+        lowest = std::min(lowest, sVr.stepToZ);
+      }
+      continue;
+    }
+    if (terrain && !sVr.groundValid[f]) {
+      float z = floorZ, p = 0.f;
+      if (!VrFootSupport(*mgr, sVr.foot[f], fwd, floorZ, upm, z, p)) {
+        z = floorZ;
+        p = 0.f;
+      }
+      sVr.groundZ[f] = z;
+      sVr.groundPitch[f] = p;
+      sVr.groundValid[f] = true;
+    }
+    sVr.foot[f].SetZ(terrain ? sVr.groundZ[f] + ankleH[f] : rest[f].GetZ());
+    if (terrain) {
+      lowest = std::min(lowest, sVr.groundZ[f]);
+    }
+  }
+  easeDrop(lowest < 1e8f ? lowest : floorZ);
+}
+
+void VrBindPose(CAnimData& data, Pose& out) {
+  const CCharLayoutInfo& layout = **data.GetPoseBuilder().CharLayoutInfo();
+  for (const CSegId& seg : s.segs) {
+    out.rot[seg.val()] = CQuaternion::NoRotation();
+    out.off[seg.val()] = layout.GetFromParentUnrotated(seg);
+  }
+}
+
+CSegId VrSeg(const CCharLayoutInfo& layout, const char* name) {
+  return layout.GetSegIdFromString(rstl::string_l(name));
+}
+
+void FindVrBones(CAnimData& data) {
+  const CCharLayoutInfo& layout = *data.GetCharLayoutInfo();
+  sVrGripReuse.valid = false;
+  sVr.lShoulder = VrSeg(layout, "L_shoulder");
+  sVr.lElbow = VrSeg(layout, "L_elbow");
+  sVr.lWrist = VrSeg(layout, "L_wrist");
+  sVr.rShoulder = VrSeg(layout, "R_shoulder");
+  sVr.rElbow = VrSeg(layout, "R_elbow");
+  sVr.lCollar = VrSeg(layout, "L_collar");
+  sVr.rCollar = VrSeg(layout, "R_collar");
+  sVr.neck = VrSeg(layout, "Neck_1");
+  sVr.head = VrSeg(layout, "Head_1");
+  sVr.handPoint = VrSeg(layout, "L_middle_1");
+  if (sVr.handPoint == CSegId::Invalid()) {
+    sVr.handPoint = sVr.lWrist;
+  }
+  sVr.eye = VrSeg(layout, "Visor_LCTR");
+  if (sVr.eye == CSegId::Invalid()) {
+    sVr.eye = sVr.head;
+  }
+  const CSegId need[] = {sVr.lShoulder, sVr.lElbow, sVr.lWrist, sVr.rShoulder, sVr.rElbow, sVr.head, sVr.eye};
+  sVr.bones = s.legs && s.hips != CSegId::Invalid();
+  for (const CSegId& seg : need) {
+    sVr.bones = sVr.bones && seg != CSegId::Invalid();
+  }
+  sVr.bones = sVr.bones && IsAncestor(layout, sVr.lShoulder, sVr.lElbow) && IsAncestor(layout, sVr.lElbow, sVr.lWrist) &&
+              IsAncestor(layout, sVr.rShoulder, sVr.rElbow);
+  sVr.haveFingers = true;
+  for (int i = 0; i < SamusHand::kJointCount; ++i) {
+    sVr.fingers[i] = VrSeg(layout, SamusHand::kJointNames[i]);
+    sVr.haveFingers = sVr.haveFingers && sVr.fingers[i] != CSegId::Invalid() && sVr.fingers[i].val() < kSegs;
+  }
+  CVector3f ls = CVector3f::Zero();
+  if (sVr.bones) {
+    VrBindPose(data, sAcc);
+    ApplyPose(data, sAcc);
+    sVr.eyeRest = SegPosition(data, sVr.eye);
+    sVr.hipsRest = SegPosition(data, s.hips);
+    sVr.bindHipR = layout.GetReferenceStanceOffset(s.leg[1][0]);
+    ls = SegPosition(data, sVr.lShoulder);
+    for (int f = 0; f < 2; ++f) {
+      const CVector3f a = layout.GetReferenceStanceOffset(s.leg[f][2]);
+      const CVector3f b = layout.GetReferenceStanceOffset(s.leg[f][3]);
+      sVr.bindAnkle[f] = {a.GetX(), a.GetY(), a.GetZ()};
+      sVr.bindBall[f] = {b.GetX(), b.GetY(), b.GetZ()};
+    }
+    PortLog::Write("[vr] body: run joints: L ankle (%.4f, %.4f, %.4f) ball (%.4f, %.4f, %.4f); R ankle (%.4f, %.4f, "
+                   "%.4f) ball (%.4f, %.4f, %.4f)\n",
+                   sVr.bindAnkle[0].x, sVr.bindAnkle[0].y, sVr.bindAnkle[0].z, sVr.bindBall[0].x, sVr.bindBall[0].y,
+                   sVr.bindBall[0].z, sVr.bindAnkle[1].x, sVr.bindAnkle[1].y, sVr.bindAnkle[1].z, sVr.bindBall[1].x,
+                   sVr.bindBall[1].y, sVr.bindBall[1].z);
+  }
+  SubtreeTable(layout, sVr.neck != CSegId::Invalid() ? sVr.neck : sVr.head, sVr.underNeck);
+  SubtreeTable(layout, sVr.lWrist, sVr.underLWrist);
+  SubtreeTable(layout, sVr.rElbow, sVr.underRElbow);
+  sVr.built = s.body.get();
+  PortLog::Write("[vr] body: bones %s, fingers %s; bind eye (%.3f, %.3f, %.3f), left shoulder (%.3f, %.3f, %.3f) "
+                 "model m\n",
+                 sVr.bones ? "found" : "MISSING", sVr.haveFingers ? "found" : "MISSING", sVr.eyeRest.GetX(), sVr.eyeRest.GetY(), sVr.eyeRest.GetZ(), ls.GetX(),
+                 ls.GetY(), ls.GetZ());
+}
+
+void VrArmIk(CAnimData& data, CSegId shoulderSeg, CSegId elbowSeg, CSegId endSeg, const CVector3f& target,
+             const CVector3f& poleHint) {
+  CHierarchyPoseBuilder& pb = data.PoseBuilder();
+  const CCharLayoutInfo& layout = *data.GetCharLayoutInfo();
+  const CVector3f shoulder = SegPosition(data, shoulderSeg);
+  const CVector3f elbow = SegPosition(data, elbowSeg);
+  const CVector3f hand = SegPosition(data, endSeg);
+  const CVector3f upper = elbow - shoulder;
+  const CVector3f fore = hand - elbow;
+  const CVector3f line = target - shoulder;
+  if (!upper.CanBeNormalized() || !fore.CanBeNormalized() || !line.CanBeNormalized()) {
+    return;
+  }
+  const float l1 = upper.Magnitude();
+  const float l2 = fore.Magnitude();
+  const CVector3f dir = line.AsNormalized();
+  const float reach = std::clamp(line.Magnitude(), std::fabs(l1 - l2) + 0.02f * (l1 + l2), 0.999f * (l1 + l2));
+  const float along = (l1 * l1 - l2 * l2 + reach * reach) / (2.f * reach);
+  const float out = std::sqrt(std::max(l1 * l1 - along * along, 0.f));
+  CVector3f pole = poleHint - dir * CVector3f::Dot(poleHint, dir);
+  if (!pole.CanBeNormalized()) {
+    const CVector3f down(0.f, 0.f, -1.f);
+    pole = down - dir * CVector3f::Dot(down, dir);
+    if (!pole.CanBeNormalized()) {
+      pole = CVector3f(0.f, -1.f, 0.f);
+    }
+  }
+  pole = pole.AsNormalized();
+  const CVector3f wantElbow = shoulder + dir * along + pole * out;
+  const CVector3f wantHand = shoulder + dir * reach;
+  const CVector3f wantUpper = (wantElbow - shoulder).AsNormalized();
+  CQuaternion turn = CQuaternion::ShortestRotationArc(upper.AsNormalized(), wantUpper);
+  const CVector3f bend = turn.Transform(fore);
+  const CVector3f bendSide = bend - wantUpper * CVector3f::Dot(bend, wantUpper);
+  const CVector3f wantFore = wantHand - wantElbow;
+  const CVector3f wantSide = wantFore - wantUpper * CVector3f::Dot(wantFore, wantUpper);
+  if (bendSide.Magnitude() > 0.05f * l2 && wantSide.CanBeNormalized()) {
+    turn = CQuaternion::ShortestRotationArc(bendSide.AsNormalized(), wantSide.AsNormalized()) * turn;
+  }
+  TurnSeg(pb, layout, shoulderSeg, pb.GetSegRotation(shoulderSeg), turn);
+  const CVector3f pivot = SegPosition(data, elbowSeg);
+  const CVector3f nowFore = SegPosition(data, endSeg) - pivot;
+  const CVector3f toHand = wantHand - pivot;
+  if (nowFore.CanBeNormalized() && toHand.CanBeNormalized()) {
+    TurnSeg(pb, layout, elbowSeg, pb.GetSegRotation(elbowSeg),
+            CQuaternion::ShortestRotationArc(nowFore.AsNormalized(), toHand.AsNormalized()));
+  }
+}
+
+void VrCollarFollow(CAnimData& data, CSegId collarSeg, CSegId shoulderSeg, const CVector3f& target,
+                    float follow = 0.25f, float limitDeg = 20.f) {
+  if (collarSeg == CSegId::Invalid() || shoulderSeg == CSegId::Invalid()) {
+    return;
+  }
+  CHierarchyPoseBuilder& pb = data.PoseBuilder();
+  const CCharLayoutInfo& layout = *data.GetCharLayoutInfo();
+  const CVector3f collar = SegPosition(data, collarSeg);
+  const CVector3f shoulder = SegPosition(data, shoulderSeg);
+  const CVector3f from = shoulder - collar;
+  const CVector3f to = shoulder + (target - shoulder) * follow - collar;
+  if (!from.CanBeNormalized() || !to.CanBeNormalized()) {
+    return;
+  }
+  const CVector3f a = from.AsNormalized();
+  const CVector3f b = to.AsNormalized();
+  const float angle = std::acos(std::clamp(CVector3f::Dot(a, b), -1.f, 1.f));
+  if (angle < 1e-4f) {
+    return;
+  }
+  const float limit = limitDeg * (3.14159265f / 180.f);
+  const CQuaternion turn = CQuaternion::ShortestRotationArc(a, b);
+  TurnSeg(pb, layout, collarSeg, pb.GetSegRotation(collarSeg),
+          angle > limit ? CQuaternion::Slerp(CQuaternion::NoRotation(), turn, limit / angle) : turn);
+}
+
+void VrCollapse(CAnimData& data, CSegId seg, bool keepSeg, CSegId at, const bool* under) {
+  using Map = TSegIdMapVariableSize< CPoseAsTransforms::CElementType >;
+  Map& map = const_cast< Map& >(data.GetPose().GetTransforms());
+  if (seg == CSegId::Invalid() || !map.ContainsDataFor(seg)) {
+    return;
+  }
+  const CSegId where = at != CSegId::Invalid() && map.ContainsDataFor(at) ? at : seg;
+  const CPoseAsTransforms::CElementType gone(CMatrix3f::Scale(1e-3f), map.GetElementAt(where).GetOffset());
+  for (CSegId id = map.GetFirstElementPresent(); id != CSegId::Null(); id = map.GetIdAfter(id)) {
+    if ((id == seg && !keepSeg) || under[id.val()]) {
+      map.AccessElement(map.GetStorageIndex(id)) = gone;
+    }
+  }
+}
+
+void VrDrawNeckCap(const CVector3f& centre, const CVector3f& up, float r, float r2, float depth) {
+  CVector3f side = CVector3f::Cross(up, CVector3f(1.f, 0.f, 0.f));
+  if (!side.CanBeNormalized()) {
+    side = CVector3f::Cross(up, CVector3f(0.f, 1.f, 0.f));
+  }
+  side = side.AsNormalized();
+  const CVector3f side2 = CVector3f::Cross(up, side).AsNormalized();
+  static const GXVtxDescList kCapVtx[] = {
+      {GX_VA_POS, GX_DIRECT},
+      {GX_VA_CLR0, GX_DIRECT},
+      {GX_VA_NULL, GX_NONE},
+  };
+  CGX::SetVtxDescv(kCapVtx);
+  CGX::SetNumChans(1);
+  CGX::SetNumTevStages(1);
+  CGX::SetChanCtrl(CGX::Channel0, false, GX_SRC_VTX, GX_SRC_VTX, GX_LIGHT_NULL, GX_DF_NONE, GX_AF_NONE);
+  CGX::SetBlendMode(GX_BM_NONE, GX_BL_ONE, GX_BL_ZERO, GX_LO_CLEAR);
+  CGX::SetNumTexGens(0);
+  CGX::SetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR0A0);
+  CGX::SetZMode(true, GX_LEQUAL, true);
+  CGraphics::SetTevOp(kTS_Stage0, CGraphics::kEnvPassthru);
+  CGraphics::SetTevOp(kTS_Stage1, CGraphics::kEnvPassthru);
+  const ERglCullMode cullBefore = CGraphics::GetCullMode();
+  CGraphics::SetCullMode(kCM_None);
+  CGraphics::SetModelMatrix(CTransform4f::Identity());
+  constexpr int kSegs = 20;
+  const uint black = 0x000000FFu;
+  struct RingTrig {
+    float cs[kSegs];
+    float sn[kSegs];
+  };
+  static const RingTrig kRing = [] {
+    RingTrig t;
+    for (int i = 0; i < kSegs; ++i) {
+      const float a = 2.f * 3.14159265f * float(i % kSegs) / float(kSegs);
+      t.cs[i] = std::cos(a);
+      t.sn[i] = std::sin(a);
+    }
+    return t;
+  }();
+  const auto ring = [&](int i, float radius, float down) {
+    return centre + side * (radius * kRing.cs[i % kSegs]) + side2 * (radius * kRing.sn[i % kSegs]) - up * down;
+  };
+  const auto vertex = [&](const CVector3f& p) {
+    GXPosition3f32(p.GetX(), p.GetY(), p.GetZ());
+    GXColor1u32(black);
+  };
+  CGX::Begin(GX_TRIANGLES, GX_VTXFMT0, kSegs * 3);
+  for (int i = 0; i < kSegs; ++i) {
+    vertex(centre);
+    vertex(ring(i, r, 0.f));
+    vertex(ring(i + 1, r, 0.f));
+  }
+  CGX::End();
+  CGX::Begin(GX_TRIANGLESTRIP, GX_VTXFMT0, (kSegs + 1) * 2);
+  for (int i = 0; i <= kSegs; ++i) {
+    vertex(ring(i, r, 0.f));
+    vertex(ring(i, r2, depth));
+  }
+  CGX::End();
+  CGraphics::SetCullMode(cullBefore);
+}
+
+bool VrBodyReady() { return s.body && s.animating && s.legs && sVr.bones && sVr.built == s.body.get(); }
+
+struct VrRain {
+  std::unique_ptr<CRainSplashGenerator> arms;
+  std::unique_ptr<CRainSplashGenerator> body;
+  bool wantArms = false;
+  bool wantBody = false;
+  int armZones = 0;
+  CVector3f zoneA[2];
+  CVector3f zoneB[2];
+  float zoneRadius[2] = {};
+  int hiddenCount = 0;
+  CVector3f hidden[4];
+  float hiddenRadius[4] = {};
+  float upm = 1.55f;
+  int numNormals = 0;
+  int normalStride = 12;
+  uint32_t seed = 0x2545F491u;
+  int loggedFor = -1;
+};
+VrRain sVrRain;
+
+float SegmentDistanceSq(const CVector3f& p, const CVector3f& a, const CVector3f& b) {
+  const CVector3f ab = b - a;
+  const float len = ab.MagSquared();
+  const float t = len > 1e-10f ? std::clamp(CVector3f::Dot(p - a, ab) / len, 0.f, 1.f) : 0.f;
+  return (p - (a + ab * t)).MagSquared();
+}
+
+void VrRainPoints(void*, const CVector3f* positions, const CVector3f*, int count) {
+  VrRain& r = sVrRain;
+  if (count <= 0) {
+    return;
+  }
+  const uchar* normalBase = reinterpret_cast<const uchar*>(positions) + ((size_t(count) * 12u + 31u) & ~size_t(31));
+  const bool normals = r.numNormals == count && r.normalStride >= 12;
+  if (r.loggedFor != count) {
+    r.loggedFor = count;
+    PortLog::Write("[vr] body rain: %d skinned points, %d normals x%d bytes (%s)\n", count, r.numNormals,
+                   r.normalStride, normals ? "per point" : "not per point: all up");
+  }
+  constexpr int kKeep = 48;
+  static CVector3f armPts[kKeep], armNrm[kKeep], bodyPts[kKeep], bodyNrm[kKeep];
+  int arms = 0, body = 0;
+  const bool fillArms = r.wantArms && r.armZones > 0;
+  const bool fillBody = r.wantBody;
+  for (int tries = 0; tries < 1024 && ((fillArms && arms < kKeep) || (fillBody && body < kKeep)); ++tries) {
+    r.seed = r.seed * 1664525u + 1013904223u;
+    const int i = int((r.seed >> 8) % uint32_t(count));
+    const CVector3f p = positions[i];
+    CVector3f n = CVector3f::Up();
+    if (normals) {
+      const float* f = reinterpret_cast<const float*>(normalBase + size_t(i) * size_t(r.normalStride));
+      n = CVector3f(f[0], f[1], f[2]);
+      const float length = n.Magnitude();
+      if (!(length > 1e-6f) || n.GetZ() < 0.f) {
+        continue;
+      }
+      n = n * (1.f / length);
+    }
+    bool hiddenPart = false;
+    for (int h = 0; h < r.hiddenCount && !hiddenPart; ++h) {
+      hiddenPart = (p - r.hidden[h]).MagSquared() < r.hiddenRadius[h] * r.hiddenRadius[h];
+    }
+    if (hiddenPart) {
+      continue;
+    }
+    bool inArms = false;
+    for (int z = 0; z < r.armZones && !inArms; ++z) {
+      inArms = SegmentDistanceSq(p, r.zoneA[z], r.zoneB[z]) < r.zoneRadius[z] * r.zoneRadius[z];
+    }
+    if (inArms) {
+      if (r.wantArms && arms < kKeep) {
+        armPts[arms] = p * r.upm;
+        armNrm[arms++] = n;
+      }
+    } else if (r.wantBody && body < kKeep) {
+      bodyPts[body] = p * r.upm;
+      bodyNrm[body++] = n;
+    }
+  }
+  if (arms > 0) {
+    r.arms->GeneratePoints(armPts, armNrm, arms);
+  }
+  if (body > 0) {
+    r.body->GeneratePoints(bodyPts, bodyNrm, body);
+  }
+}
+}
+
+bool VrBodyWanted() { return sVr.in.load; }
+
+struct VrLegCapsules {
+  bool valid = false;
+  int frame = -100;
+  CVector3f a[2][2], b[2][2];
+  CVector3f aWorld[2][2], bWorld[2][2];
+  float r[2][2] = {};
+  float rWorld[2][2] = {};
+};
+static VrLegCapsules sVrLegs;
+
+void SetVrBody(const VrBodyInputs& in, const CStateManager* mgr) {
+  if (in.show && !sVr.in.show) {
+    sVr.frames = 0;
+    sVr.handFrame = -1;
+    sVrLegs.valid = false;
+  } else if (!in.show && sVr.in.show && sVr.frames >= 0) {
+    PortLog::Write("[vr] body: drawn %d frames\n", sVr.frames);
+    sVr.frames = -1;
+  }
+  sVr.in = in;
+  sVr.in.show = in.show && in.load;
+  ++sVrAnchor.ticksSinceDraw;
+  if (!in.leftOnCannon) {
+    sVrAnchor.set = false;
+    sVrAnchor.gap = -1.f;
+  }
+  if (s.body && s.animating && sVr.built != s.body.get()) {
+    FindVrBones(*s.body->AnimationData());
+    sVr.planted = false;
+  }
+  if (mgr != nullptr && in.dt > 0.f && sVr.in.show) {
+    if (!sVrRain.arms) {
+      sVrRain.arms.reset(new CRainSplashGenerator(CVector3f(1.f, 1.f, 1.f), 20, 2, 0.f, 0.125f));
+      sVrRain.body.reset(new CRainSplashGenerator(CVector3f(1.f, 1.f, 1.f), 40, 3, 0.f, 0.125f));
+    }
+    sVrRain.arms->Update(in.dt, const_cast<CStateManager&>(*mgr));
+    sVrRain.body->Update(in.dt, const_cast<CStateManager&>(*mgr));
+  }
+  if (sVr.in.show && VrBodyReady()) {
+    VrStepFeet(sVr.in, mgr);
+    sVr.runWeight = std::clamp(sVr.runWeight + (sVr.running ? 4.f : -4.f) * in.dt, 0.f, 1.f);
+  } else {
+    sVr.planted = false;
+    sVr.running = false;
+    sVr.runWeight = 0.f;
+  }
+}
+
+bool VrBodyShown() { return sVr.in.show && VrBodyReady() && !PortThirdPerson::Active(); }
+
+bool VrBodyHandAnchorGap(float& metres) {
+  if (!sVrAnchor.set || sVrAnchor.gap < 0.f || sVrAnchor.ticksSinceDraw > 3) {
+    return false;
+  }
+  metres = sVrAnchor.gap;
+  return true;
+}
+
+static CQuaternion VrWristFromGrip(const CVector3f& r, const CVector3f& f, const CVector3f& u) {
+  static const CQuaternion kWristFromGrip(0.754157f, 0.0818f, -0.6384f, -0.130389f);
+  return (CQuaternion::FromMatrix(CTransform4f::FromColumns(r, f, u, CVector3f::Zero())).BuildNormalized() *
+          kWristFromGrip)
+      .BuildNormalized();
+}
+
+static float VrCannonLocalPerMetre(const CTransform4f& cannon, float upm) {
+  const float worldPerLocal = cannon.Rotate(CVector3f(0.f, 1.f, 0.f)).Magnitude();
+  return worldPerLocal > 1e-6f ? upm / worldPerLocal : 0.f;
+}
+
+static bool VrCannonSurface(int suit, float y, float theta, float& radius) {
+  const SamusGrip::CannonShape& c = SamusGrip::kCannon[std::clamp(suit, 0, 3)];
+  if (c.y1 <= c.y0 || y < c.y0 || y > c.y1) {
+    return false;
+  }
+  const float fs = std::clamp((y - c.y0) / (c.y1 - c.y0) * float(SamusGrip::kStations) - 0.5f, 0.f,
+                              float(SamusGrip::kStations - 1));
+  const int s0 = int(fs);
+  const int s1 = std::min(s0 + 1, SamusGrip::kStations - 1);
+  const float ts = fs - float(s0);
+  float fa = theta / 6.28318531f * float(SamusGrip::kAngles) - 0.5f;
+  fa -= std::floor(fa / float(SamusGrip::kAngles)) * float(SamusGrip::kAngles);
+  const int a0 = int(fa) % SamusGrip::kAngles;
+  const int a1 = (a0 + 1) % SamusGrip::kAngles;
+  const float ta = fa - std::floor(fa);
+  const float r0 = c.r[s0][a0] + (c.r[s0][a1] - c.r[s0][a0]) * ta;
+  const float r1 = c.r[s1][a0] + (c.r[s1][a1] - c.r[s1][a0]) * ta;
+  radius = r0 + (r1 - r0) * ts;
+  return true;
+}
+
+static float VrCapsuleDepth(int suit, const CTransform4f& modelToLocal, float localPerModel,
+                            const SamusGrip::FingerJoint& j, const CVector3f& start, const CVector3f& end) {
+  const CVector3f a = modelToLocal * start;
+  const CVector3f b = modelToLocal * end;
+  const float rad = j.radius * localPerModel;
+  float deepest = -1e9f;
+  for (int i = 0; i <= 4; ++i) {
+    const CVector3f p = a + (b - a) * (float(i) * 0.25f);
+    float surface = 0.f;
+    if (!VrCannonSurface(suit, p.GetY(), std::atan2(p.GetZ(), p.GetX()), surface)) {
+      continue;
+    }
+    deepest = std::max(deepest, surface + rad - std::sqrt(p.GetX() * p.GetX() + p.GetZ() * p.GetZ()));
+  }
+  return deepest;
+}
+
+struct VrHandObstacles {
+  bool cannon = false;
+  CTransform4f modelToLocal = CTransform4f::Identity();
+  float localPerModel = 0.f;
+  int legs = 0;
+  CVector3f legA[4], legB[4];
+  float legR[4] = {};
+  bool wall = false;
+  CVector3f wallPoint = CVector3f::Zero(), wallNormal = CVector3f(0.f, 0.f, 1.f);
+  bool Any() const { return cannon || legs > 0 || wall; }
+};
+
+static CVector3f VrClosestOnSegment(const CVector3f& p, const CVector3f& a, const CVector3f& b) {
+  const CVector3f ab = b - a;
+  const float len2 = ab.MagSquared();
+  float t = len2 > 1e-10f ? CVector3f::Dot(p - a, ab) / len2 : 0.f;
+  t = std::clamp(t, 0.f, 1.f);
+  return a + ab * t;
+}
+
+static float VrObstacleDepth(int suit, const VrHandObstacles& o, const SamusGrip::FingerJoint& j,
+                             const CVector3f& jointPos, const CQuaternion& jointRot, const CVector3f& ref) {
+  const CVector3f start = jointPos + jointRot.Transform(CVector3f(j.start[0], j.start[1], j.start[2]) - ref);
+  const CVector3f end = start + jointRot.Transform(CVector3f(j.axis[0], j.axis[1], j.axis[2]) * j.length);
+  float deepest = -1e9f;
+  if (o.cannon && o.localPerModel > 0.f) {
+    deepest = VrCapsuleDepth(suit, o.modelToLocal, o.localPerModel, j, start, end) / o.localPerModel;
+  }
+  if (o.legs == 0 && !o.wall) {
+    return deepest;
+  }
+  for (int i = 0; i <= 4; ++i) {
+    const CVector3f p = start + (end - start) * (float(i) * 0.25f);
+    for (int c = 0; c < o.legs; ++c) {
+      deepest = std::max(deepest, j.radius + o.legR[c] - (p - VrClosestOnSegment(p, o.legA[c], o.legB[c])).Magnitude());
+    }
+    if (o.wall) {
+      deepest = std::max(deepest, j.radius - CVector3f::Dot(p - o.wallPoint, o.wallNormal));
+    }
+  }
+  return deepest;
+}
+
+static CVector3f VrHandPushOut(int suit, const VrHandObstacles& o, const CVector3f& wrist, const CVector3f& palm,
+                               float radius) {
+  CVector3f push = CVector3f::Zero();
+  const CTransform4f localToModel = o.cannon ? o.modelToLocal.GetInverse() : CTransform4f::Identity();
+  for (int pass = 0; pass < 2; ++pass) {
+    for (int k = 0; k < 2; ++k) {
+      const CVector3f p = (k == 0 ? wrist : palm) + push;
+      for (int c = 0; c < o.legs; ++c) {
+        const CVector3f q = VrClosestOnSegment(p, o.legA[c], o.legB[c]);
+        const CVector3f d = p - q;
+        const float dist = d.Magnitude();
+        const float need = radius + o.legR[c];
+        if (dist < need) {
+          push = push + (dist > 1e-5f ? d * (1.f / dist) : CVector3f(-1.f, 0.f, 0.f)) * (need - dist);
+        }
+      }
+      if (o.cannon && o.localPerModel > 0.f) {
+        const CVector3f l = o.modelToLocal * p;
+        float surface = 0.f;
+        if (VrCannonSurface(suit, l.GetY(), std::atan2(l.GetZ(), l.GetX()), surface)) {
+          const float rr = std::sqrt(l.GetX() * l.GetX() + l.GetZ() * l.GetZ());
+          const float needL = surface + radius * o.localPerModel;
+          if (rr < needL) {
+            const float ux = rr > 1e-5f ? l.GetX() / rr : -1.f;
+            const float uz = rr > 1e-5f ? l.GetZ() / rr : 0.f;
+            const CVector3f out = localToModel * CVector3f(ux * needL, l.GetY(), uz * needL);
+            push = push + (out - p);
+          }
+        }
+      }
+    }
+  }
+  return push;
+}
+
+static float VrCannonMaxRadius(int suit) {
+  static float sMost[4] = {-1.f, -1.f, -1.f, -1.f};
+  const int si = std::clamp(suit, 0, 3);
+  if (sMost[si] < 0.f) {
+    float most = 0.f;
+    for (const auto& row : SamusGrip::kCannon[si].r) {
+      for (const float r : row) {
+        most = std::max(most, r);
+      }
+    }
+    sMost[si] = most;
+  }
+  return sMost[si];
+}
+
+static void VrGripCannonFingers(CAnimData& data, int suit, SamusHand::HandDeg& deg, const VrHandObstacles& obs,
+                                float curlOut = 0.f, VrGripReuse* reuse = nullptr) {
+  const CTransform4f& modelToLocal = obs.modelToLocal;
+  const float localPerModel = obs.localPerModel;
+  CHierarchyPoseBuilder& pb = data.PoseBuilder();
+  const CCharLayoutInfo& layout = *data.GetCharLayoutInfo();
+  const int si = std::clamp(suit, 0, 3);
+  const SamusGrip::FingerJoint* fj = SamusGrip::kFinger[si];
+  const SamusHand::Suit hs = SamusHand::Suit(si);
+  const bool cannonObs = obs.cannon && localPerModel > 0.f;
+  CVector3f parentPosOf[5];
+  CQuaternion parentRotOf[5];
+  for (int f = 0; f < 5; ++f) {
+    const CSegId parent = layout.GetOriginalParent(sVr.fingers[2 * f]);
+    parentPosOf[f] = SegPosition(data, parent);
+    parentRotOf[f] = ModelRotation(pb, layout, parent);
+  }
+  float frame[5][12] = {};
+  const bool reusable = reuse != nullptr && cannonObs && obs.legs == 0 && !obs.wall && curlOut <= 0.f;
+  if (reusable) {
+    for (int f = 0; f < 5; ++f) {
+      const CVector3f col[4] = {modelToLocal.Rotate(parentRotOf[f].Transform(CVector3f(1.f, 0.f, 0.f))),
+                                modelToLocal.Rotate(parentRotOf[f].Transform(CVector3f(0.f, 1.f, 0.f))),
+                                modelToLocal.Rotate(parentRotOf[f].Transform(CVector3f(0.f, 0.f, 1.f))),
+                                modelToLocal * parentPosOf[f]};
+      for (int a = 0; a < 4; ++a) {
+        frame[f][3 * a] = col[a].GetX();
+        frame[f][3 * a + 1] = col[a].GetY();
+        frame[f][3 * a + 2] = col[a].GetZ();
+      }
+    }
+    bool same = reuse->valid && reuse->suit == si &&
+                std::fabs(reuse->localPerModel - localPerModel) <= 5e-4f * localPerModel;
+    for (int f = 0; f < 5 && same; ++f) {
+      for (int i = 0; i < 12 && same; ++i) {
+        same = std::fabs(reuse->frame[f][i] - frame[f][i]) <= (i < 9 ? 5e-4f : 1e-4f) * localPerModel;
+      }
+    }
+    for (int j = 0; j < SamusHand::kJointCount && same; ++j) {
+      same = std::fabs(reuse->in.j[j].flex - deg.j[j].flex) <= 0.05f &&
+             std::fabs(reuse->in.j[j].spread - deg.j[j].spread) <= 0.05f &&
+             std::fabs(reuse->in.j[j].twist - deg.j[j].twist) <= 0.05f;
+    }
+    if (same) {
+      for (int j = 0; j < SamusHand::kJointCount; ++j) {
+        deg.j[j].flex = reuse->out[j];
+      }
+      return;
+    }
+    reuse->valid = false;
+    reuse->in = deg;
+  }
+  float cannonTop = 0.f;
+  float localStretch = 0.f;
+  if (cannonObs) {
+    const CVector3f col[3] = {modelToLocal.Rotate(CVector3f(1.f, 0.f, 0.f)),
+                              modelToLocal.Rotate(CVector3f(0.f, 1.f, 0.f)),
+                              modelToLocal.Rotate(CVector3f(0.f, 0.f, 1.f))};
+    float most = 0.f;
+    for (int a = 0; a < 3; ++a) {
+      float sum = 0.f;
+      for (int b = 0; b < 3; ++b) {
+        sum += std::fabs(CVector3f::Dot(col[a], col[b]));
+      }
+      if (sum > most || sum != sum) {
+        most = sum;
+      }
+    }
+    localStretch = std::sqrt(most);
+    cannonTop = VrCannonMaxRadius(suit);
+  }
+  for (int f = 0; f < 5; ++f) {
+    const int k = 2 * f;
+    const int m = 2 * f + 1;
+    const CSegId ks = sVr.fingers[k];
+    const CSegId ms = sVr.fingers[m];
+    const CSegId parent = layout.GetOriginalParent(ks);
+    const CVector3f parentPos = parentPosOf[f];
+    const CQuaternion parentRot = parentRotOf[f];
+    const CVector3f refParent = layout.GetReferenceStanceOffset(parent);
+    const CVector3f refK = layout.GetReferenceStanceOffset(ks);
+    const CVector3f refM = layout.GetReferenceStanceOffset(ms);
+    const CVector3f kPos = parentPos + parentRot.Transform(refK - refParent);
+    const float kTarget = deg.j[k].flex;
+    const float mTarget = deg.j[m].flex;
+    const float kStart = std::min(kTarget, fj[k].openDeg);
+    const float mStart = std::min(mTarget, fj[m].openDeg);
+    bool kOn = kTarget > kStart;
+    bool mOn = mTarget > mStart;
+    if (!kOn && !mOn && curlOut <= 0.f) {
+      continue;
+    }
+    {
+      const float reachK = (CVector3f(fj[k].start[0], fj[k].start[1], fj[k].start[2]) - refK).Magnitude() +
+                           (CVector3f(fj[k].axis[0], fj[k].axis[1], fj[k].axis[2]) * fj[k].length).Magnitude();
+      const float reachM = (refM - refK).Magnitude() +
+                           (CVector3f(fj[m].start[0], fj[m].start[1], fj[m].start[2]) - refM).Magnitude() +
+                           (CVector3f(fj[m].axis[0], fj[m].axis[1], fj[m].axis[2]) * fj[m].length).Magnitude();
+      const float reach =
+          1.1f * std::max(reachK, reachM) * std::max(CQuaternion::Dot(parentRot, parentRot), 1.f) + 0.01f;
+      const float rad = std::max(fj[k].radius, fj[m].radius);
+      bool clear = true;
+      if (cannonObs) {
+        const CVector3f l = modelToLocal * kPos;
+        clear = std::sqrt(l.GetX() * l.GetX() + l.GetZ() * l.GetZ()) >
+                cannonTop + rad * localPerModel + reach * localStretch;
+      }
+      for (int c = 0; c < obs.legs && clear; ++c) {
+        clear = (kPos - VrClosestOnSegment(kPos, obs.legA[c], obs.legB[c])).Magnitude() > reach + rad + obs.legR[c];
+      }
+      if (clear && obs.wall) {
+        clear = CVector3f::Dot(kPos - obs.wallPoint, obs.wallNormal) > reach + rad;
+      }
+      if (clear) {
+        deg.j[k].flex = kOn ? kStart + (kTarget - kStart) * 1.f : kStart;
+        deg.j[m].flex = mOn ? mStart + (mTarget - mStart) * 1.f : mStart;
+        continue;
+      }
+    }
+    const SamusHand::FlexJoint flexK = SamusHand::FlexJointSetup(hs, k, deg.j[k]);
+    const SamusHand::FlexJoint flexM = SamusHand::FlexJointSetup(hs, m, deg.j[m]);
+    const auto rotK = [&](float kFlex) {
+      const SamusHand::Quat q = SamusHand::FlexJointQuat(flexK, kFlex);
+      return parentRot * CQuaternion(q.w, q.x, q.y, q.z);
+    };
+    const auto depthM = [&](const CQuaternion& kRot, float mFlex) {
+      const SamusHand::Quat q = SamusHand::FlexJointQuat(flexM, mFlex);
+      const CQuaternion mRot = kRot * CQuaternion(q.w, q.x, q.y, q.z);
+      const CVector3f mPos = kPos + kRot.Transform(refM - refK);
+      return VrObstacleDepth(suit, obs, fj[m], mPos, mRot, refM);
+    };
+    const auto depth = [&](float kFlex, float mFlex, float& dK, float& dM) {
+      const CQuaternion kRot = rotK(kFlex);
+      dK = VrObstacleDepth(suit, obs, fj[k], kPos, kRot, refK);
+      dM = depthM(kRot, mFlex);
+    };
+    const bool testK = f != 0;
+    float kFlex = kStart;
+    float mFlex = mStart;
+    float dK = 0.f;
+    float dM = 0.f;
+    depth(kFlex, mFlex, dK, dM);
+    constexpr int kSteps = 32;
+    constexpr float kSlack = 1e-5f;
+    for (int i = 1; i <= kSteps && (kOn || mOn); ++i) {
+      const float t = float(i) / float(kSteps);
+      if (kOn) {
+        const float next = kStart + (kTarget - kStart) * t;
+        float nK = 0.f;
+        float nM = 0.f;
+        depth(next, mFlex, nK, nM);
+        if ((testK && nK > std::max(dK, 0.f) + kSlack) || nM > std::max(dM, 0.f) + kSlack) {
+          kOn = false;
+        } else {
+          kFlex = next;
+          dK = nK;
+          dM = nM;
+        }
+      }
+      if (mOn) {
+        const float next = mStart + (mTarget - mStart) * t;
+        const float nM = depthM(rotK(kFlex), next);
+        if (nM > std::max(dM, 0.f) + kSlack) {
+          mOn = false;
+        } else {
+          mFlex = next;
+          dM = nM;
+        }
+      }
+    }
+    if (curlOut > 0.f) {
+      depth(kFlex, mFlex, dK, dM);
+      if ((testK && dK > kSlack) || dM > kSlack) {
+        const float k0 = kFlex;
+        const float m0 = mFlex;
+        for (float add = 5.f;; add += 5.f) {
+          const float a = std::min(add, curlOut);
+          depth(k0 + a, m0 + a, dK, dM);
+          kFlex = k0 + a;
+          mFlex = m0 + a;
+          if (!((testK && dK > kSlack) || dM > kSlack) || a >= curlOut) {
+            break;
+          }
+        }
+      }
+    }
+    deg.j[k].flex = kFlex;
+    deg.j[m].flex = mFlex;
+  }
+  if (reusable) {
+    reuse->valid = true;
+    reuse->suit = si;
+    reuse->localPerModel = localPerModel;
+    for (int f = 0; f < 5; ++f) {
+      for (int i = 0; i < 12; ++i) {
+        reuse->frame[f][i] = frame[f][i];
+      }
+    }
+    for (int j = 0; j < SamusHand::kJointCount; ++j) {
+      reuse->out[j] = deg.j[j].flex;
+    }
+  }
+}
+
+static void VrAnchorLeftHand(VrBodyInputs& in, bool haveCannon, const CTransform4f& cannon, float upm) {
+  if (!in.leftOnCannon || !in.haveLeftWrist || !in.handPose) {
+    sVrAnchor.set = false;
+    sVrAnchor.gap = -1.f;
+    return;
+  }
+  if (!haveCannon) {
+    sVrAnchor.gap = -1.f;
+    return;
+  }
+  const auto vec = [](const float* p) { return CVector3f(p[0], p[1], p[2]); };
+  const auto put = [](float* out, const CVector3f& v) {
+    out[0] = v.GetX();
+    out[1] = v.GetY();
+    out[2] = v.GetZ();
+  };
+  const CVector3f wrist = vec(in.leftWrist);
+  if (!sVrAnchor.set || sVrAnchor.grab != in.leftOnCannonGrab) {
+    const CTransform4f inv = cannon.GetInverse();
+    sVrAnchor.set = true;
+    sVrAnchor.grab = in.leftOnCannonGrab;
+    sVrAnchor.wristRaw = inv * wrist;
+    sVrAnchor.wrist = sVrAnchor.wristRaw;
+    sVrAnchor.right = inv.Rotate(vec(in.gripRight));
+    sVrAnchor.forward = inv.Rotate(vec(in.gripForward));
+    sVrAnchor.snapped = 0.f;
+    const float localPerMetre = VrCannonLocalPerMetre(cannon, upm);
+    const CVector3f grip = inv * vec(in.gripPos);
+    const float around = std::sqrt(grip.GetX() * grip.GetX() + grip.GetZ() * grip.GetZ());
+    float least = 0.f;
+    bool measured = false;
+    if (in.gripSnap && localPerMetre > 0.f && around > 1e-4f && sVr.haveFingers && s.body) {
+      const CVector3f outward(grip.GetX() / around, 0.f, grip.GetZ() / around);
+      const CCharLayoutInfo& layout = *s.body->AnimationData()->GetCharLayoutInfo();
+      const CVector3f refWrist = layout.GetReferenceStanceOffset(sVr.lWrist);
+      const CQuaternion wristRot = VrWristFromGrip(vec(in.gripRight), vec(in.gripForward), vec(in.gripUp));
+      const SamusGrip::FingerJoint* fj = SamusGrip::kFinger[std::clamp(in.handSuit, 0, 3)];
+      CVector3f a[4], b[4];
+      float rad[4];
+      for (int i = 0; i < 4; ++i) {
+        const SamusGrip::FingerJoint& j = fj[2 * (i + 1)];
+        const CVector3f s0 =
+            wrist + wristRot.Transform(CVector3f(j.start[0], j.start[1], j.start[2]) - refWrist) * upm;
+        const CVector3f s1 = s0 + wristRot.Transform(CVector3f(j.axis[0], j.axis[1], j.axis[2]) * j.length) * upm;
+        a[i] = inv * s0;
+        b[i] = inv * s1;
+        rad[i] = j.radius * localPerMetre;
+      }
+      const float room = in.gripPalm * localPerMetre;
+      const float limit = in.gripSnapMax * localPerMetre;
+      float move = 0.f;
+      for (int iter = 0; iter < 6; ++iter) {
+        least = 1e9f;
+        for (int i = 0; i < 4; ++i) {
+          for (int t = 0; t <= 4; ++t) {
+            const CVector3f p = a[i] + (b[i] - a[i]) * (float(t) * 0.25f) + outward * move;
+            float surface = 0.f;
+            if (VrCannonSurface(in.handSuit, p.GetY(), std::atan2(p.GetZ(), p.GetX()), surface)) {
+              least = std::min(least, std::sqrt(p.GetX() * p.GetX() + p.GetZ() * p.GetZ()) - surface - rad[i]);
+            }
+          }
+        }
+        if (least > 1e8f) {
+          break;
+        }
+        measured = true;
+        const float step = least - room;
+        move = std::clamp(move - step, -limit, limit);
+        if (std::fabs(step) < 1e-4f) {
+          break;
+        }
+      }
+      if (measured) {
+        sVrAnchor.wrist = sVrAnchor.wristRaw + outward * move;
+        sVrAnchor.snapped = move / localPerMetre;
+      }
+    }
+    PortLog::Write("[vr] grab: hand held on the cannon at (%.3f, %.3f, %.3f) in its model frame; palm moved %+.3f m "
+                   "off the barrel line (- = toward it; finger bases %s, %.3f m from its surface before the last step)\n",
+                   sVrAnchor.wrist.GetX(), sVrAnchor.wrist.GetY(), sVrAnchor.wrist.GetZ(), sVrAnchor.snapped,
+                   measured ? "over the barrel" : "not over the barrel: no snap",
+                   measured && localPerMetre > 0.f ? least / localPerMetre : 0.f);
+  }
+  const CVector3f held = cannon * sVrAnchor.wrist;
+  sVrAnchor.gap = (cannon * sVrAnchor.wristRaw - wrist).Magnitude() / (upm > 0.01f ? upm : 1.55f);
+  sVrAnchor.ticksSinceDraw = 0;
+  CVector3f f = cannon.Rotate(sVrAnchor.forward);
+  CVector3f r = cannon.Rotate(sVrAnchor.right);
+  if (!f.CanBeNormalized() || !r.CanBeNormalized()) {
+    return;
+  }
+  f = f.AsNormalized();
+  r = r - f * CVector3f::Dot(r, f);
+  if (!r.CanBeNormalized()) {
+    return;
+  }
+  r = r.AsNormalized();
+  put(in.leftWrist, held);
+  put(in.gripRight, r);
+  put(in.gripForward, f);
+  put(in.gripUp, CVector3f::Cross(r, f));
+}
+
+bool VrKickPoint(CVector3f& out) {
+  if (!VrBodyShown() || !sVr.haveKickPoint) {
+    return false;
+  }
+  out = sVr.kickPoint;
+  return true;
+}
+
+bool VrBodyLegCapsules(CVector3f a[2][2], CVector3f b[2][2], float radius[2][2]) {
+  if (!VrBodyShown() || !sVrLegs.valid || sVr.frames - sVrLegs.frame > 3) {
+    return false;
+  }
+  for (int f = 0; f < 2; ++f) {
+    for (int p = 0; p < 2; ++p) {
+      a[f][p] = sVrLegs.aWorld[f][p];
+      b[f][p] = sVrLegs.bWorld[f][p];
+      radius[f][p] = sVrLegs.rWorld[f][p];
+    }
+  }
+  return true;
+}
+
+bool VrGrappleHand(CVector3f& out) {
+  if (!VrBodyShown() || sVr.handFrame < 0 || sVr.frames - sVr.handFrame > 1) {
+    return false;
+  }
+  out = sVr.handWorld;
+  return true;
+}
+
+bool VrBodyElbowBind(float out[3]) {
+  if (!VrBodyReady()) {
+    return false;
+  }
+  const CVector3f e = s.body->AnimationData()->GetCharLayoutInfo()->GetReferenceStanceOffset(sVr.rElbow);
+  out[0] = e.GetX();
+  out[1] = e.GetY();
+  out[2] = e.GetZ();
+  return true;
+}
+
+static struct {
+  bool valid = false;
+  uint frame = 0;
+  CTransform4f xf = CTransform4f::Identity();
+  uint axisFrame = ~0u;
+  CVector3f back = CVector3f::Zero();
+  CVector3f tip = CVector3f::Zero();
+} sVrHeatDraw;
+
+void RenderVrBodyHeat(const CStateManager& mgr) {
+  const uint frame = uint(CGraphics::GetFrameCounter());
+  if (!VrBodyShown() || !sVrHeatDraw.valid || sVrHeatDraw.frame != frame) {
+    return;
+  }
+  const CModel* model = *s.body->PickAnimatedModel(CModelData::kWM_ThermalHot).GetModel();
+  const CCubeModel* cube = model != nullptr ? model->GetCubeModel() : nullptr;
+  if (cube == nullptr) {
+    return;
+  }
+  const PortCannonAnim::ThermalLook look = PortCannonAnim::ThermalBodyLook();
+  CCubeRenderer::SPortVrBodyThermal t;
+  t.model = cube;
+  t.cannonMask = PortCannonAnim::CannonMaterialMask(*cube);
+  t.ice = look.ice && mgr.GetPlayerState()->GetCurrentBeam() == CPlayerState::kBI_Ice;
+  t.suitMul = look.suitMul;
+  t.suitAdd = look.suitAdd;
+  t.iceSuit = look.iceSuit;
+  t.iceCannon = look.iceCannon;
+  const float reverse = t.ice ? look.iceCannon * look.iceReverse : 1.f;
+  t.glow = look.glow * reverse;
+  const CVector3f along = sVrHeatDraw.tip - sVrHeatDraw.back;
+  const bool axis = sVrHeatDraw.axisFrame == frame && along.MagSquared() > 1e-8f;
+  if (axis) {
+    const CVector3f a = along * (1.f / along.MagSquared());
+    const float k = 0.5f / (1.f - look.gradStart);
+    t.gradRows[0][0] = k * a.GetX();
+    t.gradRows[0][1] = k * a.GetY();
+    t.gradRows[0][2] = k * a.GetZ();
+    t.gradRows[0][3] = -k * (CVector3f::Dot(sVrHeatDraw.back, a) + look.gradStart);
+    t.gradRows[1][3] = 0.5f;
+    t.grad = look.grad * reverse;
+  }
+  static int sLoggedState = -1;
+  const int state = (t.ice ? 1 : 0) | (axis ? 2 : 0) | (t.cannonMask != 0 ? 4 : 0);
+  if (state != sLoggedState) {
+    sLoggedState = state;
+    PortLog::Write("[vr] body thermal: %s; cannon materials %llx, barrel %s (%.3f m elbow to muzzle); suit %.2f x ramp + "
+                   "%.2f, cannon grad %.2f glow %.2f (heat %.2f)\n",
+                   t.ice ? "Ice Beam, ultra cold, the cannon's map reversed" : "warm", (unsigned long long)t.cannonMask,
+                   axis ? "found" : "missing, no gradient", along.Magnitude(), t.suitMul, t.suitAdd, t.grad, t.glow,
+                   look.heat);
+  }
+  CAnimData::PortSetPresentBuilt(s.body->AnimationData());
+  CCubeRenderer::PortSetVrBodyThermal(&t);
+  s.body->RenderThermal(sVrHeatDraw.xf, CColor(1.f, 1.f, 1.f, 1.f), CColor(0.f, 0.f, 0.f, 0.f),
+                        CModelFlags(CModelFlags::kT_Opaque, 1.f));
+  CCubeRenderer::PortSetVrBodyThermal(nullptr);
+  CAnimData::PortSetPresentBuilt(nullptr);
+}
+
+rstl::optional_object< TCachedToken< CTexture > >* sVrAuraTex = nullptr;
+float sVrAuraAngle = 0.f;
+static std::chrono::steady_clock::time_point sVrAuraAt;
+static bool sVrAuraTimed = false;
+
+bool VrAuraReady() {
+  if (sVrAuraTex == nullptr) {
+    sVrAuraTex = new rstl::optional_object< TCachedToken< CTexture > >(
+        TCachedToken< CTexture >(gpSimplePool->GetObj("PhazonIndirectTexture")));
+    (*sVrAuraTex)->Lock();
+  }
+  (*sVrAuraTex)->TryCache();
+  return (*sVrAuraTex)->IsLoaded();
+}
+
+void RenderVrBody(const CStateManager& mgr) {
+  if (!VrBodyShown()) {
+    return;
+  }
+  sLeg.idleData = nullptr;
+  VrBodyInputs in = sVr.in;
+  const CPlayer& player = *mgr.GetPlayer();
+  CAnimData& data = *s.body->AnimationData();
+  const float present = CCameraManager::GetPresentationInterpolation();
+  const float between = present >= 0.f && present < 1.f ? present : 1.f;
+  if (in.haveCam && !PortFreeCam::Active()) {
+    const auto vec = [](const float* p) { return CVector3f(p[0], p[1], p[2]); };
+    const auto put = [](float* out, const CVector3f& v) {
+      out[0] = v.GetX();
+      out[1] = v.GetY();
+      out[2] = v.GetZ();
+    };
+    const CTransform4f tickCam =
+        CTransform4f::FromColumns(vec(in.cam), vec(in.cam + 3), vec(in.cam + 6), vec(in.cam + 9));
+    const CTransform4f move = mgr.GetCameraManager()->GetCurrentCameraTransform(mgr) * tickCam.GetQuickInverse();
+    const CVector3f eye0 = vec(in.eye);
+    const CVector3f eye1 = move * eye0;
+    put(in.eye, eye1);
+    in.floorZ += eye1.GetZ() - eye0.GetZ();
+    put(in.facing, move.Rotate(vec(in.facing)));
+    in.facing[2] = 0.f;
+    put(in.leftWrist, move * vec(in.leftWrist));
+    put(in.gripPos, move * vec(in.gripPos));
+    put(in.rightElbow, move * vec(in.rightElbow));
+    put(in.gripRight, move.Rotate(vec(in.gripRight)));
+    put(in.gripForward, move.Rotate(vec(in.gripForward)));
+    put(in.gripUp, move.Rotate(vec(in.gripUp)));
+  }
+  const VrPlace place = VrPlaceBody(in);
+  const float upm = place.upm;
+  const CTransform4f& bodyXf = place.xf;
+  const CVector3f kickHip = sVr.bindHipR;
+  const CTransform4f kickTurn = CTransform4f::RotateX(CRelAngle::FromRadians(in.kickPitch));
+  const auto kickPitched = [&](const CVector3f& p) { return kickHip + kickTurn.Rotate(p - kickHip); };
+  {
+    static const SamusKickStomp::Pose hit = SamusKickStomp::KickAt(SamusKickStomp::kKickHitT);
+    const SamusRun::V3& a = sVr.bindAnkle[1];
+    sVr.kickPoint = bodyXf * (kickPitched(CVector3f(a.x + hit.ankle.x, a.y + hit.ankle.y + 0.1175f,
+                                                    a.z + hit.ankle.z - 0.0075f)) *
+                              upm);
+    sVr.haveKickPoint = true;
+  }
+  CVector3f feet[2];
+  float feetPitch[2] = {0.f, 0.f};
+  bool toesFlat[2] = {false, false};
+  for (int f = 0; f < 2; ++f) {
+    feet[f] = sVr.footPrev[f] + (sVr.foot[f] - sVr.footPrev[f]) * between;
+    if (sVr.inAir) {
+      feet[f] = place.xf * (sVr.airModel[f] * upm);
+      feetPitch[f] = sVr.airPitch[f];
+    } else if (sVr.terrainOn) {
+      feetPitch[f] = f == sVr.stepping
+                         ? sVr.stepFromPitch + (sVr.stepToPitch - sVr.stepFromPitch) * VrSmooth(sVr.stepT)
+                         : (sVr.groundValid[f] ? sVr.groundPitch[f] : 0.f);
+    }
+  }
+  VrRunPose run;
+  const bool runPosed = sVr.running && sVr.planted;
+  if (runPosed) {
+    run = VrRunWorld(place, Wrap(sVr.runPhase - (1.f - between) * sVr.runCycles * sVr.runDt), feet);
+    for (int f = 0; f < 2; ++f) {
+      float slopePitch = 0.f;
+      feet[f].SetZ(feet[f].GetZ() + VrRunTerrain(f, run, in.floorZ, upm, slopePitch));
+      feetPitch[f] = run.pitch[f] + slopePitch;
+      toesFlat[f] = run.toesFlat[f];
+    }
+  }
+  const float runW = runPosed ? sVr.runWeight : 0.f;
+  const float runCrouch = runW * run.pelvis.drop;
+  SamusKickStomp::Pose move = {};
+  bool movePosed = false;
+  if (in.kickT >= 0.f && !sLeg.show) {
+    move = SamusKickStomp::KickAt(in.kickT);
+    movePosed = true;
+  } else if (in.stompT >= 0.f) {
+    move = SamusKickStomp::StompAt(in.stompT);
+    movePosed = true;
+  }
+  VrBindPose(data, sAcc);
+  const int hips = s.hips.val();
+  const float terrainDrop = sVr.terrainOn && !sVr.inAir ? sVr.terrainDrop : 0.f;
+  const float deg = 3.14159265f / 180.f;
+  const float yawDeg = runW * run.pelvis.yawDeg + (movePosed ? move.yawDeg : 0.f);
+  const float rollDeg = runW * run.pelvis.rollDeg + (movePosed ? move.rollDeg : 0.f);
+  const float leanDeg = movePosed ? move.leanDeg : 0.f;
+  sAcc.off[hips] = sAcc.off[hips] + CVector3f(0.f, -place.hipsBack + (movePosed ? move.fwd : 0.f),
+                                              -place.hipsDrop - runCrouch - terrainDrop - (movePosed ? move.drop : 0.f));
+  const CQuaternion crouch = CQuaternion::XRotation(CRelAngle::FromRadians(-place.crouchPitch));
+  const CQuaternion crouchUndo = crouch.BuildInverted();
+  const CQuaternion pelvis = (crouch * CQuaternion::ZRotation(CRelAngle::FromRadians(yawDeg * deg)) *
+                              CQuaternion::XRotation(CRelAngle::FromRadians(leanDeg * deg)) *
+                              CQuaternion::YRotation(CRelAngle::FromRadians(rollDeg * deg)))
+                                 .BuildNormalized();
+  sAcc.rot[hips] = pelvis;
+  if (s.spine != CSegId::Invalid() && s.spine.val() < kSegs) {
+    const CQuaternion chest = (crouch * CQuaternion::ZRotation(CRelAngle::FromRadians(0.4f * yawDeg * deg)) *
+                               CQuaternion::XRotation(CRelAngle::FromRadians(leanDeg * deg)))
+                                  .BuildNormalized();
+    sAcc.rot[s.spine.val()] = (pelvis.BuildInverted() * chest).BuildNormalized();
+  }
+  ApplyPose(data, sAcc);
+  const auto toModel = [&](const float p[3]) {
+    return bodyXf.TransposeMultiply(CVector3f(p[0], p[1], p[2])) * (1.f / upm);
+  };
+  CTransform4f cannon = CTransform4f::Identity();
+  CVector3f cannonElbow = CVector3f::Zero();
+  PortDreadSamus::CannonFit fit;
+  const bool merge = player.GetPlayerGun()->PortVrBodyCannonElbow(mgr, false, cannon, cannonElbow) &&
+                     PortDreadSamus::FirstPersonCannonFit(NWeaponTypes::get_current_suit(mgr), fit);
+  VrAnchorLeftHand(in, merge, cannon, upm);
+  VrHandObstacles handObs;
+  if (in.haveLeftWrist && !in.leftOnCannon) {
+    if (in.collideHandCannon && merge) {
+      const float lpm = VrCannonLocalPerMetre(cannon, upm);
+      if (lpm > 0.f) {
+        handObs.cannon = true;
+        handObs.localPerModel = lpm;
+        handObs.modelToLocal = cannon.GetInverse() * bodyXf * CTransform4f::Scale(upm, upm, upm);
+      }
+    }
+    if (in.collideHandLegs && sVrLegs.valid && sVr.frames - sVrLegs.frame <= 3) {
+      for (int f = 0; f < 2; ++f) {
+        for (int p = 0; p < 2; ++p) {
+          handObs.legA[handObs.legs] = sVrLegs.a[f][p];
+          handObs.legB[handObs.legs] = sVrLegs.b[f][p];
+          handObs.legR[handObs.legs] = sVrLegs.r[f][p];
+          ++handObs.legs;
+        }
+      }
+    }
+    if (in.wallValid) {
+      const CVector3f n = bodyXf.TransposeRotate(CVector3f(in.wallNormal[0], in.wallNormal[1], in.wallNormal[2]));
+      if (n.CanBeNormalized()) {
+        handObs.wall = true;
+        handObs.wallPoint = toModel(in.wallPoint);
+        handObs.wallNormal = n.AsNormalized();
+      }
+    }
+  }
+  CVector3f leftTarget = in.haveLeftWrist ? toModel(in.leftWrist) : CVector3f::Zero();
+  CVector3f leftPalm = in.handPose ? toModel(in.gripPos) : leftTarget;
+  if (in.haveLeftWrist && (handObs.cannon || handObs.legs > 0)) {
+    VrHandObstacles pushObs = handObs;
+    pushObs.wall = false;
+    const CVector3f push = VrHandPushOut(in.handSuit, pushObs, leftTarget, leftPalm, in.handRadius);
+    leftTarget = leftTarget + push;
+    leftPalm = leftPalm + push;
+  }
+  if (in.haveLeftWrist) {
+    VrCollarFollow(data, sVr.lCollar, sVr.lShoulder, leftTarget);
+    VrArmIk(data, sVr.lShoulder, sVr.lElbow, sVr.lWrist, leftTarget, CVector3f(-0.25f, -0.35f, -0.25f));
+  }
+  const bool hand = in.handPose && sVr.haveFingers;
+  if (hand) {
+    CHierarchyPoseBuilder& pb = data.PoseBuilder();
+    const CCharLayoutInfo& layout = *data.GetCharLayoutInfo();
+    const auto toModelDir = [&](const float d[3]) { return bodyXf.TransposeRotate(CVector3f(d[0], d[1], d[2])); };
+    const CVector3f r = toModelDir(in.gripRight), f = toModelDir(in.gripForward), u = toModelDir(in.gripUp);
+    const CQuaternion want = VrWristFromGrip(r, f, u);
+    const CQuaternion parent = ModelRotation(pb, layout, layout.GetOriginalParent(sVr.lWrist));
+    pb.Insert(sVr.lWrist, parent.BuildInverted() * want);
+    SamusHand::Inputs hi;
+    hi.squeeze = in.hand[0];
+    hi.trigger = in.hand[1];
+    hi.trigNear = in.hand[2];
+    hi.trigTouch = in.hand[3];
+    hi.thumbNear = in.hand[4];
+    hi.thumbTouch = in.hand[5];
+    const SamusHand::Suit handSuit = SamusHand::Suit(std::clamp(in.handSuit, 0, 3));
+    SamusHand::HandDeg deg = SamusHand::HandFromInputs(handSuit, hi);
+    if (in.leftOnCannon && in.gripFingers && merge && sVrAnchor.set) {
+      const float localPerModel = VrCannonLocalPerMetre(cannon, upm);
+      if (localPerModel > 0.f) {
+        const CTransform4f modelToLocal = cannon.GetInverse() * bodyXf * CTransform4f::Scale(upm, upm, upm);
+        VrHandObstacles grabObs;
+        grabObs.cannon = true;
+        grabObs.modelToLocal = modelToLocal;
+        grabObs.localPerModel = localPerModel;
+        VrGripCannonFingers(data, in.handSuit, deg, grabObs, 0.f, &sVrGripReuse);
+      }
+    } else if (in.collideFingers && handObs.Any()) {
+      const float nearM = 0.25f;
+      VrHandObstacles near;
+      if (handObs.cannon) {
+        const CVector3f l = handObs.modelToLocal * leftPalm;
+        float surface = 0.f;
+        if (VrCannonSurface(in.handSuit, l.GetY(), std::atan2(l.GetZ(), l.GetX()), surface) &&
+            std::sqrt(l.GetX() * l.GetX() + l.GetZ() * l.GetZ()) < surface + nearM * handObs.localPerModel) {
+          near.cannon = true;
+          near.modelToLocal = handObs.modelToLocal;
+          near.localPerModel = handObs.localPerModel;
+        }
+      }
+      for (int c = 0; c < handObs.legs; ++c) {
+        if ((leftPalm - VrClosestOnSegment(leftPalm, handObs.legA[c], handObs.legB[c])).Magnitude() <
+            handObs.legR[c] + nearM) {
+          near.legA[near.legs] = handObs.legA[c];
+          near.legB[near.legs] = handObs.legB[c];
+          near.legR[near.legs] = handObs.legR[c];
+          ++near.legs;
+        }
+      }
+      if (handObs.wall && std::fabs(CVector3f::Dot(leftPalm - handObs.wallPoint, handObs.wallNormal)) < nearM) {
+        near.wall = true;
+        near.wallPoint = handObs.wallPoint;
+        near.wallNormal = handObs.wallNormal;
+      }
+      if (near.Any()) {
+        VrGripCannonFingers(data, in.handSuit, deg, near, in.fingerCurlMax);
+      }
+    }
+    SamusHand::Quat q[SamusHand::kJointCount];
+    SamusHand::FingerLocalQuats(handSuit, deg, q);
+    for (int i = 0; i < SamusHand::kJointCount; ++i) {
+      pb.Insert(sVr.fingers[i], CQuaternion(q[i].w, q[i].x, q[i].y, q[i].z));
+    }
+  }
+  const CVector3f cannonElbowModel = bodyXf.TransposeMultiply(cannonElbow) * (1.f / upm);
+  if (merge || in.haveRightElbow) {
+    const CVector3f elbowTarget = merge ? cannonElbowModel : toModel(in.rightElbow);
+    VrCollarFollow(data, sVr.rCollar, sVr.rShoulder, elbowTarget, merge ? 0.4f : 0.25f, merge ? 30.f : 20.f);
+    CHierarchyPoseBuilder& pb = data.PoseBuilder();
+    const CCharLayoutInfo& layout = *data.GetCharLayoutInfo();
+    const CVector3f shoulder = SegPosition(data, sVr.rShoulder);
+    const CVector3f upper = SegPosition(data, sVr.rElbow) - shoulder;
+    const CVector3f want = elbowTarget - shoulder;
+    if (upper.CanBeNormalized() && want.CanBeNormalized()) {
+      TurnSeg(pb, layout, sVr.rShoulder, pb.GetSegRotation(sVr.rShoulder),
+              CQuaternion::ShortestRotationArc(upper.AsNormalized(), want.AsNormalized()));
+      if (merge) {
+        const CVector3f axis = (SegPosition(data, sVr.rElbow) - SegPosition(data, sVr.rShoulder));
+        float fu[3], fs[3];
+        PortDreadSamus::CannonFitBasis(fit, fu, fs);
+        CVector3f col[3];
+        bool frameOk = true;
+        for (int i = 0; i < 3 && frameOk; ++i) {
+          col[i] = bodyXf.TransposeRotate(cannon.Rotate(CVector3f(fu[i], fit.axis[i], -fs[i])));
+          frameOk = col[i].CanBeNormalized();
+          if (frameOk) {
+            col[i] = col[i].AsNormalized();
+          }
+        }
+        if (axis.CanBeNormalized() && frameOk) {
+          const CVector3f u = axis.AsNormalized();
+          const CQuaternion need =
+              CQuaternion::FromMatrix(CTransform4f::FromColumns(col[0], col[1], col[2], CVector3f::Zero()))
+                  .BuildNormalized();
+          const CQuaternion rest = (need * ModelRotation(pb, layout, sVr.rShoulder).BuildInverted()).BuildNormalized();
+          float angle = 2.f * std::atan2(CVector3f::Dot(rest.GetVector(), u), rest.GetScalar());
+          while (angle > 3.14159265f) angle -= 2.f * 3.14159265f;
+          while (angle < -3.14159265f) angle += 2.f * 3.14159265f;
+          const float limit = 110.f * (3.14159265f / 180.f);
+          angle = std::clamp(angle, -limit, limit);
+          TurnSeg(pb, layout, sVr.rShoulder, pb.GetSegRotation(sVr.rShoulder),
+                  CQuaternion::AxisAngle(CUnitVector3f(u), CRelAngle::FromRadians(angle)));
+        }
+      }
+    }
+  }
+  for (int f = 0; f < 2; ++f) {
+    CVector3f target = sVr.planted ? bodyXf.TransposeMultiply(feet[f]) * (1.f / upm) : s.restAnkle[f];
+    float pitch = sVr.planted ? feetPitch[f] : 0.f;
+    CVector3f pole(s.restAnkle[f].GetX() < 0.f ? -0.2f : 0.2f, 1.f, 0.4f);
+    if (f == 1 && movePosed) {
+      const SamusRun::V3& a = sVr.bindAnkle[1];
+      target = CVector3f(a.x + move.ankle.x, a.y + move.ankle.y, a.z + move.ankle.z);
+      pitch = move.pitch;
+      pole = CVector3f(move.pole.x, move.pole.y, move.pole.z);
+      if (in.kickT >= 0.f && !sLeg.show) {
+        target = kickPitched(target);
+        pole = kickTurn.Rotate(pole);
+        pitch += in.kickPitch;
+      }
+    } else if (f == 1 && sLeg.show) {
+      StompLegTarget(bodyXf, upm, target, pitch);
+    }
+    SolveLeg(data, f, target, pole, pitch, &crouchUndo);
+    if (toesFlat[f] && !(f == 1 && (sLeg.show || movePosed))) {
+      CHierarchyPoseBuilder& pb = data.PoseBuilder();
+      const CCharLayoutInfo& layout = *data.GetCharLayoutInfo();
+      const CQuaternion foot = ModelRotation(pb, layout, s.leg[f][2]);
+      pb.Insert(s.leg[f][3],
+                (foot.BuildInverted() * CQuaternion::XRotation(CRelAngle::FromRadians(-pitch)) * foot).BuildNormalized());
+    }
+  }
+  data.SetPoseBuilderValid(false);
+  data.BuildPose();
+  if (s.legs) {
+    for (int f = 0; f < 2; ++f) {
+      const CVector3f hip = SegPosition(data, s.leg[f][0]);
+      const CVector3f knee = SegPosition(data, s.leg[f][1]);
+      const CVector3f ankle = SegPosition(data, s.leg[f][2]);
+      sVrLegs.a[f][0] = hip;
+      sVrLegs.b[f][0] = knee;
+      sVrLegs.a[f][1] = knee;
+      sVrLegs.b[f][1] = ankle;
+      for (int p = 0; p < 2; ++p) {
+        sVrLegs.r[f][p] = in.legRadius[p];
+        sVrLegs.aWorld[f][p] = bodyXf * (sVrLegs.a[f][p] * upm);
+        sVrLegs.bWorld[f][p] = bodyXf * (sVrLegs.b[f][p] * upm);
+        sVrLegs.rWorld[f][p] = in.legRadius[p] * upm;
+      }
+    }
+    sVrLegs.valid = true;
+    sVrLegs.frame = sVr.frames;
+  }
+  if (hand && sVr.handPoint != CSegId::Invalid()) {
+    sVr.handWorld = bodyXf * (SegPosition(data, sVr.handPoint) * upm);
+    sVr.handFrame = sVr.frames;
+  } else {
+    sVr.handFrame = -1;
+  }
+  float armStretch = 1.f;
+  if (merge) {
+    using Map = TSegIdMapVariableSize< CPoseAsTransforms::CElementType >;
+    Map& map = const_cast< Map& >(data.GetPose().GetTransforms());
+    const CCharLayoutInfo& layout = *data.GetCharLayoutInfo();
+    if (map.ContainsDataFor(sVr.rShoulder) && map.ContainsDataFor(sVr.rElbow)) {
+      const CVector3f s0 = layout.GetReferenceStanceOffset(sVr.rShoulder);
+      const CVector3f e0 = layout.GetReferenceStanceOffset(sVr.rElbow);
+      const CVector3f bindUpper = e0 - s0;
+      const CPoseAsTransforms::CElementType sh = map.GetElementAt(sVr.rShoulder);
+      const float reach = (cannonElbowModel - sh.GetOffset()).Magnitude();
+      if (bindUpper.CanBeNormalized()) {
+        armStretch = std::clamp(reach / bindUpper.Magnitude(), 0.6f, 1.8f);
+        const CVector3f d = bindUpper.AsNormalized();
+        const float k = armStretch - 1.f;
+        const CMatrix3f stretch(1.f + k * d.GetX() * d.GetX(), k * d.GetX() * d.GetY(), k * d.GetX() * d.GetZ(),
+                                k * d.GetY() * d.GetX(), 1.f + k * d.GetY() * d.GetY(), k * d.GetY() * d.GetZ(),
+                                k * d.GetZ() * d.GetX(), k * d.GetZ() * d.GetY(), 1.f + k * d.GetZ() * d.GetZ());
+        map.AccessElement(map.GetStorageIndex(sVr.rShoulder)) =
+            CPoseAsTransforms::CElementType(sh.GetRotation() * stretch, sh.GetOffset());
+      }
+      float up[3], side[3];
+      PortDreadSamus::CannonFitBasis(fit, up, side);
+      CVector3f col[3] = {CVector3f::Zero(), CVector3f::Zero(), CVector3f::Zero()};
+      const bool foldAway = !in.cannonHide && !in.cannonBoth;
+      const float inside = foldAway ? 0.001f : 1.f;
+      for (int i = 0; i < 3; ++i) {
+        const CVector3f local(fit.scale * up[i], fit.scale * fit.axis[i], -fit.scale * side[i]);
+        col[i] = bodyXf.TransposeRotate(cannon.Rotate(local)) * (1.f / upm);
+      }
+      const CMatrix3f lin0 = CTransform4f::FromColumns(col[0], col[1], col[2], CVector3f::Zero()).BuildMatrix3f();
+      const CMatrix3f lin = CTransform4f::FromColumns(col[0] * inside, col[1] * inside, col[2] * inside,
+                                                      CVector3f::Zero())
+                                .BuildMatrix3f();
+      const CVector3f fitTip(fit.tip[0], fit.tip[1], fit.tip[2]);
+      const CVector3f barrel = lin0 * CVector3f(fit.axis[0], fit.axis[1], fit.axis[2]);
+      const CVector3f pivot =
+          foldAway ? cannonElbowModel
+                   : lin0 * (fitTip - e0) + cannonElbowModel -
+                         (barrel.CanBeNormalized() ? barrel.AsNormalized() * 0.005f : CVector3f::Zero());
+      if (!foldAway) {
+        sVrHeatDraw.back = cannonElbowModel;
+        sVrHeatDraw.tip = lin0 * (fitTip - e0) + cannonElbowModel;
+        sVrHeatDraw.axisFrame = uint(CGraphics::GetFrameCounter());
+      }
+      for (CSegId id = map.GetFirstElementPresent(); id != CSegId::Null(); id = map.GetIdAfter(id)) {
+        if (id == sVr.rElbow || sVr.underRElbow[id.val()]) {
+          const CVector3f ref = layout.GetReferenceStanceOffset(id);
+          const CVector3f exact = lin0 * (ref - e0) + cannonElbowModel;
+          map.AccessElement(map.GetStorageIndex(id)) =
+              CPoseAsTransforms::CElementType(lin, pivot + (exact - pivot) * inside);
+        }
+      }
+    }
+  }
+  VrCollapse(data, sVr.neck != CSegId::Invalid() ? sVr.neck : sVr.head, false, CSegId::Invalid(), sVr.underNeck);
+  if (!hand) {
+    VrCollapse(data, sVr.lWrist, false, CSegId::Invalid(), sVr.underLWrist);
+  }
+  if (!merge) {
+    VrCollapse(data, sVr.rElbow, false, CSegId::Invalid(), sVr.underRElbow);
+  }
+  s.body->Touch(mgr, 0);
+  VrRain& rain = sVrRain;
+  const bool rainPoints = rain.arms && ((in.rainArms && rain.arms->PortWantsPoints()) ||
+                                        (in.rainBody && rain.body->PortWantsPoints()));
+  if (rainPoints) {
+    rain.wantArms = in.rainArms;
+    rain.wantBody = in.rainBody;
+    rain.upm = upm;
+    const TLockedToken<CSkinnedModel>& skinned = data.GetModelData();
+    const CModel* skinModel = skinned->GetModel().operator->();
+    rain.numNormals = skinned->PortNumNormals();
+    rain.normalStride =
+        skinModel != nullptr && skinModel->GetCubeModel() != nullptr ? int(skinModel->GetCubeModel()->NormalVecs() * 12) : 0;
+    rain.armZones = 0;
+    const auto armZone = [&](const CVector3f& a, const CVector3f& b, float radius) {
+      rain.zoneA[rain.armZones] = a;
+      rain.zoneB[rain.armZones] = b;
+      rain.zoneRadius[rain.armZones++] = radius;
+    };
+    if (hand && sVr.lElbow != CSegId::Invalid() && sVr.lWrist != CSegId::Invalid()) {
+      const CVector3f e = SegPosition(data, sVr.lElbow);
+      const CVector3f w = SegPosition(data, sVr.lWrist);
+      const CVector3f along = w - e;
+      armZone(e, along.CanBeNormalized() ? w + along.AsNormalized() * 0.17f : w, 0.09f);
+    }
+    if (merge && (in.cannonHide || in.cannonBoth) && sVr.rElbow != CSegId::Invalid()) {
+      armZone(SegPosition(data, sVr.rElbow), bodyXf.TransposeMultiply(cannon.GetTranslation()) * (1.f / upm), 0.11f);
+    }
+    rain.hiddenCount = 0;
+    const auto hide = [&](const CVector3f& at, float radius) {
+      rain.hidden[rain.hiddenCount] = at;
+      rain.hiddenRadius[rain.hiddenCount++] = radius;
+    };
+    hide(SegPosition(data, sVr.neck != CSegId::Invalid() ? sVr.neck : sVr.head), 0.12f);
+    if (!hand && sVr.lWrist != CSegId::Invalid()) {
+      hide(SegPosition(data, sVr.lWrist), 0.06f);
+    }
+    if (!merge && sVr.rElbow != CSegId::Invalid()) {
+      hide(SegPosition(data, sVr.rElbow), 0.06f);
+    } else if (merge && !in.cannonHide && !in.cannonBoth) {
+      hide(cannonElbowModel, 0.06f);
+    }
+    CSkinnedModel::SetPointGeneratorFunc(&rain, VrRainPoints);
+  }
+  CAnimData::PortSetPresentBuilt(&data);
+  const bool aura = in.phazonAura && CModelData::GetRenderingModel(mgr) == CModelData::kWM_Normal && VrAuraReady();
+  {
+    static int sAuraWas = -1;
+    if (int(aura) != sAuraWas) {
+      if (sAuraWas >= 0 || aura) {
+        PortLog::Write("[vr] phazon aura: %s\n", aura ? "ON round the VR body (the Metroid form, metroid_aura)"
+                                                       : (in.phazonAura ? "waiting (texture loading or not a normal visor)"
+                                                                        : "off"));
+      }
+      sAuraWas = int(aura);
+    }
+  }
+  if (aura) {
+    gpRender->AllocatePhazonSuitMaskTexture();
+    GXSetDstAlpha(GX_TRUE, 255);
+  }
+  const CTransform4f drawXf = bodyXf * CTransform4f::Scale(upm / kBodyScale);
+  PortCannonAnim::BeginBodyDraw(*s.body, mgr);
+  s.body->Render(mgr, drawXf, player.GetActorLights(), CModelFlags::Normal());
+  PortCannonAnim::EndBodyDraw();
+  if (aura) {
+    gpRender->CopyTex(1, true, CGraphics::GetDolphinSpareBuffer(), GX_TF_RGB565, false);
+    const std::chrono::steady_clock::time_point auraNow = std::chrono::steady_clock::now();
+    const float auraDt = sVrAuraTimed ? std::chrono::duration< float >(auraNow - sVrAuraAt).count() : 1.f / 90.f;
+    sVrAuraAt = auraNow;
+    sVrAuraTimed = true;
+    sVrAuraAngle = CMath::ClampRadians(sVrAuraAngle + 0.03f * 90.f * std::clamp(auraDt, 0.f, 0.1f));
+    const CVector3f delta = s.body->GetBounds(drawXf).GetCenterPoint() -
+                            mgr.GetCameraManager()->GetCurrentCamera(mgr).GetTranslation();
+    const float radius = CMath::Clamp(0.25f, (6.f - delta.Magnitude()) / 6.f, 2.f);
+    gpRender->DrawPhazonSuitIndirectEffect(CColor(0.1f, 0.1f, 0.1f, 1.f), *sVrAuraTex, radius, 0.05f,
+                                           CMath::FastSinR(sVrAuraAngle), 0.5f * CMath::FastSinR(sVrAuraAngle));
+    GXSetDstAlpha(GX_FALSE, 0);
+  }
+  sVrHeatDraw.valid = true;
+  sVrHeatDraw.frame = uint(CGraphics::GetFrameCounter());
+  sVrHeatDraw.xf = drawXf;
+  if (merge && (in.cannonHide || in.cannonBoth) && sVr.rElbow != CSegId::Invalid()) {
+    using Map = TSegIdMapVariableSize< CPoseAsTransforms::CElementType >;
+    const Map& map = data.GetPose().GetTransforms();
+    if (map.ContainsDataFor(sVr.rElbow)) {
+      const CPoseAsTransforms::CElementType el = map.GetElementAt(sVr.rElbow);
+      const CCharLayoutInfo& layout = *data.GetCharLayoutInfo();
+      const CVector3f origin = layout.GetReferenceStanceOffset(sVr.rElbow);
+      const CTransform4f skin(el.GetRotation(), el.GetOffset() - el.GetRotation() * origin);
+      const CTransform4f toWorld = drawXf * CTransform4f::Scale(s.body->GetScale()) * skin;
+      PortCannonAnim::DrawFans(toWorld, player.GetActorLights(), mgr,
+                               PortDreadSamus::ServedSuitModel(int(mgr.GetPlayerState()->GetCurrentSuitRaw())));
+    }
+  }
+  CAnimData::PortSetPresentBuilt(nullptr);
+  if (rainPoints) {
+    CSkinnedModel::ClearPointGeneratorFunc();
+  }
+  if (in.neckCap && sVr.neck != CSegId::Invalid()) {
+    const CCharLayoutInfo& layout = *data.GetCharLayoutInfo();
+    const CSegId parent = layout.GetOriginalParent(sVr.neck);
+    const CVector3f neck = SegPosition(data, sVr.neck);
+    const CVector3f below = parent != CSegId::Character() ? SegPosition(data, parent) : neck - CVector3f(0.f, 0.f, 0.1f);
+    const CVector3f along = neck - below;
+    if (along.CanBeNormalized()) {
+      const CVector3f upModel = along.AsNormalized();
+      const CVector3f upWorld = bodyXf.Rotate(upModel).AsNormalized();
+      VrDrawNeckCap(bodyXf * ((neck - upModel * 0.01f) * upm), upWorld, in.neckR * upm, in.skirtR * upm,
+                    in.skirtD * upm);
+    }
+  }
+  if (rain.arms) {
+    if (in.rainArms) {
+      rain.arms->Draw(bodyXf);
+    }
+    if (in.rainBody) {
+      rain.body->Draw(bodyXf);
+    }
+  }
+  if (sVr.frames >= 0) {
+    ++sVr.frames;
   }
 }
 
@@ -1955,7 +3869,6 @@ std::string DescribeFeet() {
   std::string out;
   char line[200];
   if (s.pinned.Valid()) {
-    // The pinned pose's top bones (parent unposed): where the clip carries its root motion.
     Sample(s.pinned, s.pinPhase, sTmp);
     const CCharLayoutInfo& layout = *s.body->GetAnimationData()->GetCharLayoutInfo();
     for (const CSegId& seg : s.segs) {
@@ -2042,4 +3955,4 @@ bool PinClip(const char* name, float phase, float yaw) {
   return true;
 }
 
-} // namespace PortThirdPersonBody
+}

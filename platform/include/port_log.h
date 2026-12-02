@@ -1,5 +1,6 @@
 #ifndef METROID_PRIME_PORT_PORT_LOG_H
 #define METROID_PRIME_PORT_PORT_LOG_H
+#include <atomic>
 #include <cstdarg>
 #include <cstdio>
 
@@ -9,15 +10,15 @@
 #include "port_log_file.h"
 #endif
 
-// The port's own diagnostics: build id, chosen disc, randomizer and
-// Archipelago messages. They used to be plain fprintf(stderr), which is right
-// on a desktop and useless on Android, where nothing captures the process's
-// stderr - an app that exits during startup leaves no trace of why, and there is
-// no terminal to read. On Android these go to logcat instead, under the
-// "metroidprime" tag; everywhere else they stay on stderr exactly as before.
 namespace PortLog {
 
+inline std::atomic< bool > gEnabled{true};
+inline void SetEnabled(bool enabled) { gEnabled.store(enabled, std::memory_order_relaxed); }
+inline bool Enabled() { return gEnabled.load(std::memory_order_relaxed); }
+
 inline void WriteV(const char* format, va_list arguments) {
+  if (!Enabled())
+    return;
   char buffer[2048];
   const int written = std::vsnprintf(buffer, sizeof(buffer), format, arguments);
   if (written <= 0)
@@ -31,12 +32,14 @@ inline void WriteV(const char* format, va_list arguments) {
 }
 
 inline void Write(const char* format, ...) {
+  if (!Enabled())
+    return;
   va_list arguments;
   va_start(arguments, format);
   WriteV(format, arguments);
   va_end(arguments);
 }
 
-} // namespace PortLog
+}
 
-#endif // METROID_PRIME_PORT_PORT_LOG_H
+#endif

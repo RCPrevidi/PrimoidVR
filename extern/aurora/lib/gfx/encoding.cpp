@@ -16,6 +16,7 @@
 #include "resource_cache.hpp"
 #include "tex_copy_conv.hpp"
 #include "tex_palette_conv.hpp"
+#include "thermal.hpp"
 #include "../gx/gx.hpp"
 #include "../gx/pipeline.hpp"
 #ifdef AURORA_ENABLE_RMLUI
@@ -43,24 +44,16 @@ using webgpu::g_queue;
 namespace {
 constexpr Module Log{"aurora::gfx"};
 PipelineRef g_currentPipeline;
-// The uniform bind group and offset the pass's last GX draw bound (bind_gx_uniform),
-// null when unknown.
 WGPUBindGroup g_currentUniform = nullptr;
 uint32_t g_currentUniformOffset = 0;
-// ... and the texture bind group and index range (bind_gx_textures, bind_gx_indices).
 BindGroupRef g_currentTextures = 0;
-// ... and group 2's layout (gx::TextureLayout), -1 when unknown: a GX draw without a group of
-// its own keeps the bound one only in its pipeline's layout, else that layout's empty group goes back.
 int8_t g_currentTexturesLayout = -1;
 uint64_t g_currentIndexOffset = UINT64_MAX;
 uint64_t g_currentIndexSize = 0;
 wgpu::IndexFormat g_currentIndexFormat = wgpu::IndexFormat::Uint16;
-// ... and group 0: the frame's vertex buffer (0), the geometry cache's (1), unknown (-1).
 int8_t g_currentGeometry = -1;
-// ... and vertex buffer 0, the geometry cache's buffer for native vertex input (null when unknown).
 WGPUBuffer g_currentVertexBuffer = nullptr;
 
-// After a draw of another kind, which binds what it needs itself.
 void forget_gx_binds() {
   g_currentUniform = nullptr;
   g_currentTextures = 0;
@@ -71,24 +64,19 @@ void forget_gx_binds() {
   g_currentVertexBuffer = nullptr;
 }
 
-// Group 2 with nothing bound, in `layout`: at a pass's start, after a draw of another kind, and
-// for a GX draw without textures whose pipeline wants another layout than the bound group's.
 void bind_empty_textures(const wgpu::RenderPassEncoder& pass, gx::TextureLayout layout, bool multiview = false) {
   const auto& groups = multiview ? gx::g_emptyMultiviewTextureBindGroups : gx::g_emptyTextureBindGroups;
-  // A shadow receiver always binds a group of its own; the full group stands in for it.
   const size_t index = layout == gx::TextureLayout::Lean ? 0 : 1;
   pass.SetBindGroup(2, groups[index]);
   g_currentTextures = 0;
   g_currentTexturesLayout = static_cast<int8_t>(index);
 }
 
-// A pass's group 0 at its start: the frame's buffers.
 void bind_frame_geometry(const wgpu::RenderPassEncoder& pass) {
   pass.SetBindGroup(0, resources().staticBindGroup);
   g_currentGeometry = 0;
 }
 
-// At a pass's start and end, and after a draw that may bind state of its own.
 void forget_bound_state() {
   g_currentPipeline = UINTPTR_MAX;
   forget_gx_binds();
@@ -108,14 +96,8 @@ void apply_scissor(const wgpu::RenderPassEncoder& pass, const ClipRect& sc, cons
   pass.SetScissorRect(x, y, w, h);
 }
 
-// --- stereo eye passes (stereo_frame.hpp) ---
+DrawContext make_draw_context(const RenderPass& passInfo);
 
-// The recorded commands of an EFB pass re-issued into one eye target. GX draws
-// bind their eye uniform (gx::render_eye), clear draws cover the eye, viewports
-// and scissors scale from the EFB to the eye, and everything else is mono-only.
-// A multiview pass (stereo_multiview.hpp) re-issues them once for both eyes,
-// whose targets share a size: `eye` is then 0 and the draws bind their
-// multiview pipelines.
 void render_stereo_eye_pass_commands(const wgpu::RenderPassEncoder& pass, RenderPass& passInfo, uint32_t eye,
                                      bool multiview = false) {
   const auto& eyePass = passInfo.stereo.eyes[eye];
@@ -128,38 +110,44 @@ void render_stereo_eye_pass_commands(const wgpu::RenderPassEncoder& pass, Render
   forget_bound_state();
   bind_frame_geometry(pass);
   bind_empty_textures(pass, gx::TextureLayout::Lean, multiview);
+  Viewport eyeViewport{};
+  ClipRect eyeScissor{};
+  bool hasViewport = false;
+  bool hasScissor = false;
 
+  std::optional<DrawContext> eyeContext;
+  DrawTypeId lastCustomType = 0;
+  std::optional<RegisteredDrawType> lastCustomDraw;
+  bool haveCustomDraw = false;
   for (auto& cmd : passInfo.commands) {
     switch (cmd.type) {
     case CommandType::SetViewport: {
       const auto& vp = cmd.data.setViewport;
-      apply_viewport(pass, Viewport{
-                               .left = vp.left * scaleX,
-                               .top = vp.top * scaleY,
-                               .width = vp.width * scaleX,
-                               .height = vp.height * scaleY,
-                               .znear = vp.znear,
-                               .zfar = vp.zfar,
-                           });
+      eyeViewport = Viewport{
+          .left = vp.left * scaleX,
+          .top = vp.top * scaleY,
+          .width = vp.width * scaleX,
+          .height = vp.height * scaleY,
+          .znear = vp.znear,
+          .zfar = vp.zfar,
+      };
+      hasViewport = true;
+      apply_viewport(pass, eyeViewport);
     } break;
     case CommandType::SetScissor: {
       const auto& sc = cmd.data.setScissor;
-      // Every edge rounds the same way, as upstream's map_logical_scissor does (afbc94b4), so rects that
-      // share an edge in the EFB share one in the eye target. Flooring the left and ceiling the right
-      // overlapped them by a pixel at non-integer scales, and a model drawn in abutting scissored slices
-      // blended that column twice.
       const auto left = static_cast<int32_t>(std::lround(static_cast<float>(sc.x) * scaleX));
       const auto top = static_cast<int32_t>(std::lround(static_cast<float>(sc.y) * scaleY));
       const auto right = static_cast<int32_t>(std::lround(static_cast<float>(sc.x + sc.width) * scaleX));
       const auto bottom = static_cast<int32_t>(std::lround(static_cast<float>(sc.y + sc.height) * scaleY));
-      apply_scissor(pass,
-                    ClipRect{
-                        .x = std::max(left, 0),
-                        .y = std::max(top, 0),
-                        .width = std::max(right - std::max(left, 0), 0),
-                        .height = std::max(bottom - std::max(top, 0), 0),
-                    },
-                    eyePass.size);
+      eyeScissor = ClipRect{
+          .x = std::max(left, 0),
+          .y = std::max(top, 0),
+          .width = std::max(right - std::max(left, 0), 0),
+          .height = std::max(bottom - std::max(top, 0), 0),
+      };
+      hasScissor = true;
+      apply_scissor(pass, eyeScissor, eyePass.size);
     } break;
     case CommandType::Draw: {
       auto& draw = cmd.data.draw;
@@ -177,18 +165,41 @@ void render_stereo_eye_pass_commands(const wgpu::RenderPassEncoder& pass, Render
         }
       }
     } break;
-    case CommandType::CustomDraw:
+    case CommandType::CustomDraw: {
+      if (multiview) {
+        break;
+      }
+      const auto& custom = cmd.data.customDraw;
+      if (!haveCustomDraw || custom.type != lastCustomType) {
+        lastCustomDraw = find_runtime_draw_type(custom.type);
+        lastCustomType = custom.type;
+        haveCustomDraw = true;
+      }
+      const auto& drawType = lastCustomDraw;
+      if (!drawType || !drawType->replayPerEye) {
+        break;
+      }
+      if (!eyeContext) {
+        eyeContext = make_draw_context(passInfo);
+        eyeContext->eye = static_cast<int32_t>(eye);
+      }
+      drawType->draw(*eyeContext, pass, custom.payload.data(), custom.payloadSize, drawType->userdata);
+      forget_bound_state();
+      bind_frame_geometry(pass);
+      bind_empty_textures(pass, gx::TextureLayout::Lean, multiview);
+      if (hasViewport) {
+        apply_viewport(pass, eyeViewport);
+      }
+      if (hasScissor) {
+        apply_scissor(pass, eyeScissor, eyePass.size);
+      }
+    } break;
     case CommandType::DebugMarker:
       break;
     }
   }
 }
 
-// Whether a multiview eye pass would issue any draw. A multiview render pass with no draws
-// faults the Quest 3's Adreno 740 (kernel "CP opcode error"; the device is lost after a few
-// within two seconds): the frames a save state or world load records draw nothing, and so
-// does a pass whose draws' pipelines are all still building. Such a pass replays per eye
-// instead (render_stereo_eye_pass), which clears and draws nothing without a fault.
 bool stereo_multiview_pass_draws(const RenderPass& passInfo) {
   for (const auto& cmd : passInfo.commands) {
     if (cmd.type != CommandType::Draw) {
@@ -212,8 +223,6 @@ bool stereo_multiview_pass_draws(const RenderPass& passInfo) {
   return false;
 }
 
-// One eye's render pass over the same attachments semantics as the mono pass
-// (its clears and loads mirrored), on the eye target.
 void render_stereo_eye_pass(wgpu::CommandEncoder& cmd, RenderPass& passInfo, uint32_t passIndex, uint32_t eye) {
   const auto& eyePass = passInfo.stereo.eyes[eye];
   if (!eyePass.colorView) {
@@ -225,8 +234,6 @@ void render_stereo_eye_pass(wgpu::CommandEncoder& cmd, RenderPass& passInfo, uin
       .resolveTarget = eyePass.resolveView,
       .loadOp = source.loadOp != wgpu::LoadOp::Undefined ? source.loadOp
                                                          : (source.clear ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load),
-      // Stored even when the mono pass discards its colour (recording.cpp discard_dead_stores):
-      // the eye image is what the eye's copies and the headset read.
       .storeOp = source.storeOp == wgpu::StoreOp::Discard ? wgpu::StoreOp::Store : source.storeOp,
       .clearValue =
           {
@@ -239,8 +246,6 @@ void render_stereo_eye_pass(wgpu::CommandEncoder& cmd, RenderPass& passInfo, uin
   wgpu::RenderPassDepthStencilAttachment depthStencilAttachment{};
   const wgpu::RenderPassDepthStencilAttachment* depthStencilAttachmentPtr = nullptr;
   if (eyePass.depthView && passInfo.depthStencilView) {
-    // After an eyes-only final pass nothing reads the eye's depth (the next frame
-    // clears it): a tiled GPU then need not write it back to memory.
     const bool keepDepth = !passInfo.stereo.skipMono;
     depthStencilAttachment = {
         .view = eyePass.depthView,
@@ -272,8 +277,6 @@ void render_stereo_eye_pass(wgpu::CommandEncoder& cmd, RenderPass& passInfo, uin
   forget_bound_state();
 }
 
-// Both eyes' render pass at once: Vulkan multiview over the eye targets' two
-// layers (stereo_multiview.hpp), with the attachment semantics of an eye pass.
 void render_stereo_multiview_pass(wgpu::CommandEncoder& cmd, RenderPass& passInfo, uint32_t passIndex) {
 #if defined(WGPU_DAWN_RENDER_PASS_MULTIVIEW_INIT)
   const auto& source = passInfo.colorAttachments[SceneColorAttachmentIndex];
@@ -281,8 +284,6 @@ void render_stereo_multiview_pass(wgpu::CommandEncoder& cmd, RenderPass& passInf
       .view = passInfo.stereo.multiviewColorView,
       .loadOp = source.loadOp != wgpu::LoadOp::Undefined ? source.loadOp
                                                          : (source.clear ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load),
-      // Stored even when the mono pass discards its colour (recording.cpp discard_dead_stores):
-      // the eye image is what the eye's copies and the headset read.
       .storeOp = source.storeOp == wgpu::StoreOp::Discard ? wgpu::StoreOp::Store : source.storeOp,
       .clearValue =
           {
@@ -295,7 +296,6 @@ void render_stereo_multiview_pass(wgpu::CommandEncoder& cmd, RenderPass& passInf
   wgpu::RenderPassDepthStencilAttachment depthStencilAttachment{};
   const wgpu::RenderPassDepthStencilAttachment* depthStencilAttachmentPtr = nullptr;
   if (passInfo.stereo.multiviewDepthView && passInfo.depthStencilView) {
-    // After an eyes-only final pass nothing reads the eyes' depth (as render_stereo_eye_pass).
     const bool keepDepth = !passInfo.stereo.skipMono;
     depthStencilAttachment = {
         .view = passInfo.stereo.multiviewDepthView,
@@ -316,7 +316,6 @@ void render_stereo_multiview_pass(wgpu::CommandEncoder& cmd, RenderPass& passInf
   wgpu::DawnRenderPassMultiview multiview{};
   multiview.viewMask = stereo_multiview::kViewMask;
   const auto label = fmt::format("Stereo eyes pass {} (multiview)", passIndex);
-  // No timestamp writes: a query inside a multiview pass takes one slot per view.
   const wgpu::RenderPassDescriptor renderPassDescriptor{
       .nextInChain = &multiview,
       .label = label.c_str(),
@@ -352,7 +351,6 @@ void render_custom_draw(const CustomDrawCommand& draw, const wgpu::RenderPassEnc
                         const RenderPass& passInfo) {
   const auto drawType = find_runtime_draw_type(draw.type);
   if (!drawType) {
-    // Unregistered between record and replay; the command is a no-op.
     return;
   }
 
@@ -363,7 +361,6 @@ void render_custom_draw(const CustomDrawCommand& draw, const wgpu::RenderPassEnc
 void execute_encoder_task(wgpu::CommandEncoder& cmd, FramePacket& frame, const EncoderTask& task) {
   const auto taskType = find_runtime_encoder_task_type(task.type);
   if (!taskType) {
-    // Unregistered between record and encode; the task is a no-op.
     return;
   }
 
@@ -403,7 +400,6 @@ void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, Render
   bool hasViewport = false;
   bool hasScissor = false;
 
-  // Bind bind group for the whole pass
   bind_frame_geometry(pass);
   bind_empty_textures(pass, gx::TextureLayout::Lean);
 
@@ -444,7 +440,7 @@ void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, Render
       if (draw.encoder != nullptr) {
         draw.encoder(draw.payload.data(), pass, passInfo);
         if (draw.kind == DrawKind::Other) {
-          forget_gx_binds(); // RmlUi binds its own groups and index buffers
+          forget_gx_binds();
         }
       }
     } break;
@@ -475,12 +471,57 @@ void render_pass(const wgpu::RenderPassEncoder& pass, FramePacket& frame, Render
 #endif
 }
 
+void encode_copy_mips(wgpu::CommandEncoder& cmd, const TextureHandle& target, const Range& uniformRange,
+                      tex_copy_conv::CopyDomain domain) {
+  if (target->mipLevelViews.size() != target->mipCount) {
+    target->mipLevelViews.clear();
+    target->mipLevelViews.reserve(target->mipCount);
+    for (uint32_t mip = 0; mip < target->mipCount; ++mip) {
+      const wgpu::TextureViewDescriptor desc{
+          .label = "EFB copy mip view",
+          .format = target->format,
+          .dimension = wgpu::TextureViewDimension::e2D,
+          .baseMipLevel = mip,
+          .mipLevelCount = 1,
+      };
+      target->mipLevelViews.push_back(target->texture.CreateView(&desc));
+    }
+  }
+  for (uint32_t m = 1; m < target->mipCount; ++m) {
+    const auto level = [&](uint32_t mip) {
+      const auto& view = target->mipLevelViews[mip];
+      const wgpu::Extent3D size{std::max(target->size.width >> mip, 1u), std::max(target->size.height >> mip, 1u), 1};
+      return std::make_shared<TextureRef>(target->texture, view, view, size, target->format, 1, target->gxFormat);
+    };
+    const auto src = level(m - 1);
+    tex_copy_conv::blit(cmd, tex_copy_conv::ConvRequest{
+                                 .fmt = GX_TF_RGBA8,
+                                 .srcView = src->sampleTextureView,
+                                 .uniformRange = uniformRange,
+                                 .dst = level(m),
+                                 .sampleFilter = tex_copy_conv::SampleFilter::Linear,
+                                 .domain = domain == tex_copy_conv::CopyDomain::Linear ||
+                                                   domain == tex_copy_conv::CopyDomain::DisplayLinear
+                                               ? tex_copy_conv::CopyDomain::Linear
+                                               : tex_copy_conv::CopyDomain::Display,
+                             });
+  }
+}
+
 void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo, uint32_t passIndex) {
   ZoneScoped;
   if (!passInfo.sealed) {
     return;
   }
 
+  if (passInfo.thermalMonoSlot != UINT32_MAX) {
+    thermal::encode_mono(cmd, passInfo.thermalMonoSlot, passInfo.stereo.enabled && passInfo.stereo.skipMono);
+  }
+  for (const auto& fill : passInfo.eyeMipFills) {
+    if (fill.target && fill.target->mipCount > 1) {
+      encode_copy_mips(cmd, fill.target, fill.uniformRange, fill.domain);
+    }
+  }
   for (const auto& conv : passInfo.paletteConvs) {
     tex_palette_conv::run(cmd, conv);
   }
@@ -490,8 +531,6 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
     }
   }
   if (passInfo.discardable) {
-    // This pass has no effect and can be safely discarded (e.g. an empty EFB segment between two back-to-back pass
-    // breaks, or an unresolved offscreen pass).
     return;
   }
 
@@ -532,10 +571,7 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
   }
   const auto label = passInfo.label.empty() ? fmt::format("Render pass {}", passIndex)
                                             : fmt::format("{} {}", passInfo.label, passIndex);
-  // Timed per pass index, so gputimes splits a frame's EFB passes (not by size: dynamic
-  // resolution would intern a name per size).
   const auto profName = fmt::format("EFB pass {}", passIndex);
-  // A pass carries one occlusion query set: overdraw's capture, else the game's visibility queries.
   wgpu::QuerySet occlusion =
       overdraw::pass_begin(passIndex, passInfo.colorAttachments[SceneColorAttachmentIndex].size, passInfo.msaaSamples);
   if (wgpu::QuerySet visibility = vis_query::detail::pass_begin(static_cast<bool>(occlusion))) {
@@ -550,16 +586,12 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
       .timestampWrites = webgpu::gpu_prof::pass_writes(profName),
   };
 
-  // An immersive frame's final pass on a headset that owns the display: nothing
-  // reads its mono image (stereo_frame.hpp StereoPassReplay::skipMono).
   if (!(passInfo.stereo.enabled && passInfo.stereo.skipMono)) {
     auto pass = cmd.BeginRenderPass(&renderPassDescriptor);
     render_pass(pass, frame, passInfo);
     pass.End();
   }
 
-  // The same pass into each eye, before this pass's resolve so an eye draw
-  // samples the EFB copies at the same point in the frame as the mono draw did.
   if (passInfo.stereo.enabled && passInfo.stereo.multiview && stereo_multiview_pass_draws(passInfo)) {
     render_stereo_multiview_pass(cmd, passInfo, passIndex);
   } else if (passInfo.stereo.enabled) {
@@ -576,8 +608,6 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
   }
 
   const bool isDepthCopy = passInfo.resolveTarget && gx::is_depth_format(passInfo.resolveFormat);
-  // A depth copy from a multisampled EFB converts sample 0 (Z8 and Z16 on Core devices); any other
-  // is skipped, leaving the destination as it was, rather than ending the game.
   if (isDepthCopy && passInfo.msaaSamples > 1 &&
       !tex_copy_conv::depth_conversion_supported(passInfo.resolveFormat, passInfo.msaaSamples)) {
     static bool warned = false;
@@ -589,12 +619,10 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
   } else if (passInfo.resolveTarget) {
     const auto& dstSize = passInfo.resolveTarget->size;
     const bool needsConversion = tex_copy_conv::needs_conversion(passInfo.resolveFormat);
-    // A probe face is a layer of a cube texture, which only the blit addresses.
     const bool needsScaling = passInfo.probeFace >= 0 ||
                               dstSize.width != static_cast<uint32_t>(passInfo.resolveRect.width) ||
                               dstSize.height != static_cast<uint32_t>(passInfo.resolveRect.height);
     const bool isDepth = isDepthCopy;
-    // Depth copies read the depth buffer, which an HDR scene pass leaves as it is.
     const auto domain = isDepth ? tex_copy_conv::CopyDomain::Display : passInfo.resolveDomain;
     const tex_copy_conv::ConvRequest convReq{
         .fmt = passInfo.resolveFormat,
@@ -606,8 +634,6 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
         .toneRange = passInfo.resolveToneRange,
         .srcSamples = isDepth ? passInfo.msaaSamples : 1u,
     };
-    // A raw copy only between equal formats in the same domain: an HDR display copy always
-    // post-tones, and RGBA16F never goes to an 8-bit texture as is.
     const bool rawCopy = domain == tex_copy_conv::CopyDomain::Display ||
                          (domain == tex_copy_conv::CopyDomain::Linear &&
                           passInfo.copySourceTexture.GetFormat() == passInfo.resolveTarget->format);
@@ -636,58 +662,19 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
       cmd.CopyTextureToTexture(&src, &dst, &size);
     }
     if (passInfo.resolveMips && passInfo.resolveTarget->mipCount > 1) {
-      // Each level is a 2:1 bilinear blit (a box filter) of the one above.
       const webgpu::gpu_prof::Zone zone{cmd, "EFB copy mips"};
-      const auto& target = passInfo.resolveTarget;
-      for (uint32_t m = 1; m < target->mipCount; ++m) {
-        const auto level = [&](uint32_t mip) {
-          const wgpu::TextureViewDescriptor desc{
-              .label = "EFB copy mip view",
-              .format = target->format,
-              .dimension = wgpu::TextureViewDimension::e2D,
-              .baseMipLevel = mip,
-              .mipLevelCount = 1,
-          };
-          auto view = target->texture.CreateView(&desc);
-          const wgpu::Extent3D size{std::max(target->size.width >> mip, 1u), std::max(target->size.height >> mip, 1u),
-                                    1};
-          return std::make_shared<TextureRef>(target->texture, view, view, size, target->format, 1, target->gxFormat);
-        };
-        const auto src = level(m - 1);
-        tex_copy_conv::blit(cmd, tex_copy_conv::ConvRequest{
-                                     .fmt = GX_TF_RGBA8,
-                                     .srcView = src->sampleTextureView,
-                                     .uniformRange = passInfo.resolveMipsUniformRange,
-                                     .dst = level(m),
-                                     .sampleFilter = tex_copy_conv::SampleFilter::Linear,
-                                     // A linear copy's levels stay RGBA16F; display copies are 8-bit.
-                                     .domain = domain == tex_copy_conv::CopyDomain::Linear ||
-                                                       domain == tex_copy_conv::CopyDomain::DisplayLinear
-                                                   ? tex_copy_conv::CopyDomain::Linear
-                                                   : tex_copy_conv::CopyDomain::Display,
-                                 });
-      }
+      encode_copy_mips(cmd, passInfo.resolveTarget, passInfo.resolveMipsUniformRange, domain);
     }
     if (passInfo.probeFace >= 0) {
       probe::encode_mips(cmd, passInfo.probeFace, passInfo.probeUniformRange);
     }
   }
 
-  // Stereo replay: the same copy from each eye's image, over the same part of
-  // the view (the copy's UV transform is relative), into the eye stand-ins. A
-  // copy made under AURORA_STEREO_ROUTE_HEAD_LOCKED_2D has its own rectangle
-  // per eye instead: the part of the eye's view behind the copied rectangle of
-  // the head-locked plane (stereo_replay.hpp HeadLockedPlane).
   if (passInfo.stereo.enabled && passInfo.resolveTarget && passInfo.probeFace < 0 &&
       passInfo.stereo.copyTargets[0]) {
     const webgpu::gpu_prof::Zone zone{cmd, "Stereo eye copies"};
     for (uint32_t eye = 0; eye < AURORA_STEREO_EYE_COUNT; ++eye) {
       const auto& eyePass = passInfo.stereo.eyes[eye];
-      // The eye's sampleable view: the pass may have rendered through a
-      // foveated, attachment-only view of the same image (stereo_foveation.hpp).
-      // VR MERGE NOTE: a depth-format change must still select this eye's
-      // depth attachment, not the desktop EFB. Copy formats and uniform layouts
-      // must stay in sync with recording.cpp and tex_copy_conv::Uniforms.
       const bool depthCopy = gx::is_depth_format(passInfo.resolveFormat);
       const auto& source = eyePass.copy_view(depthCopy);
       if (!source || !passInfo.stereo.copyTargets[eye]) {
@@ -700,11 +687,16 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
           .uniformRange = eyeUniform.size != 0 ? eyeUniform : passInfo.resolveUniformRange,
           .dst = passInfo.stereo.copyTargets[eye],
           .sampleFilter = depthCopy ? tex_copy_conv::SampleFilter::Nearest : tex_copy_conv::SampleFilter::Linear,
+          .domain = depthCopy ? tex_copy_conv::CopyDomain::Display : passInfo.resolveDomain,
+          .toneRange = passInfo.resolveToneRange,
       };
       if (tex_copy_conv::needs_conversion(passInfo.resolveFormat)) {
         tex_copy_conv::run(cmd, eyeReq);
       } else {
         tex_copy_conv::blit(cmd, eyeReq);
+      }
+      if (passInfo.resolveMips && !passInfo.deferEyeMips && passInfo.stereo.copyTargets[eye]->mipCount > 1) {
+        encode_copy_mips(cmd, passInfo.stereo.copyTargets[eye], passInfo.resolveMipsUniformRange, eyeReq.domain);
       }
     }
   }
@@ -731,8 +723,6 @@ void render(wgpu::CommandEncoder& cmd, FramePacket& frame, RenderPass& passInfo,
 
 constexpr uint32_t align_down_copy_offset(uint32_t value) noexcept { return value & ~3u; }
 
-// The bytes one copy path wrote into a shared device buffer this call, which texture vertex fetch
-// uploads to that buffer's fetch texture afterwards.
 struct WrittenRange {
   uint64_t lo = 0;
   uint64_t hi = 0;
@@ -747,10 +737,6 @@ struct WrittenRange {
   }
 };
 
-// Copies what the frame wrote since `copied`: from the staging buffer up to stagingSize, and
-// the rest (the frame's spill, which the staging buffer was too small for) through a transient
-// buffer. Only bytes below highWater are read, so the recording thread may still be appending.
-// The frame's data starts at dstBase in dst, after the resident region.
 void copy_staging_buffer_range(wgpu::CommandEncoder& cmd, const FramePacket& frame, uint32_t& copied,
                                uint32_t highWater, uint64_t stagingOffset, uint64_t stagingSize,
                                const SpillBuffer& spill, const wgpu::Buffer& dst, uint64_t dstBase,
@@ -783,7 +769,6 @@ void copy_staging_buffer_range(wgpu::CommandEncoder& cmd, const FramePacket& fra
       memset(mapped + valid, 0, size - valid);
     }
     buffer.Unmap();
-    // The command buffer keeps the buffer alive until the GPU is done with the copy.
     cmd.CopyBufferToBuffer(buffer, 0, dst, dstBase + (start - srcBase), size);
     written.add(dstBase + (start - srcBase), size);
   }
@@ -811,8 +796,6 @@ void copy_staging_to_high_water(wgpu::CommandEncoder& cmd, FramePacket& frame, c
   const webgpu::gpu_prof::Zone zone{cmd, "Staging copies"};
   const auto& highWater = op.highWater;
   auto& res = resources();
-  // What the copies below write into the vertex and storage buffers, for texture vertex fetch
-  // (the uniform and index buffers have no fetch texture, so theirs goes nowhere).
   WrittenRange vertexWritten;
   WrittenRange storageWritten;
   WrittenRange unusedWritten;
@@ -832,7 +815,6 @@ void copy_staging_to_high_water(wgpu::CommandEncoder& cmd, FramePacket& frame, c
   copy_staging_buffer_range(cmd, frame, frame.copied.storage, highWater.storage, StorageStagingOffset,
                             sizes.storage, frame.spillStorage, res.storageBuffer, sizes.base(StagingKind::Storage),
                             storageWritten);
-  // The geometry cache's new blocks, from the vertex staging to its own buffer
   for (size_t i = frame.copied.geometryUploadCount; i < op.geometryUploads.size(); ++i) {
     const auto& upload = *op.geometryUploads[i];
     uint32_t copied = upload.src;
@@ -855,8 +837,6 @@ void copy_staging_to_high_water(wgpu::CommandEncoder& cmd, FramePacket& frame, c
   frame.copied.bufferUploadCount = op.bufferUploads.size();
 
   if (g_vertexFetchTexture) {
-    // Texture vertex fetch: the rows of the two buffers that the copies above wrote, after them
-    // so the texture copies read what the buffer holds.
     detail::upload_fetch_texture_rows(cmd, StagingKind::Vertex, vertexWritten.lo, vertexWritten.hi);
     detail::upload_fetch_texture_rows(cmd, StagingKind::Storage, storageWritten.lo, storageWritten.hi);
   }
@@ -879,7 +859,7 @@ void copy_staging_to_high_water(wgpu::CommandEncoder& cmd, FramePacket& frame, c
     frame.copied.textureUploadCount = op.textureUploads.size();
   }
 }
-} // namespace
+}
 
 namespace detail {
 void encode_op(wgpu::CommandEncoder& cmd, FramePacket& frame, const FrameOp& op) {
@@ -903,7 +883,7 @@ void encode_op(wgpu::CommandEncoder& cmd, FramePacket& frame, const FrameOp& op)
     break;
   }
 }
-} // namespace detail
+}
 
 bool bind_pipeline(PipelineRef ref, const wgpu::RenderPassEncoder& pass) {
   if (ref == g_currentPipeline) {
@@ -974,4 +954,4 @@ void bind_gx_geometry(const wgpu::RenderPassEncoder& pass, bool cached) {
   pass.SetBindGroup(0, cached ? detail::geometry_bind_group() : resources().staticBindGroup);
   g_currentGeometry = wanted;
 }
-} // namespace aurora::gfx
+}

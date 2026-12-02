@@ -1,6 +1,3 @@
-// The dread-samus import's core: Dread suit bodies -> re-skin -> suit materials -> converter.
-// See port_dread_samus.h.
-
 #include "port_dread_samus.h"
 
 #include "port_ball_looks.h"
@@ -8,6 +5,7 @@
 #include "port_dread_bctex.h"
 #include "port_dread_bsmat.h"
 #include "port_dread_pkg.h"
+#include "port_dread_skin_fix.h"
 #include "port_remastered_convert.h"
 
 #include <algorithm>
@@ -16,6 +14,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <memory>
 #include <set>
@@ -45,7 +44,6 @@ std::string Hex8(uint32_t v) {
   return b;
 }
 
-// A Dread body's stem ("samusgravity") as CPlayerState::EPlayerSuit, -1 for none.
 int PrimeSuitOf(const char* stem) {
   static constexpr const char* kStems[] = {"samuspower", "samusgravity", "samusvaria", "samushyper"};
   for (int i = 0; i < 4; ++i) {
@@ -63,7 +61,7 @@ bool Fail(std::string* error, std::string message) {
   return false;
 }
 
-}  // namespace
+}
 
 bool RetailSkinFromCmdl(const std::vector<uint8_t>& m, const std::vector<uint8_t>& k, PortDread::RetailSkinRef& out,
                         std::string* error) {
@@ -195,11 +193,6 @@ bool BuildModel(const PortDread::ReskinResult& reskin, const std::vector<const P
   return true;
 }
 
-// The cannon's lights are a glowing core on its barrel axis, which in Dread only shows through the
-// shell's slits; seen from behind, through the back opening Samus's arm fills in Dread, they sit
-// deep in the middle. Each triangle the glow map (ICAN, texcoord 0) lights is pushed out from the
-// axis (the glow's centroid in x and z; y runs along the barrel) onto the inside of the shell, so
-// the lights line the shell's edge. Its vertices are copied first where unlit triangles share them.
 void PushGlowToShell(PortDread::ReskinMesh& rm, const PortRemastered::Image& ican) {
   if (rm.uv[0].empty() || ican.width == 0 || ican.height == 0) return;
   auto lit = [&](const uint32_t* t) {
@@ -212,7 +205,7 @@ void PushGlowToShell(PortDread::ReskinMesh& rm, const PortRemastered::Image& ica
     return std::max({p[0], p[1], p[2]}) >= 32;
   };
   std::vector<uint8_t> glowVertex(rm.vertex_count, 0), plainVertex(rm.vertex_count, 0);
-  std::vector<std::array<float, 9>> shell;  // the unlit triangles, for the push
+  std::vector<std::array<float, 9>> shell;
   for (const auto& sub : rm.submeshes) {
     for (size_t i = 0; i + 2 < sub.indices.size(); i += 3) {
       const uint32_t* t = &sub.indices[i];
@@ -231,7 +224,6 @@ void PushGlowToShell(PortDread::ReskinMesh& rm, const PortRemastered::Image& ica
   }
   if (n == 0.0) return;
   cx /= n, cz /= n;
-  // A glow vertex an unlit triangle shares becomes two: the unlit side keeps the original.
   std::vector<uint32_t> moved(rm.vertex_count, UINT32_MAX);
   auto copyVertex = [&](uint32_t v) {
     auto grow = [&](std::vector<float>& a, size_t k) {
@@ -255,8 +247,6 @@ void PushGlowToShell(PortDread::ReskinMesh& rm, const PortRemastered::Image& ica
       }
     }
   }
-  // Each moved vertex goes along its ray from the axis to just short of the nearest shell
-  // triangle beyond it (Moller-Trumbore); one on the axis takes its normal's direction.
   constexpr float kInset = 0.002f;
   for (uint32_t v = 0; v < moved.size(); ++v) {
     if (moved[v] == UINT32_MAX) continue;
@@ -294,7 +284,7 @@ void PushGlowToShell(PortDread::ReskinMesh& rm, const PortRemastered::Image& ica
 }
 
 bool FitCannon(const PortDread::ReskinResult& body, const float muzzle[3], float backY, PortDread::ReskinResult& out,
-               float& scale, std::string* error) {
+               float& scale, PortDreadSamus::CannonFit& cut, std::string* error) {
   out = {};
   const int elbow = body.skeleton.Find("R_elbow");
   if (elbow < 0) {
@@ -328,9 +318,6 @@ bool FitCannon(const PortDread::ReskinResult& body, const float muzzle[3], float
   for (double& c : centre) {
     c /= double(total);
   }
-  // The barrel's axis is the cannon's longest principal axis (power iteration on
-  // the vertex covariance), pointing away from the elbow. The bind pose angles
-  // the forearm forward, so the X axis alone leaves the cannon rolled and skewed.
   double cov[3][3] = {};
   for (const PortDread::ReskinMesh* rm : cannon) {
     for (uint32_t v = 0; v < rm->vertex_count; ++v) {
@@ -375,8 +362,6 @@ bool FitCannon(const PortDread::ReskinResult& body, const float muzzle[3], float
       back = std::min(back, along(&rm->pos[size_t(v) * 3]));
     }
   }
-  // The muzzle is the centre of the barrel's end: the mean of the vertices
-  // within 2 cm of the far end.
   double sum[3] = {0, 0, 0};
   size_t count = 0;
   for (const PortDread::ReskinMesh* rm : cannon) {
@@ -399,10 +384,12 @@ bool FitCannon(const PortDread::ReskinResult& body, const float muzzle[3], float
     return fail();
   }
   scale = float(length / reach);
-  // Rotate the barrel onto +Y (the gun's forward). The bind pose holds the arm
-  // palm down, which puts the glow strips on the cannon's top and bottom; Dread
-  // and Prime hold it thumb up, glow on the sides. So the body's up, made square
-  // to the barrel, goes to +X (the back of the hand faces out), and Z = X x Y.
+  for (int a = 0; a < 3; ++a) {
+    cut.tip[a] = tip[a];
+    cut.axis[a] = float(axis[a]);
+    cut.elbow[a] = head[a];
+  }
+  cut.scale = scale;
   double up[3] = {-axis[2] * axis[0], -axis[2] * axis[1], 1.0 - axis[2] * axis[2]};
   const double upLen = std::sqrt(up[0] * up[0] + up[1] * up[1] + up[2] * up[2]);
   if (upLen <= 1e-6) {
@@ -419,10 +406,6 @@ bool FitCannon(const PortDread::ReskinResult& body, const float muzzle[3], float
     o[1] = float(x * axis[0] + y * axis[1] + z * axis[2]);
     o[2] = -float(x * side[0] + y * side[1] + z * side[2]);
   };
-  // The cannon shell is open at the elbow end, which faces the first-person
-  // camera; retail closes it with the upper arm (kSuitArms). Add the body's arm
-  // skin (triangles weighted at least half to R_shoulder's subtree), compacted
-  // to the vertices those triangles use.
   const int shoulder = body.skeleton.Find("R_shoulder");
   if (shoulder < 0) {
     return Fail(error, "cannon: no R_shoulder");
@@ -541,8 +524,6 @@ bool FirstTextureOfSets(const std::vector<uint8_t>& m, std::vector<uint32_t>& ou
     if (o + size > m.size() || size < 8) {
       return Fail(error, "material set past the end");
     }
-    // u32 textures, ids; u32 materials, end offsets; then the materials: u32 flags, u32 count,
-    // texture indices.
     const size_t ntex = Be32(m, o);
     const size_t at = o + 4 + 4 * ntex;
     if (at + 4 > o + size) {
@@ -612,7 +593,6 @@ bool FitBall(const PortDread::Bcmdl& source, const std::vector<uint8_t>& retailC
     triangles.assign(shell->indices.begin() + sub.first_index,
                      shell->indices.begin() + sub.first_index + sub.index_count);
   }
-  // Rigid bone-local shells need their bind rotation applied to normals/tangents too.
   for (const auto& sub : shell->submeshes) {
     if (sub.skin_type != shell->submeshes.front().skin_type ||
         sub.joint_map != shell->submeshes.front().joint_map)
@@ -673,7 +653,6 @@ bool FitBall(const PortDread::Bcmdl& source, const std::vector<uint8_t>& retailC
   }
   if (!(sourceSize > 0)) return Fail(error, "ball fit: degenerate shell");
   out.scale = targetSize / sourceSize;
-  // Dread Y-up to Prime Z-up, same proper rotation as the converter's default.
   auto rotate = [](float* p) { const float x = p[0], y = p[1]; p[0] = -x; p[1] = p[2]; p[2] = y; };
   for (size_t v = 0; v < mesh.pos.size(); v += 3) {
     for (int a = 0; a < 3; ++a) mesh.pos[v + a] = (mesh.pos[v + a] - (lo[a] + hi[a]) * 0.5f) * out.scale;
@@ -685,6 +664,107 @@ bool FitBall(const PortDread::Bcmdl& source, const std::vector<uint8_t>& retailC
   mesh.weights.assign(mesh.vertex_count, {{joint, 1.f}});
   out.meshes.push_back(std::move(mesh));
   return true;
+}
+
+void FixCine50Skin(PortDread::ReskinResult& reskin, const std::function<void(const std::string&)>& log) {
+  const PortDread::PrimeSkeleton& skel = reskin.skeleton;
+  std::vector<DreadSkinFix::SkinJoint> joints;
+  for (const PortDread::PrimeJoint& j : skel.joints) {
+    DreadSkinFix::SkinJoint sj;
+    sj.id = j.id;
+    sj.name = j.name;
+    for (int a = 0; a < 3; ++a) {
+      sj.pos[a] = j.head[a];
+    }
+    joints.push_back(sj);
+  }
+  std::vector<std::array<float, 3>> pos;
+  std::vector<std::array<uint32_t, 3>> tris;
+  std::vector<DreadSkinFix::VertexWeights> weights;
+  for (const PortDread::ReskinMesh& rm : reskin.meshes) {
+    const uint32_t base = uint32_t(pos.size());
+    for (uint32_t v = 0; v < rm.vertex_count; ++v) {
+      pos.push_back({rm.pos[size_t(v) * 3], rm.pos[size_t(v) * 3 + 1], rm.pos[size_t(v) * 3 + 2]});
+      weights.push_back(rm.weights[v]);
+    }
+    for (const PortDread::ReskinSubmesh& sm : rm.submeshes) {
+      for (size_t i = 0; i + 2 < sm.indices.size(); i += 3) {
+        tris.push_back({base + sm.indices[i], base + sm.indices[i + 1], base + sm.indices[i + 2]});
+      }
+    }
+  }
+  DreadSkinFix::Report report;
+  std::string why;
+  if (!DreadSkinFix::FixDreadSkin(pos, tris, joints, weights, &report, &why)) {
+    log("skin fix: failed (" + why + "), the re-skin's weights kept");
+    return;
+  }
+  DreadSkinFix::CleanWeights(weights);
+  char line[320];
+  std::snprintf(line, sizeof(line), "skin fix: %zu vertices, %zu triangles; mitten %s, %zu changed (fingers %zu/%zu/%zu)",
+                pos.size(), tris.size(), report.mittenMethod.c_str(), report.mittenChanged, report.fingerPieces[0],
+                report.fingerPieces[1], report.fingerPieces[2]);
+  log(line);
+  for (const DreadSkinFix::SeamResult& seam : report.seams) {
+    std::snprintf(line, sizeof(line), "skin fix: seam %s/%s: %zu on it, %zu smoothed, %zu changed", seam.a.c_str(),
+                  seam.b.c_str(), seam.seam, seam.band, seam.changed);
+    log(line);
+  }
+  const int neck = skel.Find("Neck_1");
+  const int visor = skel.Find("Visor_LCTR");
+  size_t shell = 0;
+  if (neck >= 0 && visor >= 0) {
+    const uint32_t neckId = skel.joints[size_t(neck)].id;
+    std::set<uint32_t> head;
+    head.insert(neckId);
+    for (bool grew = true; grew;) {
+      grew = false;
+      for (const PortDread::PrimeJoint& j : skel.joints) {
+        if (head.count(j.parent) != 0 && head.insert(j.id).second) {
+          grew = true;
+        }
+      }
+    }
+    const float* eye = skel.joints[size_t(visor)].head;
+    for (size_t v = 0; v < pos.size(); ++v) {
+      float headWeight = 0.f;
+      for (const auto& w : weights[v]) {
+        if (head.count(w.first) != 0) {
+          headWeight += w.second;
+        }
+      }
+      const float dx = pos[v][0] - eye[0], dy = pos[v][1] - eye[1], dz = pos[v][2] - eye[2];
+      if (headWeight < 0.2f && dx * dx + dy * dy + dz * dz < 0.115f * 0.115f) {
+        weights[v].assign(1, {neckId, 1.f});
+        ++shell;
+      }
+    }
+  }
+  std::snprintf(line, sizeof(line), "skin fix: helmet shell onto Neck_1: %zu vertices%s", shell,
+                neck >= 0 && visor >= 0 ? "" : " (no Neck_1 or Visor_LCTR)");
+  log(line);
+  size_t v = 0;
+  for (PortDread::ReskinMesh& rm : reskin.meshes) {
+    for (uint32_t i = 0; i < rm.vertex_count; ++i, ++v) {
+      DreadSkinFix::VertexWeights ws = std::move(weights[v]);
+      if (ws.size() > PortDread::kReskinMaxWeights) {
+        std::stable_sort(ws.begin(), ws.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+        ws.resize(PortDread::kReskinMaxWeights);
+      }
+      float total = 0.f;
+      for (const auto& w : ws) {
+        total += w.second;
+      }
+      if (ws.empty() || total <= 0.f) {
+        continue;
+      }
+      for (auto& w : ws) {
+        w.second /= total;
+      }
+      std::sort(ws.begin(), ws.end());
+      rm.weights[i] = std::move(ws);
+    }
+  }
 }
 
 bool Import(const Io& io, Result& result, std::string& error) {
@@ -714,13 +794,6 @@ bool Import(const Io& io, Result& result, std::string& error) {
     out.assign(pkgData.begin() + e->start, pkgData.begin() + e->end);
     return true;
   };
-  // The shoulder pads in Dread's idle pose (#221). Dread animates its *ShoulderPad* joints
-  // (children of the chest) in every animation; Prime has no such joint, so the pads ride the
-  // chest rigidly and the T-pose bind leaves them ~6 cm high and flared out. Their local
-  // transforms at the first frame of Dread's own idle animation (relaxalt01_loop) go in
-  // instead, for both sides. relaxfront's right pad is posed for an arm raised to aim, which
-  // turns its disc forward on Prime's lowered cannon arm (#226). Joints the animation lacks
-  // keep the bind.
   auto padPose = [&](const PortDread::Bcmdl& model) {
     std::vector<PortDread::BcmdlJoint> pose;
     for (const char* side : {"L01_", "R01_"}) {
@@ -749,8 +822,6 @@ bool Import(const Io& io, Result& result, std::string& error) {
     return pose;
   };
 
-  // Suit materials, one per BSMAT path; null where the BSMAT does not build (not mp_samuspbr,
-  // a texture missing): its meshes are left out.
   std::map<std::string, std::unique_ptr<PortDread::SuitMaterial>> materials;
   auto readSuit = [&](const std::string& bsmatPath, PortDread::Bsmat& bsmat, PortDread::Bctex tex[3],
                       std::string& why) {
@@ -799,9 +870,47 @@ bool Import(const Io& io, Result& result, std::string& error) {
     }
     return (materials[bsmatPath] = std::move(built)).get();
   };
-  // One copy of a material per beam, under "<path>#beam<N>": the glow takes the beam's colour, all
-  // normalised by one strength so only the ICAN texture differs between the copies. Empty when
-  // the material does not build or does not glow.
+  auto bodyCannonMaterial = [&](const std::string& bsmatPath) -> const PortDread::SuitMaterial* {
+    const std::string key = bsmatPath + "#bodyglow";
+    auto found = materials.find(key);
+    if (found != materials.end()) {
+      return found->second ? found->second.get() : material(bsmatPath);
+    }
+    static constexpr float kGlow[3] = {0.f, 1.f, 0.f};
+    constexpr double kPeak = 4.0;
+    std::unique_ptr<PortDread::SuitMaterial> built;
+    std::string why;
+    PortDread::Bsmat bsmat;
+    PortDread::Bctex tex[3];
+    if (readSuit(bsmatPath, bsmat, tex, why)) {
+      double c[3];
+      PortDread::SuitEmissive(bsmat, kGlow, c);
+      double strength = std::max({c[0], c[1], c[2]});
+      if (strength > 0.0) {
+        const double scale = strength > kPeak ? kPeak / strength : 1.0;
+        strength *= scale;
+        const float tint[3] = {float(kGlow[0] * scale), float(kGlow[1] * scale), float(kGlow[2] * scale)};
+        PortDread::SuitOptions options;
+        options.emissiveColor = tint;
+        options.strength = strength;
+        options.icanKey = "#bodyglow";
+        built = std::make_unique<PortDread::SuitMaterial>();
+        if (!PortDread::BuildSuitMaterial(bsmat, tex[0], tex[1], tex[2], *built, &why, options)) {
+          built.reset();
+        }
+      } else {
+        why = "it does not glow";
+      }
+    }
+    if (!built) {
+      log("dread: body cannon glow of " + bsmatPath + " left out: " + why);
+    } else {
+      log("dread: body cannon glow on " + bsmatPath);
+    }
+    const PortDread::SuitMaterial* out = built.get();
+    materials[key] = std::move(built);
+    return out != nullptr ? out : material(bsmatPath);
+  };
   auto beamMaterials = [&](const std::string& bsmatPath, const float (*tints)[3]) {
     std::vector<const PortDread::SuitMaterial*> out;
     auto key = [&](uint32_t b) { return "#beam" + std::to_string(b); };
@@ -814,9 +923,6 @@ bool Import(const Io& io, Result& result, std::string& error) {
     PortDread::Bsmat bsmat;
     PortDread::Bctex tex[3];
     std::string why;
-    // The beam textures average to pale colours (Ice is nearly white), and a bright pale light
-    // tone-maps to white. Taking out the grey (the smallest channel) keeps each colour's hue at full
-    // saturation, so the lights stay coloured however bright they are.
     float pure[kBeams][3];
     for (uint32_t b = 0; b < kBeams; ++b) {
       const float lo = std::min({tints[b][0], tints[b][1], tints[b][2]});
@@ -835,8 +941,6 @@ bool Import(const Io& io, Result& result, std::string& error) {
     if (ok && !(strength > 0.0)) {
       ok = false, why = "it does not glow";
     }
-    // The cannon lights' own strength (11) blows the bloom out over the cannon; a peak of 4 still
-    // reads as a bright light.
     constexpr double kBeamGlowPeak = 4.0;
     const double scale = strength > kBeamGlowPeak ? kBeamGlowPeak / strength : 1.0;
     strength *= scale;
@@ -881,7 +985,6 @@ bool Import(const Io& io, Result& result, std::string& error) {
   };
   cio.write = [&](const std::string& name, const std::vector<uint8_t>& data) {
     pending[name] = data;
-    // A CMDL does not name itself, so the alias is the same bytes.
     if (name == Hex8(kPhazonCutsceneBody) + ".CMDL") {
       const std::string alias = Hex8(kPhazonCutsceneAlias) + ".CMDL";
       pending[alias] = data;
@@ -895,8 +998,6 @@ bool Import(const Io& io, Result& result, std::string& error) {
       log("dread: " + line);
     }
   };
-  // Which suit each converted BCLR belongs to, for the suit colours (dread-suits.txt): the
-  // suit whose model converts it first. -1 while converting nothing of a suit's.
   int convertingSuit = -1;
   std::map<uint32_t, int> suitColours;
   cio.textureId = [&](const PortRemastered::ModelUuid& src, uint32_t id) {
@@ -917,7 +1018,7 @@ bool Import(const Io& io, Result& result, std::string& error) {
   std::map<uint32_t, std::vector<uint8_t>> cinfData;
   const size_t bodyTotal = std::size(kTargets);
   const size_t total = bodyTotal + std::size(kCannonTargets) + std::size(kBallTargets);
-  std::map<std::string, PortDread::ReskinResult> cutsceneBodies;  // by suit, for the cannons
+  std::map<std::string, PortDread::ReskinResult> cutsceneBodies;
   for (size_t ti = 0; ti < bodyTotal; ++ti) {
     const Target& t = kTargets[ti];
     if (io.progress) {
@@ -932,7 +1033,6 @@ bool Import(const Io& io, Result& result, std::string& error) {
       log("dread: " + label + " failed: " + why);
       ++result.failed;
     };
-    // The Dread model, parsed once per suit.
     auto model = models.find(t.suit);
     if (model == models.end()) {
       const std::string path = std::string("actors/characters/samus/models/") + t.suit + ".bcmdl";
@@ -987,7 +1087,9 @@ bool Import(const Io& io, Result& result, std::string& error) {
       failTarget("re-skin: " + why);
       continue;
     }
-    // The mesh keeps Dread's proportions; the skeleton it is bound to ships as its own CINF.
+    if (std::strcmp(t.skeleton, "cine50") == 0) {
+      FixCine50Skin(reskin, [&](const std::string& line) { log("dread: " + label + ": " + line); });
+    }
     const uint32_t dreadCinf = DreadCinf(t.cmdl);
     std::vector<uint8_t> patchedCinf;
     if (dreadCinf == 0 || (io.retailId && io.retailId(dreadCinf))) {
@@ -1004,7 +1106,9 @@ bool Import(const Io& io, Result& result, std::string& error) {
     }
     std::vector<const PortDread::SuitMaterial*> meshMats;
     for (const PortDread::ReskinMesh& rm : reskin.meshes) {
-      meshMats.push_back(rm.bsmat_path.empty() ? nullptr : material(rm.bsmat_path));
+      meshMats.push_back(rm.bsmat_path.empty()                               ? nullptr
+                         : rm.bsmat_path.find("cannon") != std::string::npos ? bodyCannonMaterial(rm.bsmat_path)
+                                                                             : material(rm.bsmat_path));
       if (meshMats.back() == nullptr) {
         log("dread: " + label + ": mesh " + rm.name + " left out (no suit material)");
       }
@@ -1044,7 +1148,6 @@ bool Import(const Io& io, Result& result, std::string& error) {
         std::to_string(built.materials.size()) + " materials, CINF " + Hex8(dreadCinf) + " (" +
         std::to_string(reskin.skeleton_mapped) + " joints from Dread)");
 
-    // Where the Dread cannon's tip sits against the gun locators, carried at Prime's offsets (step 12).
     if (!result.measured && std::strcmp(t.skeleton, "cine50") == 0) {
       const int gun = reskin.skeleton.Find("GUN_LCTR");
       const int charge = reskin.skeleton.Find("Charge_LCTR");
@@ -1095,8 +1198,6 @@ bool Import(const Io& io, Result& result, std::string& error) {
     return false;
   }
 
-  // The first-person cannons, one material set per beam like the gun model's: each beam's colour
-  // is read from that set of the gun model, and only the cannon's glow takes it.
   float tints[kBeams][3];
   float muzzle[3];
   float gunBack = 0.f;
@@ -1125,13 +1226,14 @@ bool Import(const Io& io, Result& result, std::string& error) {
       return Fail(&error, "cannon: gun CINF " + Hex8(kGunCinf) + " has no LBEAM " + error);
     }
     std::copy_n(skeleton.joints[size_t(skeleton.Find("LBEAM"))].head, 3, muzzle);
-    // CMDL header: magic, version, flags, then the bounds (min xyz, max xyz), big-endian.
     if (gun.size() < 0x24) {
       return Fail(&error, "cannon: gun CMDL " + Hex8(kGunModel) + " is truncated");
     }
     const uint32_t bits = uint32_t(gun[0x10]) << 24 | uint32_t(gun[0x11]) << 16 | uint32_t(gun[0x12]) << 8 | gun[0x13];
     std::memcpy(&gunBack, &bits, sizeof(gunBack));
   }
+  std::string cannonFits =
+      "# <suit> tip, axis, scale, elbow: each first-person cannon's cut from its cutscene body (port_dread_samus_mod.h)\n";
   for (const CannonTarget& t : kCannonTargets) {
     if (io.progress) io.progress(result.converted, total);
     if (cancelled()) return Fail(&error, "cancelled");
@@ -1146,7 +1248,8 @@ bool Import(const Io& io, Result& result, std::string& error) {
     const auto body = cutsceneBodies.find(t.suit);
     PortDread::ReskinResult fit;
     float scale = 0.f;
-    if (body == cutsceneBodies.end() || !FitCannon(body->second, muzzle, gunBack, fit, scale, &error))
+    PortDreadSamus::CannonFit cut;
+    if (body == cutsceneBodies.end() || !FitCannon(body->second, muzzle, gunBack, fit, scale, cut, &error))
       return Fail(&error, label + ": " + (error.empty() ? "no cutscene body" : error));
     std::vector<const PortDread::SuitMaterial*> mats;
     PortRemastered::ConvertOptions opt;
@@ -1189,10 +1292,12 @@ bool Import(const Io& io, Result& result, std::string& error) {
                   label.c_str(), Hex8(id).c_str(), built.meshes.size(), scale, built.boundsMin[0], built.boundsMin[1],
                   built.boundsMin[2], built.boundsMax[0], built.boundsMax[1], built.boundsMax[2]);
     log(line);
+    std::snprintf(line, sizeof(line), "%d tip %.6f %.6f %.6f axis %.6f %.6f %.6f scale %.6f elbow %.6f %.6f %.6f\n",
+                  t.primeSuit, cut.tip[0], cut.tip[1], cut.tip[2], cut.axis[0], cut.axis[1], cut.axis[2], cut.scale,
+                  cut.elbow[0], cut.elbow[1], cut.elbow[2]);
+    cannonFits += line;
+    log(std::string("dread: cannon fit ") + std::string(line, std::strlen(line) - 1));
   }
-  // Keep Prime's ANCS and animations intact, changing only character 0's model and skin.
-  // All resources are buffered until every target succeeds; the installer additionally
-  // publishes the staging directory atomically, so failed writes cannot replace a mod.
   for (const auto& t : kBallTargets) {
     if (io.progress) io.progress(result.converted, total);
     if (cancelled()) return Fail(&error, "cancelled");
@@ -1278,6 +1383,7 @@ bool Import(const Io& io, Result& result, std::string& error) {
       manifest += std::to_string(suit) + " " + Hex8(id) + "\n";
     }
     pending[PortDreadSamus::kSuitColoursName] = std::vector<uint8_t>(manifest.begin(), manifest.end());
+    pending[PortDreadSamus::kCannonFitName] = std::vector<uint8_t>(cannonFits.begin(), cannonFits.end());
   }
   for (const auto& [name, bytes] : pending) {
     if (cancelled()) return Fail(&error, "cancelled; discard staging");
@@ -1289,4 +1395,4 @@ bool Import(const Io& io, Result& result, std::string& error) {
   return true;
 }
 
-}  // namespace PortDreadSamus
+}

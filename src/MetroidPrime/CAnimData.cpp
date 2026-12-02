@@ -41,8 +41,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-// The model's positions stay big-endian on PC (the skinning loads swap them), so the
-// fallback AABB swaps each one. Points past the array's size are skipped.
 static void PortAccumulateModelBounds(CAABox& aabb, const CSkinnedModel* model) {
   const float* pos = model->GetModel()->GetPositions();
   const uint bytes = model->GetModel()->GetCubeModel()->GetModelInstance().GetVertexSize();
@@ -54,7 +52,6 @@ static void PortAccumulateModelBounds(CAABox& aabb, const CSkinnedModel* model) 
   }
 }
 
-// Previous tick's pose for smoothing (see PortNotePoseBuild at the end).
 struct CAnimData::SPortPoseHistory {
   struct Bone {
     float rot[4];
@@ -80,9 +77,6 @@ static int skPOICacheReferenceCount;
 static CInt32POINode* sInt32TransientCacheData;
 
 #ifdef TARGET_PC
-// The skeleton a character is posed on. A Dread Samus body (port_dread_samus_mod.h) is skinned on its
-// own Dread-proportioned CINF, so it is posed on that one; its animations still sample against the
-// retail CINF (layoutData) and RecalcPoseBuilder carries their translations across.
 static const TLockedToken< CCharLayoutInfo >& PortPoseLayout(const CCharacterInfo& charInfo,
                                                              const TLockedToken< CCharLayoutInfo >& layoutData,
                                                              const TLockedToken< CSkinnedModel >& modelData) {
@@ -90,9 +84,6 @@ static const TLockedToken< CCharLayoutInfo >& PortPoseLayout(const CCharacterInf
   if (cinf == 0) {
     return layoutData;
   }
-  // The import patches each Dread skeleton from the retail one, so they hold the same segments. A
-  // body paired with another CINF (another mod, another ANCS reusing it) would index segments the
-  // posed skeleton lacks: keep the retail pose then.
   const CCharLayoutInfo& anim = **layoutData;
   const CCharLayoutInfo& pose = **modelData->GetLayoutInfo();
   const CSegIdList& segs = anim.GetBodyPartSegIds();
@@ -117,16 +108,9 @@ static const TLockedToken< CCharLayoutInfo >& PortPoseLayout(const CCharacterInf
   return modelData->GetLayoutInfo();
 }
 
-// Rest-pose correction for a retargeted pose, per segment (indexed by CSegId value): the rotation
-// that turns the posed skeleton's rest bone onto the animations' (toward the child with the longest
-// retail offset). The animations were authored on the retail rest pose, so without it a limb that
-// rests 10 degrees apart (Dread's thighs) stays 10 degrees apart in every pose: splayed legs.
-// Bones turned further than 35 degrees are not aimed limbs but joints placed elsewhere
-// (Dread's hips and shoulder pads sit at other angles from the pelvis and collar); they keep the
-// posed skeleton's placement. Leaves, locators and degenerate bones get no correction.
 static void PortRestCorrections(const CCharLayoutInfo& anim, const CCharLayoutInfo& pose,
                                 CQuaternion (&out)[256]) {
-  static const float minCos = 0.81915f; // cos(35 degrees)
+  static const float minCos = 0.81915f;
   const CSegIdList& segs = pose.GetBodyPartSegIds();
   const int count = segs.size();
   for (int i = 0; i < 256; ++i) {
@@ -633,7 +617,7 @@ void CAnimData::PortSetAnimationBlended(const CAnimPlaybackParms& parms, float b
   SetAnimation(parms, true);
   const rstl::ncrc_ptr< CAnimTreeNode > newTree = x1f8_animRoot;
   if (oldRoot.GetPtr() == nullptr || newTree.GetPtr() == oldRoot.GetPtr())
-    return; // nothing to blend from, or SetAnimation kept the current clip
+    return;
   x1f8_animRoot = x1fc_transMgr->GetTransitionTree(oldRoot, newTree);
   if (x1f8_animRoot.GetPtr() == newTree.GetPtr() && blendSeconds > 0.f) {
     const CCharAnimTime dur(blendSeconds);
@@ -752,12 +736,6 @@ void CAnimData::RecalcPoseBuilder(const CCharAnimTime* time) const {
   AddAdditiveSegData(*segIdList, statementSet);
 
 #ifdef TARGET_PC
-  // Posed on another skeleton than the animations' (PortPoseLayout; both CINFs have identity bind
-  // rotations). Each rotation q becomes C(parent)^-1 * q * C(seg) (PortRestCorrections), so a
-  // posed bone's world orientation is the animation's times its rest correction. A translation
-  // keeps its move away from the retail bind offset, carried into the corrected parent frame and
-  // applied to the posed skeleton's own offset, so its bone lengths stay. Segment 3 is never
-  // inserted, so it gets no correction.
   const CCharLayoutInfo& animLayout = **xcc_layoutData;
   const CCharLayoutInfo& poseLayout = **poseBuilder.CharLayoutInfo();
   const bool retarget = &poseLayout != &animLayout;
@@ -1431,12 +1409,6 @@ int CAnimData::GetEventResourceIdForAnimResourceId(int id) const {
 }
 
 #ifdef TARGET_PC
-// Port: pose smoothing (docs/FRAME_INTERPOLATION.md, phase 3). The pose built
-// on the previous tick is kept per bone as a quaternion, a uniform scale and an
-// offset; presented frames between ticks skin a per-bone blend of it and the
-// current pose. Only drawing reads the blend: the tree, events, particles,
-// locators and GetPose() stay on the tick, and bone tracking and IK are already
-// part of both poses. SPortPoseHistory is defined at the top of the file.
 namespace {
 void PortDecompose(const CMatrix3f& m, CQuaternion& rot, float& scale) {
   scale = m.GetColumn(kDX).Magnitude();
@@ -1446,19 +1418,15 @@ void PortDecompose(const CMatrix3f& m, CQuaternion& rot, float& scale) {
   rot = CQuaternion::FromMatrixRows(m.GetRow(kDX) * inv, m.GetRow(kDY) * inv, m.GetRow(kDZ) * inv)
             .BuildNormalized();
 }
-} // namespace
+}
 
 void CAnimData::PortNotePoseBuild() {
   const uint gen = CActor::PortTickGeneration();
   const uint builtGen = xPortPoseGeneration;
   xPortPoseGeneration = gen;
-  // Rebuilt within one tick (bone tracking, IK, a sim-side BuildPose before
-  // the advance): the pose from the previous tick is still the one kept.
   if (builtGen == gen)
     return;
   SPortPoseHistory* hist = xPortPoseHistory;
-  // A pose older than the last tick (off screen, paused, several ticks in one
-  // frame) is not the previous pose: the next frames snap.
   if (!PortDebug::PoseInterpolation() || builtGen == 0 || builtGen + 1 != gen) {
     if (hist != nullptr)
       hist->prevGeneration = 0;
@@ -1491,9 +1459,15 @@ void CAnimData::PortNotePoseBuild() {
   hist->prevGeneration = builtGen;
 }
 
+namespace {
+const CAnimData* sPortPresentBuilt = nullptr;
+}
+
+void CAnimData::PortSetPresentBuilt(const CAnimData* data) { sPortPresentBuilt = data; }
+
 const CPoseAsTransforms& CAnimData::PortPresentedPose() const {
   SPortPoseHistory* hist = xPortPoseHistory;
-  if (hist == nullptr || hist->prevGeneration == 0 ||
+  if (this == sPortPresentBuilt || hist == nullptr || hist->prevGeneration == 0 ||
       hist->prevGeneration + 1 != xPortPoseGeneration ||
       xPortPoseGeneration != CActor::PortTickGeneration() || !PortDebug::PoseInterpolation())
     return x224_pose;
@@ -1520,11 +1494,8 @@ const CPoseAsTransforms& CAnimData::PortPresentedPose() const {
     }
     const CVector3f prevOffset(prev.offset[0], prev.offset[1], prev.offset[2]);
     const CVector3f& curOffset = x224_pose.GetOffset(id);
-    // Same cut rule as the actor transforms: a bone that turned more than
-    // 45 degrees or moved more than 4 units in one tick is a new animation.
     if (dot < 0.9238795f || (curOffset - prevOffset).MagSquared() > 16.f)
       return x224_pose;
-    // Normalised lerp: the angles here are small, so it matches a slerp.
     const CQuaternion rot =
         CQuaternion(from.GetScalar() + (cur.GetScalar() - from.GetScalar()) * t,
                     from.GetVector() + (cur.GetVector() - from.GetVector()) * t)

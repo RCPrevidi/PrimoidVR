@@ -38,6 +38,7 @@ void WriteRaw(const char* data, size_t size);
 #endif
 // The log's path, empty without a user folder.
 std::string Path();
+const std::string& BaseName();
 // Android: the shared copy's path (Documents/MetroidPrime), empty elsewhere or
 // when the data folder was moved to shared storage. Opening it can still fail
 // (Android 9-10 without the storage permission); the log's first lines say so.

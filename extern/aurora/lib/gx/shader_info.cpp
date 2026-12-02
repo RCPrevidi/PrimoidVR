@@ -17,11 +17,6 @@ bool is_alpha_bump_channel(GXChannelID id) { return id == GX_ALPHA_BUMP || id ==
 Vec4<float> texture_size_bias(const gfx::TextureBind& tex) {
   auto width = static_cast<float>(tex.texObj.width());
   auto height = static_cast<float>(tex.texObj.height());
-  // No viewport-scale bias, which Aurora adds for arbitrary-mip textures to keep the
-  // console's mip choice: on the game's own textures it sampled the wrong mip at
-  // non-integer EFB scales, and on a replacement it reads the console's mip of a texture
-  // up to 32 times larger (a 1024 map over a 32 stub: 4 mips too fine), which shimmers
-  // and cost the phone a third of its frame rate. The GPU's own LOD fits both.
   return {width, height, tex.texObj.lod_bias(), 0.0f};
 }
 
@@ -212,18 +207,17 @@ u32 line_texcoord_mask() noexcept {
   }
   return mask;
 }
-} // namespace
+}
 
 ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
   ZoneScoped;
 
   ShaderInfo info{
-      // render/logical viewport size, proj
       .uniformSize = 8 + 8 + 64,
   };
 
   if (config.lineMode != 0) {
-    info.uniformSize += 4 + 4 + 4 + 4; // line_width, line_aspect_y, line_tex_offset, line_texcoord_mask
+    info.uniformSize += 4 + 4 + 4 + 4;
     info.lineMode = config.lineMode;
   }
 
@@ -236,33 +230,27 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
     }
   }
 
-  // 10 position matrices, 10 texture matrices, 10 normal matrices.
   info.uniformSize += sizeof(Mat3x4<float>) * 30;
 
   for (int i = 0; i < config.tevStageCount; ++i) {
     const auto& stage = config.tevStages[i];
-    // Color pass
     color_arg_reg_info(stage.colorPass.a, stage, info);
     color_arg_reg_info(stage.colorPass.b, stage, info);
     color_arg_reg_info(stage.colorPass.c, stage, info);
     color_arg_reg_info(stage.colorPass.d, stage, info);
     info.writesTevReg.set(stage.colorOp.outReg);
 
-    // Alpha pass
     alpha_arg_reg_info(stage.alphaPass.a, stage, info);
     alpha_arg_reg_info(stage.alphaPass.b, stage, info);
     alpha_arg_reg_info(stage.alphaPass.c, stage, info);
     alpha_arg_reg_info(stage.alphaPass.d, stage, info);
     if (!info.writesTevReg.test(stage.alphaOp.outReg)) {
-      // If we're writing alpha to a register that's not been
-      // written to in the shader, load from uniform buffer
       info.loadsTevReg.set(stage.alphaOp.outReg);
       info.writesTevReg.set(stage.alphaOp.outReg);
     }
   }
   for (int i = 0; i < config.tevStageCount; ++i) {
     const auto& stage = config.tevStages[i];
-    // Skip if not enabled
     if (stage.indTexStage >= config.numIndStages) {
       continue;
     }
@@ -284,7 +272,6 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
     info.sampledTextures.set(indStage.texMapId);
     info.sampledTexCoords.set(indStage.texCoordId);
     info.sampledIndTextures.set(indStage.texMapId);
-    // Track which indirect matrix is used
     if (stage.indTexMtxId >= GX_ITM_0 && stage.indTexMtxId <= GX_ITM_2) {
       info.usedIndTexMtxs.set(stage.indTexMtxId - GX_ITM_0);
     } else if (stage.indTexMtxId >= GX_ITM_S0 && stage.indTexMtxId <= GX_ITM_S2) {
@@ -294,7 +281,6 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
     }
   }
 
-  // Emboss bump needs its source texcoord generated and a light enabled
   for (int i = 0; i < info.sampledTexCoords.size(); ++i) {
     if (!info.sampledTexCoords.test(i)) {
       continue;
@@ -306,8 +292,6 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
     }
   }
 
-  // Texgens can consume a color channel even when TEV never reads it directly.
-  // Include these channels before calculating lighting and uniform requirements.
   for (int i = 0; i < info.sampledTexCoords.size(); ++i) {
     if (!info.sampledTexCoords.test(i)) {
       continue;
@@ -334,7 +318,6 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
     }
   }
   if (info.lightingEnabled) {
-    // Lights + light state for all channels
     info.uniformSize += 16 + sizeof(Light) * GX::MaxLights;
   }
   for (int i = 0; i < info.sampledColorChannels.size(); ++i) {
@@ -369,18 +352,15 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
   if (config.pbr) {
     info.usesPbr = true;
     info.usesLightmap = config.pbrLightmapAttr != GX_VA_NULL;
-    // The probe, 7 single + ambient 6 + volume 6 + tone 3 + backlight 3 + light skip + light scale, then the
-    // linear light colours, then 3 HDR rows per light, then shield 8, the lightmap 4, the room lights and the model
-    // modulation (diffuse, incandescence, coverage)
-    info.uniformSize += sizeof(Mat3x4<float>) + sizeof(Vec4<float>) * (27 + GX::MaxLights * 4 + 8 + 4 + 1 + 3);
+    info.uniformSize += sizeof(Mat3x4<float>) + sizeof(Vec4<float>) * (27 + GX::MaxLights + 8 + 4 + 1 + 3) +
+                        sizeof(g_gxState.pbrLightHdr);
     if (config.pbrThermal) {
       info.usesPbrThermal = true;
       info.uniformSize += sizeof(Vec4<float>);
     }
   } else if (config.sceneHdr) {
-    // The TEV inverse tone curve and actual-blend compatibility flag (PBR reads pbr_tone).
     info.usesHdrTone = true;
-    info.uniformSize += sizeof(Vec4<float>) * 4; // three tone rows, then hdr_tev_blend
+    info.uniformSize += sizeof(Vec4<float>) * 4;
   }
   if (config.hudSample >= 2) {
     info.usesHudDyin = true;
@@ -391,9 +371,6 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
     info.uniformSize += sizeof(Vec4<float>);
   }
   if (config.shell != 0) {
-    // CCH0..CCH4, (time, depth shift, TCH0 sRGB, 0), (1 / target size), then the tone curve
-    // (pbrTone); the colour pass samples TCH0
-    // and TCH1 on maps 0 and 1 and the scene copy on map 2 (bound by build_bind_groups).
     info.usesShell = true;
     info.uniformSize += sizeof(g_gxState.shellUniform) + sizeof(g_gxState.pbrTone);
     if (config.shell == 2) {
@@ -411,7 +388,6 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
   }
   if (config.volFog != VolFogNone) {
     info.usesVolFog = true;
-    // near, range, exposure; the tone curve
     info.uniformSize += sizeof(Vec4<float>) * 4;
   }
   info.uniformSize += MaxTexCoord * sizeof(Vec4<float>);
@@ -423,7 +399,6 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
     info.usesShadow = true;
     info.shadowReceive = shadow_receives(config);
     info.actorDecal = info.shadowReceive && config.actorDecal != 0;
-    // The caster and receiver matrices, the sun's direction and colour (GXState::shadowUniform)
     info.uniformSize += sizeof(g_gxState.shadowUniform);
   }
   if (config.alphaCompare.ref0 == AlphaRefUniform || config.alphaCompare.ref1 == AlphaRefUniform) {
@@ -441,12 +416,6 @@ ShaderInfo build_shader_info(const ShaderConfig& config) noexcept {
   return info;
 }
 
-// The pipeline cache keys the whole config, so state the shader never reads split it
-// (tools/pipeline_key_audit.cpp finds such fields). The game leaves lighting set on a channel no
-// stage reads, a texgen no stage samples, and a stage's channel when it reads no rasterized colour.
-// Those reset here, as does a texgen's matrix (the shader reads it from texcoord_scale[i].z). Not
-// channel 1 of a PBR draw, nor stage 0's channel: pbr_func tells its projected-shadow stage by them
-// whatever the stage reads.
 void pipeline_unused_inputs(ShaderConfig& config) noexcept {
   const auto info = build_shader_info(config);
   for (int i = 0; i < info.sampledColorChannels.size(); ++i) {
@@ -460,7 +429,6 @@ void pipeline_unused_inputs(ShaderConfig& config) noexcept {
     if (!info.sampledTexCoords.test(i)) {
       config.tcgs[i] = {};
     }
-    // The texgen matrix comes from the uniform (texcoord_scale[i].z).
     config.tcgs[i].mtx = GX_IDENTITY;
   }
   const auto rasC = [](GXTevColorArg arg) { return arg == GX_CC_RASC || arg == GX_CC_RASA; };
@@ -484,12 +452,12 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info, uint32_t* clip
   buf.append<f32>(g_gxState.logicalViewport.width);
   buf.append<f32>(g_gxState.logicalViewport.height);
   if (info.lineMode != 0) {
-    if (info.lineMode == 3) { // GX_POINTS
+    if (info.lineMode == 3) {
       buf.append<f32>(static_cast<f32>(g_gxState.pointSize) / 6.f);
       buf.append<f32>(1.0f);
       buf.append<f32>(tex_offset(g_gxState.pointTexOffset));
       buf.append<u32>(point_texcoord_mask());
-    } else { // GX_LINES / GX_LINESTRIP
+    } else {
       buf.append<f32>(static_cast<f32>(g_gxState.lineWidth) / 6.f);
       buf.append<f32>(g_gxState.lineHalfAspect ? 0.5f : 1.f);
       buf.append<f32>(tex_offset(g_gxState.lineTexOffset));
@@ -522,10 +490,8 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info, uint32_t* clip
     }
   }
   if (info.lightingEnabled) {
-    // Lights
     static_assert(sizeof(g_gxState.lights) == 80 * GX::MaxLights);
     buf.append(g_gxState.lights);
-    // Light state for all channels
     for (int i = 0; i < 4; ++i) {
       buf.append<u32>(g_gxState.colorChannelState[i].lightMask.to_ulong());
     }
@@ -577,18 +543,14 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info, uint32_t* clip
     for (const auto& v : g_gxState.pbrBacklightLights) {
       buf.append(v);
     }
-    // yzw carry the baked-light modulation.
     Vec4<float> lightSkip = g_gxState.pbrLightSkip;
     lightSkip.y() = g_gxState.pbrBakedLightModulation.x();
     lightSkip.z() = g_gxState.pbrBakedLightModulation.y();
     lightSkip.w() = g_gxState.pbrBakedLightModulation.z();
     buf.append(lightSkip);
-    // z says whether the environment BRDF table is in use.
     Vec4<float> lightScale = g_gxState.pbrLightScale;
     lightScale.z() = g_gxState.pbrBrdfLut ? 1.f : 0.f;
     buf.append(lightScale);
-    // The lights' colours made linear here once, not per light in every pixel. Lights rarely change
-    // between draws, so the last colours seen per slot are kept with their linear values.
     static std::array<Vec4<float>, GX::MaxLights> lastColor{};
     static std::array<Vec4<float>, GX::MaxLights> lastLinear{};
     for (size_t i = 0; i < g_gxState.lights.size(); ++i) {
@@ -622,13 +584,9 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info, uint32_t* clip
     for (const auto& v : g_gxState.pbrTone) {
       buf.append(v);
     }
-    // x: a source weighted by its alpha, SRCALPHA/ONE (additive) or SRCALPHA/INVSRCALPHA (alpha over), goes
-    // through the inverse curve already weighted (hdr_tev_srcalpha_add). ONE/INVSRCALPHA needs nothing: its
-    // source is premultiplied, so the plain inverse already gives the source term exactly.
     const bool compatSrcAlphaAdditive =
         g_gxState.blendMode == GX_BM_BLEND && g_gxState.blendFacSrc == GX_BL_SRCALPHA &&
         (g_gxState.blendFacDst == GX_BL_ONE || g_gxState.blendFacDst == GX_BL_INVSRCALPHA);
-    // y: the source colour scales the destination (hdr_tev_dst_factor): 1 dst * src, 2 dst * (1 + src).
     float dstFactor = 0.f;
     if (g_gxState.blendMode == GX_BM_BLEND) {
       const auto src = g_gxState.blendFacSrc;
@@ -652,7 +610,6 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info, uint32_t* clip
     for (const auto& v : g_gxState.shellUniform) {
       buf.append(v);
     }
-    // shell_tone: the curve the LDR colour pass decodes the scene copy with (shader.cpp).
     for (const auto& v : g_gxState.pbrTone) {
       buf.append(v);
     }
@@ -682,7 +639,6 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info, uint32_t* clip
   static_assert(std::tuple_size_v<decltype(g_gxState.texCoordScales)> == MaxTexCoord);
   for (u32 i = 0; i < MaxTexCoord; ++i) {
     const auto& scale = g_gxState.texCoordScales[i];
-    // z: the texgen's matrix as a float index into postex_mtx (the shader reads it, the key does not).
     const u32 mtx = g_gxState.tcgs[i].mtx;
     const u32 mtxIdx = mtx == GX_IDENTITY ? TexMtxIdentity : mtx / 3;
     buf.append(Vec4{static_cast<f32>(scale.scaleS) + 1.0f, static_cast<f32>(scale.scaleT) + 1.0f,
@@ -718,9 +674,6 @@ static void fill_uniform(ByteBuffer& buf, const ShaderInfo& info, uint32_t* clip
 
 gfx::Range build_uniform(const ShaderInfo& info) noexcept {
   ZoneScoped;
-  // Filled in place in the frame's uniform buffer, inside a MaxUniformSize window (build_shader_info
-  // refuses anything larger), then trimmed to what was written. This overload stages no eye copies and
-  // keeps no snapshot: both need the uniform's CPU-side bytes (the overload below).
   uint8_t* out = nullptr;
   auto range = gfx::map_uniform(out);
   if (out == nullptr) {
@@ -728,7 +681,6 @@ gfx::Range build_uniform(const ShaderInfo& info) noexcept {
   }
   ByteBuffer buf{out, MaxUniformSize};
   fill_uniform(buf, info);
-  // build_shader_info's size formula must match the bytes fill_uniform appends (debug builds only).
   assert(gfx::align_uniform(buf.size()) == info.uniformSize && "uniformSize formula out of step with fill_uniform");
   gfx::unmap_uniform(range, buf.size());
   return range;
@@ -744,17 +696,9 @@ bool uniform_matches(const ShaderInfo& info, const ByteBuffer& snapshot) noexcep
   return candidate.size() == snapshot.size() && std::memcmp(candidate.data(), snapshot.data(), snapshot.size()) == 0;
 }
 
-// PrimedGun: if this overload ever fills the frame's buffer in place like the one above, gfx::unmap_uniform
-// must trim the range before gfx::stage_stereo_uniforms runs: the MultiviewClip eye clips have to land at
-// the mono uniform's aligned end, which stage_stereo_uniforms checks, and the stereo layout takes the
-// range's size. The eye copies and the snapshot must still be read from CPU-side bytes.
 gfx::Range build_uniform(const ShaderInfo& info, std::array<uint32_t, 2>& stereoUniformOffsets,
                          ByteBuffer* snapshot) noexcept {
   ZoneScoped;
-  // The eye copies and the snapshot uniform_matches compares are read from CPU-side bytes: the frame's
-  // uniform buffer is write-mapped memory, which is slow to read back, so this overload doesn't fill it
-  // in place. The uniform is filled straight into the snapshot when there is one (no copy for it) and
-  // copied into the frame's buffer once.
   static ByteBuffer scratch;
   ByteBuffer& buf = snapshot != nullptr ? *snapshot : scratch;
   buf.clear();
@@ -764,12 +708,10 @@ gfx::Range build_uniform(const ShaderInfo& info, std::array<uint32_t, 2>& stereo
   auto layout = gfx::StereoUniformLayout::for_gx(info.lineMode, info.lightingEnabled,
                                                  static_cast<uint32_t>(info.loadsTevReg.count()), range.size);
   layout.clipPlaneOffset = clipPlaneOffset;
-  // Vertices without a matrix index all take the current position matrix
-  // (shader.cpp), so only that one needs its eye copies.
   if (!info.indexAttr.test(GX_VA_PNMTXIDX)) {
     layout.fixedPositionSlot = static_cast<int32_t>(g_gxState.currentPnMtx);
   }
   stereoUniformOffsets = gfx::stage_stereo_uniforms(buf.data(), range, layout);
   return range;
 }
-} // namespace aurora::gx
+}

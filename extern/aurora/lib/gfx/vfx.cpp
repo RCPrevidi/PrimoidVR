@@ -11,6 +11,7 @@
 #include "pipeline_cache.hpp"
 #include "recording.hpp"
 #include "resource_cache.hpp"
+#include "stereo_shadow.hpp"
 #include "texture.hpp"
 
 #include <aurora/gfx.hpp>
@@ -31,21 +32,16 @@
 #include <vector>
 #include "texture_sites.hpp"
 
-// Remastered's VFX particle materials, drawn natively (see aurora/vfx.hpp). The formulas are the
-// ones recovered from the Remastered shaders (build/mpr/vfx/SPEC.md section 2); the tone curve,
-// gamma and fog repeat what the PBR path of the GX shader does to its output.
 namespace aurora::gfx::vfx {
 namespace {
 Module Log("aurora::gfx::vfx");
 
-constexpr uint32_t MaxQuads = 1u << 14; // 65536 vertices
+constexpr uint32_t MaxQuads = 1u << 14;
 constexpr uint32_t UniformSize = VfxUniformSize;
 constexpr uint32_t SlotCount = 4;
-// The cluster mask (IceChargeCollisionLit): a texture_2d<u32>, bound after the scene copy's three entries.
 constexpr uint32_t ClusterMaskBinding = 4 + 2 * SlotCount;
 constexpr auto EvictAfter = std::chrono::seconds(10);
 
-// The scalar sources, in the order the shader indexes them (Uniform::srcs).
 enum SrcIndex : uint32_t {
   SrcErosion,
   SrcThrX,
@@ -61,60 +57,44 @@ enum SrcIndex : uint32_t {
   SrcCount
 };
 
-// ---- Uniforms (all vec4-sized members, so the layout is the same everywhere) ----
 struct Uniform {
   float proj[16];
   float pn[12];
   float tone[3][4];
   float fogColor[4];
-  float fog[4];     // type, a, b, c
-  float misc[4];    // modulate, reversed Z, ramp row 0, ramp row 1
-  float misc2[4];   // add row, opacity gain, opacity bias, DepthSoften softness
-  float srcs[6][4]; // Src i = (code, value) at [i / 2][2 * (i % 2)]; code = -1 or row * 4 + comp
-  float uvSets[4];  // per slot
-  float layers[4];  // per slot
-  float warp[2][4]; // per slot (x, y): slots 0, 1 in warp[0], slots 2, 3 in warp[1]
-  float soft[4];    // DepthSoften: the viewport's depth range (min, max) and whether the scene depth is bound
-  float scene[4];   // SceneWarp: 1 / the copied target's size (x, y), the camera's near plane, whether the colour is bound
-  // IceCharge*: CCH0..6 (IceChargeBeam: 0..2) and, at [7], the modular simulation time; VisorRunOff:
-  // CCH0..4; VisorSteam: CCH0..4; BarrierShield and BarrierGlow: CCH0. Rows past the recipe's stay zero.
+  float fog[4];
+  float misc[4];
+  float misc2[4];
+  float srcs[6][4];
+  float uvSets[4];
+  float layers[4];
+  float warp[2][4];
+  float soft[4];
+  float scene[4];
   float ice[8][4];
-  // IceChargeCollisionLit: AMBS (ambient), the probe's mean, its lobe, then (view-space direction,
-  // 1 + 2 * sharpness) per colour channel, and BLCM. These are the 7 vec4f of padding the uniform
-  // already had before the cluster block, so nothing above or below moves.
   float lit[7][4];
-  // ColorTex: x = the map's alpha exponent (ParticleSprite-style header materials raise it to 2.2), 0 = none.
-  // ParticleLit: y = 1 lights the vertex colour in the vertex stage (DrawDesc::litPerVertex).
   float misc3[4];
-  float colorMatrix[3][4]; // GXSetColorMatrix's rows, identity while off or glow only
+  float colorMatrix[3][4];
   float pad[12];
-  // IceChargeCollisionLit: Remastered's clustered light block, c5[0..2] then 32 records of 20 floats, at
-  // ClusterBlockOffset (after every field above, so no earlier recipe's offsets move). Zero elsewhere.
   float cluster[ClusterBlockFloats];
 };
 static_assert(sizeof(Uniform) == UniformSize);
 static_assert(offsetof(Uniform, misc2) == 208 && offsetof(Uniform, srcs) == 224 && offsetof(Uniform, soft) == 384 &&
               offsetof(Uniform, scene) == 400);
 static_assert(offsetof(Uniform, ice) == 416);
-// The block starts at ClusterBlockOffset, where the ShaderSource's 14 vec4f of padding put it, and fills
-// the rest of the uniform: 163 vec4f. The lit block takes the padding's first 7 vec4f.
 static_assert(offsetof(Uniform, lit) == 544 && offsetof(Uniform, cluster) == ClusterBlockOffset);
 static_assert(544 + 7 * 16 + sizeof(Uniform::misc3) + sizeof(Uniform::colorMatrix) + sizeof(Uniform::pad) == ClusterBlockOffset && ClusterBlockFloats == 163 * 4 &&
               UniformSize == 3376);
 
-// ---- Array textures ----
-// A slot's texture as a texture_2d_array: a 1-layer view of the GX texture itself, or, for an atlas,
-// a copy of its cells that an encoder task makes on first use (a draw can't copy: it only has a
-// render pass encoder).
 enum class State : int { New = 0, Requested = 1, Ready = 2, Failed = 3 };
 
 struct ArrayEntry {
   uint32_t id = 0;
-  TextureHandle source; // keeps the TextureRef (and so its address) alive
+  TextureHandle source;
   uint32_t cols = 1, rows = 1, layers = 1;
   bool copy = false;
   std::atomic<State> state{State::New};
-  wgpu::Texture texture; // the copy; render thread only until state is Ready
+  wgpu::Texture texture;
   wgpu::TextureView view;
   std::chrono::steady_clock::time_point lastUse;
 };
@@ -126,75 +106,67 @@ struct State_ {
   uint32_t nextId = 1;
   DrawTypeId drawType = InvalidDrawType;
   EncoderTaskId task = InvalidEncoderTask;
-  // Render thread only
   wgpu::BindGroupLayout bindLayout;
   wgpu::PipelineLayout pipelineLayout;
   std::map<std::array<uint64_t, 7>, wgpu::RenderPipeline> pipelines;
+  wgpu::Sampler samplerTable[3][3][2];
   std::map<std::array<const void*, 4 + 2 * SlotCount>, wgpu::BindGroup> groups;
-  // Set when an atlas is evicted: the cached bind groups still hold its views, so the render thread drops them.
   std::atomic<bool> groupsStale{false};
   wgpu::Texture dummyTexture;
   wgpu::Texture dummyArrayTexture;
   wgpu::TextureView dummyView;
-  wgpu::TextureView dummyColorView; // dummyTexture as a texture_2d
-  wgpu::Texture dummyDepthTexture;  // 1x1 R32Float
+  wgpu::TextureView dummyColorView;
+  wgpu::Texture dummyDepthTexture;
   wgpu::TextureView dummyDepthView;
-  wgpu::Texture dummyMaskTexture;   // 1x1 R32Uint: the cluster mask of a draw that has none
+  wgpu::Texture dummyMaskTexture;
   wgpu::TextureView dummyMaskView;
-  // The cluster mask per frame slot (IceChargeCollisionLit), like the scene copy: the game thread writes a
-  // slot's only while it records that slot, which it gets back once the render worker has encoded it, so
-  // the render thread reads it unlocked.
   struct ClusterMask {
-    uint32_t frame = UINT32_MAX; // current_frame() it was uploaded for
+    uint32_t frame = UINT32_MAX;
     uint32_t width = 0, height = 0;
-    uint64_t signature = 0; // of the words in it
+    uint64_t signature = 0;
     wgpu::Texture texture;
     wgpu::TextureView view;
   };
   std::array<ClusterMask, detail::FrameSlotCount> masks;
-  // The scene copy per frame slot. The game thread writes a slot's only while it records that slot,
-  // which it gets back once the render worker has encoded it, so the render thread reads it unlocked.
   struct SceneCopy {
-    uint32_t frame = UINT32_MAX; // current_frame() when it was taken
+    uint32_t frame = UINT32_MAX;
     uint32_t width = 0, height = 0;
     bool hdr = false;
-    wgpu::TextureView depth; // the pass snapshot pool's (null: the device can't snapshot depth)
+    wgpu::TextureView depth;
     TextureHandle color;
-    wgpu::TextureView level0; // color's top level alone, what a copy without mips samples
-    bool mips = true;         // the latest copy is the primary one (flags 3), not a second (flags 1)
+    wgpu::TextureView level0;
+    bool mips = true;
+    std::array<wgpu::TextureView, 2> eyeColor;
   };
   std::array<SceneCopy, detail::FrameSlotCount> scene;
-  // The visor effects' copy per frame slot (begin_visor_effects): the display output after the post,
-  // decoded to linear, half size, no mips, no depth. Same slot ownership as the scene copy.
   std::array<SceneCopy, detail::FrameSlotCount> visor;
-  // Between begin_visor_effects and end_visor_effects: display draws are visor effects after the post.
   bool afterPost = false;
 };
 State_ g_state;
 
 struct Payload {
   uint32_t features;
-  uint32_t slotKey; // 3 bits per feature slot (7 = none), see slot_key()
+  uint32_t slotKey;
   uint32_t blend;
-  uint32_t compare; // wgpu::CompareFunction
+  uint32_t compare;
   uint32_t depthWrite;
   uint32_t indexCount;
   Range verts;
   Range indices;
   Range uniform;
-  uint32_t arrayId[SlotCount]; // 0: the dummy
+  uint32_t arrayId[SlotCount];
   uint8_t wrapS[SlotCount];
   uint8_t wrapT[SlotCount];
   uint8_t linear[SlotCount];
-  uint8_t sceneSlot; // the frame slot whose scene copy the draw binds, NoScene: the dummies
-  uint8_t maskSlot;  // the frame slot whose cluster mask the draw binds, NoMask: the dummy
-  uint8_t sceneVisor; // sceneSlot names a visor copy (begin_visor_effects), not a scene copy
+  uint8_t sceneSlot;
+  uint8_t maskSlot;
+  uint8_t sceneVisor;
+  uint32_t eyeUniform[2];
 };
 static_assert(sizeof(Payload) <= InlineDrawPayloadSize);
 constexpr uint8_t NoScene = 0xff;
 constexpr uint8_t NoMask = 0xff;
 
-// In pieces: MSVC rejects one string literal over 16 KB (adjacent ones join).
 const char* ShaderSource = R"(
 struct U {
   proj: mat4x4f,
@@ -1091,7 +1063,6 @@ R"(  // The tone map runs before this blend, so an alpha blend brighter than 1 t
 }
 )";
 
-// ---- Helpers ----
 wgpu::AddressMode to_address(uint8_t mode) {
   switch (mode) {
   case GX_REPEAT:
@@ -1149,13 +1120,8 @@ uint32_t block_size(wgpu::TextureFormat format) {
   }
 }
 
-} // namespace
+}
 
-// The PBDM factors (RESOLVED-state.md Q1): alpha (SrcAlpha, 1-SrcAlpha | One, 1-SrcAlpha), premultiplied
-// (One, 1-SrcAlpha | Zero, One), additive (SrcAlpha, One | Zero, One), opaque (One, Zero for both).
-// AdditiveOne (port-only, the wave orb's model blend) is (One, One | Zero, One). PremultipliedAlpha and AdditiveAlpha
-// are the MATI EBlendModes 5 (One, 1-SrcAlpha) and 6 (SrcAlpha, One), colour and alpha alike. Not in the anonymous namespace:
-// the unit tests call it.
 wgpu::BlendState blend_state(Blend blend) {
   wgpu::BlendComponent c{.operation = wgpu::BlendOperation::Add};
   wgpu::BlendComponent a{.operation = wgpu::BlendOperation::Add};
@@ -1214,7 +1180,6 @@ wgpu::BlendState blend_state(Blend blend) {
 
 namespace {
 
-// Pool threads of the pipeline cache create pipelines too.
 std::mutex g_staticMutex;
 
 void ensure_static(const wgpu::Device& device) {
@@ -1313,7 +1278,6 @@ wgpu::RenderPipeline make_pipeline(const PipelineConfig& p) {
       {.format = wgpu::VertexFormat::Float32x3, .offset = offsetof(Vertex, vec), .shaderLocation = 8},
       {.format = wgpu::VertexFormat::Float32x3, .offset = offsetof(Vertex, uv[2]), .shaderLocation = 9},
       {.format = wgpu::VertexFormat::Float32x4, .offset = offsetof(Vertex, tan), .shaderLocation = 10},
-      // BarrierShield's mesh colour: a full row of its own, so the instance colour at 3 stays separate.
       {.format = wgpu::VertexFormat::Float32x4, .offset = offsetof(Vertex, mesh), .shaderLocation = 11},
   }};
   const wgpu::VertexBufferLayout vertexLayout{
@@ -1373,7 +1337,6 @@ void ensure_dummy(const DrawContext& ctx) {
   const wgpu::TexelCopyBufferLayout layout{.bytesPerRow = 4, .rowsPerImage = 1};
   const wgpu::Extent3D size{1, 1, 1};
   ctx.queue.WriteTexture(&dst, white, 4, &layout, &size);
-  // A Compatibility device fixes a texture's binding view dimension, so the array view gets a texture of its own.
   wgpu::TextureBindingViewDimension arrayBinding;
   arrayBinding.textureBindingViewDimension = wgpu::TextureViewDimension::e2DArray;
   const wgpu::TextureDescriptor arrayDescriptor{
@@ -1423,7 +1386,6 @@ std::shared_ptr<ArrayEntry> find_entry(uint32_t id) {
   return it == g_state.byId.end() ? nullptr : it->second;
 }
 
-// Render thread: the view a slot samples, or an empty one if it can't be drawn yet.
 wgpu::TextureView entry_view(uint32_t id) {
   if (id == 0) {
     return g_state.dummyView;
@@ -1465,13 +1427,10 @@ void build_array(const EncoderTaskContext& ctx, const wgpu::CommandEncoder& cmd,
   if (cw == 0 || ch == 0 || cw % block != 0 || ch % block != 0) {
     return fail("cell size");
   }
-  // Compatibility devices can't copy compressed textures on the GPU; the layers are written from the bytes the
-  // source was uploaded from instead (kept by the texture upload on those devices).
   const bool writeFromBytes = !webgpu::g_hasCoreFeatures && block != 1;
   if (writeFromBytes && !src.cpuBytes) {
     return fail("compressed source without its uploaded bytes on a Compatibility device");
   }
-  // Mip m of a cell is its own copy only if the cell halves evenly that far (and stays block aligned).
   uint32_t mips = 1;
   while (mips < src.mipCount && (cw % (1u << mips)) == 0 && (ch % (1u << mips)) == 0 &&
          ((cw >> mips) % block) == 0 && ((ch >> mips) % block) == 0) {
@@ -1489,7 +1448,6 @@ void build_array(const EncoderTaskContext& ctx, const wgpu::CommandEncoder& cmd,
   };
   AURORA_NOTE_TEXTURE(&descriptor);
   entry->texture = ctx.device.CreateTexture(&descriptor);
-  // Byte offset of each source mip in cpuBytes, and its row pitch in blocks.
   std::array<size_t, 16> mipOffset{};
   std::array<uint32_t, 16> mipBlocksWide{};
   if (writeFromBytes) {
@@ -1558,8 +1516,12 @@ bool ensure_registered() {
           }
           Payload p;
           std::memcpy(&p, data, sizeof(p));
+          const bool eyePass = ctx.eye >= 0;
+          if (eyePass && (ctx.eye > 1 || p.eyeUniform[ctx.eye] == UINT32_MAX)) {
+            return;
+          }
+          const uint32_t uniformOffset = eyePass ? p.eyeUniform[ctx.eye] : p.uniform.offset;
           if (!scene_format_matches(ctx.layout, p.blend)) {
-            // Fail closed: an HDR shader into an LDR target (or the reverse) would draw the wrong domain.
             return;
           }
           ensure_static(ctx.device);
@@ -1573,15 +1535,24 @@ bool ensure_registered() {
           }
           wgpu::Sampler samplers[SlotCount];
           for (uint32_t i = 0; i < SlotCount; ++i) {
-            const auto filter = p.linear[i] ? wgpu::FilterMode::Linear : wgpu::FilterMode::Nearest;
-            samplers[i] = sampler_ref(wgpu::SamplerDescriptor{
-                .addressModeU = to_address(p.wrapS[i]),
-                .addressModeV = to_address(p.wrapT[i]),
-                .magFilter = filter,
-                .minFilter = filter,
-                .mipmapFilter = p.linear[i] ? wgpu::MipmapFilterMode::Linear : wgpu::MipmapFilterMode::Nearest,
-                .maxAnisotropy = 1,
-            });
+            const auto addressU = to_address(p.wrapS[i]);
+            const auto addressV = to_address(p.wrapT[i]);
+            const auto slot = [](wgpu::AddressMode mode) {
+              return mode == wgpu::AddressMode::Repeat ? 1 : mode == wgpu::AddressMode::MirrorRepeat ? 2 : 0;
+            };
+            wgpu::Sampler& cached = g_state.samplerTable[slot(addressU)][slot(addressV)][p.linear[i] ? 1 : 0];
+            if (!cached) {
+              const auto filter = p.linear[i] ? wgpu::FilterMode::Linear : wgpu::FilterMode::Nearest;
+              cached = sampler_ref(wgpu::SamplerDescriptor{
+                  .addressModeU = addressU,
+                  .addressModeV = addressV,
+                  .magFilter = filter,
+                  .minFilter = filter,
+                  .mipmapFilter = p.linear[i] ? wgpu::MipmapFilterMode::Linear : wgpu::MipmapFilterMode::Nearest,
+                  .maxAnisotropy = 1,
+              });
+            }
+            samplers[i] = cached;
           }
           const std::array<uint64_t, 7> pipelineKey{p.features,
                                                     p.slotKey,
@@ -1593,7 +1564,7 @@ bool ensure_registered() {
           auto pipeline = g_state.pipelines.find(pipelineKey);
           if (pipeline == g_state.pipelines.end()) {
             const PipelineConfig config = make_config(ctx.layout, p);
-            auto created = require_pipeline(ShaderType::Vfx, config, [config] { return make_pipeline(config); });
+            auto created = try_pipeline(ShaderType::Vfx, config, [config] { return make_pipeline(config); });
             if (!created) {
               return;
             }
@@ -1603,14 +1574,19 @@ bool ensure_registered() {
           wgpu::TextureView sceneColor = g_state.dummyColorView;
           if (p.sceneSlot < detail::FrameSlotCount) {
             const auto& scene = p.sceneVisor != 0 ? g_state.visor[p.sceneSlot] : g_state.scene[p.sceneSlot];
-            if (scene.depth) {
-              sceneDepth = scene.depth;
-            }
-            if (scene.color) {
-              sceneColor = scene.color->sampleTextureView;
+            if (eyePass) {
+              if (p.sceneVisor == 0 && scene.eyeColor[ctx.eye]) {
+                sceneColor = scene.eyeColor[ctx.eye];
+              }
+            } else {
+              if (scene.depth) {
+                sceneDepth = scene.depth;
+              }
+              if (scene.color) {
+                sceneColor = scene.color->sampleTextureView;
+              }
             }
           }
-          // SpecialEffectDrawUtils' scene copy reads: textureLod(..., 0), bilinear, clamped.
           const wgpu::Sampler sceneSampler = sampler_ref(wgpu::SamplerDescriptor{
               .addressModeU = wgpu::AddressMode::ClampToEdge,
               .addressModeV = wgpu::AddressMode::ClampToEdge,
@@ -1624,7 +1600,6 @@ bool ensure_registered() {
             groupKey[i] = views[i].Get();
             groupKey[SlotCount + i] = samplers[i].Get();
           }
-          // The cluster mask: this frame's slot when the draw carries one, else the dummy.
           wgpu::TextureView clusterMask = g_state.dummyMaskView;
           if (p.maskSlot < detail::FrameSlotCount) {
             const auto& mask = g_state.masks[p.maskSlot];
@@ -1663,17 +1638,16 @@ bool ensure_registered() {
             group = g_state.groups.emplace(groupKey, ctx.device.CreateBindGroup(&descriptor)).first;
           }
           pass.SetPipeline(pipeline->second);
-          pass.SetBindGroup(0, group->second, 1, &p.uniform.offset);
+          pass.SetBindGroup(0, group->second, 1, &uniformOffset);
           pass.SetVertexBuffer(0, ctx.vertexBuffer, p.verts.offset, p.verts.size);
           pass.SetIndexBuffer(ctx.indexBuffer, wgpu::IndexFormat::Uint32, p.indices.offset, p.indices.size);
           pass.DrawIndexed(p.indexCount);
-        }});
+        },
+        .replayPerEye = true});
   }
   return g_state.task != InvalidEncoderTask && g_state.drawType != InvalidDrawType;
 }
 
-// Game thread: the entry for a slot's texture and layout, its array build requested if it needs one.
-// False if the draw has to wait for it.
 bool resolve_slot(const Texture& tex, uint32_t& id) {
   id = 0;
   if (tex.obj == nullptr) {
@@ -1686,7 +1660,6 @@ bool resolve_slot(const Texture& tex, uint32_t& id) {
   const uint32_t cols = std::max(tex.cols, 1u);
   const uint32_t rows = std::max(tex.rows, 1u);
   const uint32_t layers = std::max(tex.layers, 1u);
-  // Compatibility devices can't view a plain 2D texture as a 2D array, so every entry is a copy there.
   const bool copy = layers > 1 || cols > 1 || rows > 1 || !webgpu::g_hasCoreFeatures;
   std::shared_ptr<ArrayEntry> entry;
   bool request = false;
@@ -1714,7 +1687,6 @@ bool resolve_slot(const Texture& tex, uint32_t& id) {
   }
   if (request) {
     State expected = State::New;
-    // Requested only once the task is really recorded, so a refusal retries on the next call.
     if (push_encoder_task(g_state.task, &entry->id, sizeof(entry->id))) {
       entry->state.compare_exchange_strong(expected, State::Requested);
     }
@@ -1722,10 +1694,6 @@ bool resolve_slot(const Texture& tex, uint32_t& id) {
   return entry->state.load(std::memory_order_acquire) == State::Ready;
 }
 
-// Game thread, at the start of every draw. An entry a draw queued this frame can't go: resolve_slot
-// stamps lastUse when the draw is queued, and an entry goes only after EvictAfter without one. A
-// draw whose entry is gone anyway (the render thread stalled for longer than that) is skipped by
-// entry_view, not drawn with a stale view.
 void evict_idle() {
   const auto now = std::chrono::steady_clock::now();
   const std::lock_guard lock{g_state.mutex};
@@ -1740,7 +1708,6 @@ void evict_idle() {
   }
 }
 
-// FNV-1a over the mask words: what tells a rebuilt gather from the one already uploaded.
 uint64_t mask_signature(const uint32_t* words, size_t count) {
   uint64_t h = 0xcbf29ce484222325ull;
   for (size_t i = 0; i < count; ++i) {
@@ -1749,9 +1716,6 @@ uint64_t mask_signature(const uint32_t* words, size_t count) {
   return h;
 }
 
-// Game thread, once a draw that carries a mask: this frame slot's R32Uint mask texture, written again only
-// when the words changed (native rebuilds them only when the camera, the viewport or the lights did).
-// False: no usable mask, so the draw binds the 1x1 dummy.
 bool upload_cluster_mask(const ClusterView& view) {
   if (!webgpu::g_device || view.mask == nullptr || !valid_cluster_view(view)) {
     return false;
@@ -1776,12 +1740,8 @@ bool upload_cluster_mask(const ClusterView& view) {
     slot.width = view.maskWidth;
     slot.height = view.maskHeight;
     slot.frame = UINT32_MAX;
-    // Bind groups still hold the old view.
     g_state.groupsStale.store(true, std::memory_order_release);
   }
-  // Through the frame's uploads, not the queue: a queue write from this thread records into Dawn's pending
-  // command buffer, and past 16 MiB of pending staging Dawn submits it from here, under the render worker
-  // recording the last frame into it (Adreno crashes on the ended command buffer).
   const wgpu::TexelCopyTextureInfo dst{.texture = slot.texture};
   const auto mask = reinterpret_cast<const uint8_t*>(view.mask);
   queue_texture_upload_data(mask, 4 * view.maskWidth, view.maskHeight, dst, {view.maskWidth, view.maskHeight, 1});
@@ -1789,7 +1749,7 @@ bool upload_cluster_mask(const ClusterView& view) {
   slot.signature = signature;
   return true;
 }
-} // namespace
+}
 
 wgpu::RenderPipeline create_pipeline(const PipelineConfig& config) { return make_pipeline(config); }
 
@@ -1814,7 +1774,6 @@ bool scene_format_matches(const RenderTargetLayout& layout, uint32_t blend) noex
 
 std::string pipeline_source(const PipelineConfig& p) {
   const bool hdr = (p.blend & BlendSceneHdr) != 0;
-  // The slot a feature reads is a pipeline constant (3 bits each, 7 = none).
   static constexpr const char* SlotNames[] = {"S_COLOR",  "S_OPACITY",   "S_RAMP",   "S_RAMP2",
                                               "S_THRESHOLD", "S_INDIRECT", "S_PALETTE", "S_NORMAL",
                                               "S_ENV"};
@@ -1825,13 +1784,7 @@ std::string pipeline_source(const PipelineConfig& p) {
     const uint32_t v = (p.slotKey >> (3 * i)) & 7;
     source += std::string("const ") + SlotNames[i] + ": i32 = " + (v == 7 ? "-1" : std::to_string(v)) + ";\n";
   }
-  // The scene copy's light: the HDR copy holds the exposed linear the HDR tail writes already. LDR
-  // draws never read a scene copy (draw_prims drops them), so theirs is never called.
   static constexpr std::string_view SceneLight = "fn scene_light(c: vec3f) -> vec3f { return c; }\n";
-  // Blend::DualSource draws through fs_dual, the scorch decal's two outputs (a19fec01 perm 000_0):
-  // s = t.x x CCH0.w, e = t.y x CCH1.w; o0 = (e x CCH1.rgb, 1) is light, so the HDR scene takes it
-  // exposed; o1 = (fade x s x (1 - CCH0.rgb x c.rgb), 1) is the factor the target keeps (1 - o1), unexposed.
-  // No fog, no discard.
   const bool dual = blend_mode(p.blend) == uint32_t(Blend::DualSource);
   if (dual) {
     source.insert(0, "enable dual_source_blending;\n");
@@ -1863,10 +1816,6 @@ fn fs_dual(in: VOut) -> DualOut {
   };
   static constexpr std::string_view Anchor = "  var col = tone(rgb);\n";
   if (!hdr && (p.blend & BlendAfterPost) != 0) {
-    // A visor effect after the post (RenderVisorEffectsCustom): Remastered's shader writes linear light
-    // into its sRGB output with no exposure, tone or fog; tone() with tone1.x 0 (draw_prims) is that
-    // clamp and encode. Multiply has returned already. The display EFB is 8-bit unorm, so the blend
-    // mixes encoded values where Remastered's sRGB target mixes linear ones.
     std::string body = ShaderSource;
     const size_t at = body.find(Anchor);
     if (at == std::string::npos) {
@@ -1886,11 +1835,6 @@ fn fs_dual(in: VOut) -> DualOut {
   }
   source += "const HDR: bool = true;\n";
   std::string body = ShaderSource;
-  // The HDR scene holds exposed linear light: the exposure once, no tone, clamp or encode, and no
-  // trade of alpha for brightness (the blend keeps what is above 1). Multiply has returned already,
-  // unscaled. Fog mixes in linear, its display colour taken back through the room's curve. Only that
-  // reconstruction is capped (at the RGBA16F limit); the effect's own light is not, and a source
-  // above 65504 is outside what the target holds.
   static constexpr std::string_view HdrTail = R"(  if (HDR) {
     var lin = max(rgb, vec3f(0.0));
     if (u.tone1.x > 0.0 && u.tone0.w > 0.0) { lin = lin * u.tone0.w; }
@@ -1914,8 +1858,57 @@ fn fs_dual(in: VOut) -> DualOut {
   return source;
 }
 
-// Quads (4 vertices, 6 indices), triangles (3 vertices, drawn in order), or, with `index`, the
-// triangles `index` lists.
+static void stage_eye_uniforms(const Uniform& u, const std::array<bool, 2>& eyeScene, Payload& p) {
+  p.eyeUniform[0] = p.eyeUniform[1] = UINT32_MAX;
+  Mat4x4<float> proj;
+  std::memcpy(&proj, u.proj, sizeof(proj));
+  std::array<StereoCustomEye, AURORA_STEREO_EYE_COUNT> eyes{};
+  const auto mode = stereo_custom_eyes(!stereo_replay::is_orthographic_projection(proj), eyes);
+  if (mode == StereoCustomEyes::Skip) {
+    return;
+  }
+  if (mode == StereoCustomEyes::Same && u.soft[2] < 0.5f && u.scene[3] < 0.5f) {
+    p.eyeUniform[0] = p.eyeUniform[1] = p.uniform.offset;
+    return;
+  }
+  uint32_t offsets[2];
+  for (uint32_t i = 0; i < 2; ++i) {
+    const auto& eye = eyes[i];
+    Uniform e = u;
+    if (mode == StereoCustomEyes::PerEye) {
+      const Mat4x4<float> eyeProj = stereo_replay::compose_projection(eye.projection, proj);
+      std::memcpy(e.proj, &eyeProj, sizeof(e.proj));
+      Mat3x4<float> pn;
+      std::memcpy(&pn, u.pn, sizeof(pn));
+      if (eye.positionScaleXY != 1.f || eye.positionScaleZ != 1.f) {
+        for (size_t row = 0; row < 3; ++row) {
+          auto& values = *(&pn.m0 + row);
+          const float scale = row == 2 ? eye.positionScaleZ : eye.positionScaleXY;
+          for (size_t c = 0; c < 4; ++c) {
+            values[c] *= scale;
+          }
+        }
+      }
+      pn = stereo_replay::compose_affine(eye.viewFromCenter, pn);
+      std::memcpy(e.pn, &pn, sizeof(e.pn));
+    }
+    e.soft[2] = 0.f;
+    if (e.scene[3] > 0.5f && eyeScene[i] && eye.width != 0 && eye.height != 0) {
+      e.scene[0] = 1.f / float(eye.width);
+      e.scene[1] = 1.f / float(eye.height);
+    } else {
+      e.scene[3] = 0.f;
+    }
+    const Range range = push_uniform(reinterpret_cast<const uint8_t*>(&e), sizeof(e));
+    if (overflowed(range) || range.size == 0) {
+      return;
+    }
+    offsets[i] = range.offset;
+  }
+  p.eyeUniform[0] = offsets[0];
+  p.eyeUniform[1] = offsets[1];
+}
+
 static void draw_prims(const DrawDesc& desc, const Vertex* verts, uint32_t vertexCount, bool quads,
                        const uint32_t* index = nullptr, uint32_t indexCount = 0) {
   const uint32_t maxVerts = index != nullptr ? MaxIndexedVertices : MaxQuads * 4;
@@ -1928,7 +1921,6 @@ static void draw_prims(const DrawDesc& desc, const Vertex* verts, uint32_t verte
   evict_idle();
   const uint32_t features = shader_features(desc.features);
   const bool decal = desc.decal != Decal::None;
-  // The slots each enabled feature reads; a slot nothing reads is left unbound (the dummy).
   const std::pair<uint32_t, int8_t> reads[] = {
       {ColorTex | ColorIndexing | Pyro | Disintegration | VisorSplat | IceChargeBeam | IceChargeCollision |
            IceChargeCollisionLit | VisorRunOff | VisorRunOffLit | VisorRain | BarrierShield | BarrierGlow |
@@ -1947,7 +1939,6 @@ static void draw_prims(const DrawDesc& desc, const Vertex* verts, uint32_t verte
   bool used[SlotCount]{};
   for (uint32_t i = 0; i < std::size(reads); ++i) {
     const auto [mask, slot] = reads[i];
-    // DualMod's second ramp needs both bits; every other row needs any of its bits. A decal reads the colour.
     const bool on = i == 3   ? (features & Ramp) != 0 && (features & DualMod) != 0
                     : i == 0 ? (features & mask) != 0 || decal
                              : (features & mask) != 0;
@@ -1957,9 +1948,6 @@ static void draw_prims(const DrawDesc& desc, const Vertex* verts, uint32_t verte
       used[v] = true;
     }
   }
-  // Before the slots resolve: the texture cache and the recorder belong to the FIFO thread, and a
-  // texture created while it is between sealing a pass and starting the next one aborts the frame.
-  // The GX state the draw sees is also the one after everything recorded so far.
   gx::fifo::drain();
   const Texture none{};
   uint32_t ids[SlotCount];
@@ -1986,18 +1974,13 @@ static void draw_prims(const DrawDesc& desc, const Vertex* verts, uint32_t verte
   std::memcpy(u.pn, &gx.pnMtx[gx.currentPnMtx].pos, sizeof(u.pn));
   static_assert(sizeof(gx.pbrTone) == sizeof(u.tone));
   std::memcpy(u.tone, &gx.pbrTone, sizeof(u.tone));
-  // Per draw: the GX state keeps the room's exposure for every later draw.
   const bool hdr = scene_hdr_pass_active();
   const bool afterPost = g_state.afterPost && !hdr && !is_offscreen();
   if (!hdr && !afterPost && !is_barrier_exterior(features) &&
       (features & (SceneWarp | IceChargeCollision | IceChargeCollisionLit | VisorRunOff | VisorRunOffLit | VisorRain |
                    BarrierShield | FrameBufferColorErosion)) != 0) {
-    // The scene-reading effects read the HDR scene's light; outside it there is none to read. The
-    // barrier's exterior (BarrierShield | BarrierGlow) reads none. Visor effects after the post read
-    // the visor copy.
     return;
   }
-  // The projected decals are Remastered's HDR scene's; outside it the game draws its retail quads.
   if (decal && (!hdr || afterPost)) {
     return;
   }
@@ -2006,7 +1989,6 @@ static void draw_prims(const DrawDesc& desc, const Vertex* verts, uint32_t verte
   }
   u.tone[0][3] = draw_exposure(u.tone[0][3], hdr, desc.alreadyExposed, desc.exposureOverride);
   if (afterPost) {
-    // No exposure after the post: the shader neither scales the light nor divides a copy read by it.
     u.tone[1][0] = 0.f;
   }
   std::memcpy(u.fogColor, &gx.fog.color, sizeof(u.fogColor));
@@ -2029,8 +2011,6 @@ static void draw_prims(const DrawDesc& desc, const Vertex* verts, uint32_t verte
       u.colorMatrix[r][c] = gx.colorMatrixOn && gx.colorMatrix[0].w() == 0.f ? gx.colorMatrix[r][c] : (r == c ? 1.f : 0.f);
     }
   }
-  // The scene copy this draw may read: this frame's, taken earlier in it, of the target it draws into.
-  // After the post, the visor copy (no depth), of the display output it draws into.
   const size_t frameSlot = current_frame_slot();
   const auto& scene = afterPost ? g_state.visor[frameSlot] : g_state.scene[frameSlot];
   const auto target = get_render_target_size();
@@ -2042,8 +2022,6 @@ static void draw_prims(const DrawDesc& desc, const Vertex* verts, uint32_t verte
     u.soft[1] = gx::UseReversedZ ? 1.f - vp.znear : vp.zfar;
     u.soft[2] = u.soft[1] > u.soft[0] ? 1.f : 0.f;
   }
-  // SceneWarp, IceChargeCollision: the copy of this pass's scene (HDR or display), under a perspective
-  // camera, whose near plane GX's projection gives as m23 / (m22 - 1).
   if (sceneValid && scene.color && (afterPost || scene.hdr == hdr) && gx.projType == GX_PERSPECTIVE &&
       gx.proj.m2[2] != 1.f) {
     u.scene[0] = 1.f / float(scene.width);
@@ -2053,8 +2031,6 @@ static void draw_prims(const DrawDesc& desc, const Vertex* verts, uint32_t verte
   }
   if (decal || (features & (IceChargeBeam | IceChargeCollision | IceChargeCollisionLit | VisorRunOff | VisorRunOffLit |
                              VisorRain | BarrierShield | BarrierGlow | FrameBufferColorErosion | VisorSteam | Pyro)) != 0) {
-    // The recipe's CCH rows: IceChargeCollision 0..6, VisorRunOff and VisorSteam 0..4, IceChargeBeam and the
-    // decals (DIFC, CCH0, CCH1) 0..2, VisorRain, BarrierShield, BarrierGlow, FrameBufferColorErosion and Pyro 0 only.
     uint32_t rows = 3;
     if ((features & (IceChargeCollision | IceChargeCollisionLit)) != 0) {
       rows = 7;
@@ -2068,8 +2044,6 @@ static void draw_prims(const DrawDesc& desc, const Vertex* verts, uint32_t verte
     }
     u.ice[7][0] = desc.time;
   }
-  // IceChargeCollisionLit, ParticleLit, Pyro: AMBS, the probe record's mean/lobe/three lobes and BLCM into
-  // the padding before the cluster block (u.lit0..u.lit6).
   if ((features & (IceChargeCollisionLit | ParticleLit | Pyro)) != 0) {
     const LitAmbient& lit = desc.lit;
     std::memcpy(u.lit[0], lit.ambient, sizeof(lit.ambient));
@@ -2080,9 +2054,6 @@ static void draw_prims(const DrawDesc& desc, const Vertex* verts, uint32_t verte
     }
     std::memcpy(u.lit[6], lit.modulate, sizeof(lit.modulate));
   }
-  // IceChargeCollisionLit, ParticleLit, Pyro: the gather's block into the uniform (c5[0] at ClusterBlockOffset)
-  // and its mask into this frame slot's texture. Validated once here; an unusable view leaves the block zeroed
-  // and the draw on the dummy mask.
   uint8_t maskSlot = NoMask;
   if ((features & (IceChargeCollisionLit | ParticleLit | Pyro)) != 0 && valid_cluster_view(desc.cluster)) {
     write_cluster_block(desc.cluster, reinterpret_cast<float*>(&u));
@@ -2153,6 +2124,13 @@ static void draw_prims(const DrawDesc& desc, const Vertex* verts, uint32_t verte
   p.sceneSlot = sceneValid ? uint8_t(frameSlot) : NoScene;
   p.sceneVisor = afterPost ? 1 : 0;
   p.maskSlot = maskSlot;
+  const bool eyeSceneValid = sceneValid && !afterPost;
+  const std::array<bool, 2> eyeScene{eyeSceneValid && scene.eyeColor[0].Get() != nullptr,
+                                     eyeSceneValid && scene.eyeColor[1].Get() != nullptr};
+  stage_eye_uniforms(u, eyeScene, p);
+  if ((features & FrameBufferColorErosion) != 0 && u.scene[3] > 0.5f) {
+    request_scene_eye_mips(eyeScene);
+  }
   push_custom_draw(g_state.drawType, &p, sizeof(p));
 }
 
@@ -2164,7 +2142,6 @@ void draw_quads(const DrawDesc& desc, const Vertex* verts, uint32_t quadCount) {
 }
 
 void draw_triangles(const DrawDesc& desc, const Vertex* verts, uint32_t triCount) {
-  // Split so no draw exceeds the vertex budget (a multiple of 3).
   constexpr uint32_t MaxTris = MaxTrianglesPerDraw;
   for (uint32_t done = 0; done < triCount;) {
     const uint32_t n = std::min(triCount - done, MaxTris);
@@ -2191,12 +2168,8 @@ void capture_scene(bool again) {
   const bool hdr = scene_hdr_pass_active();
   if (scene.frame == current_frame() &&
       (!again || scene.hdr != hdr || scene.width != target.x || scene.height != target.y)) {
-    return; // one copy per frame; a second only into the same texture, which earlier draws bound
+    return;
   }
-  // copy_opaque_color_buffer_for_context (0xf4a30): flag 1 halves the size (at least 1), flag 2 adds a
-  // mip chain. The primary copy takes both (3); the pause screen's second copy only half size (1), so
-  // a read at lod 1 clamps to the top level. That copy goes into the same texture, sampled through a
-  // view of its top level.
   const uint32_t width = std::max(target.x >> 1, 1u);
   const uint32_t height = std::max(target.y >> 1, 1u);
   if (!scene.color || scene.color->size.width != width || scene.color->size.height != height || scene.hdr != hdr) {
@@ -2204,8 +2177,6 @@ void capture_scene(bool again) {
     for (uint32_t edge = std::max(width, height); edge > 1; edge >>= 1) {
       ++mips;
     }
-    // HDR: the exposed linear scene, as GXPortCopyScene's. Without the HDR scene the display copy is
-    // what there is (Remastered always renders HDR).
     scene.color = hdr ? new_render_texture(width, height, GX_TF_RGBA8, "VFX Scene Copy", mips,
                                            wgpu::TextureFormat::RGBA16Float)
                       : new_render_texture(width, height, GX_TF_RGBA8, "VFX Scene Copy", mips);
@@ -2230,6 +2201,14 @@ void capture_scene(bool again) {
   scene.height = target.y;
   scene.depth = std::move(depth);
   scene.mips = !again;
+  for (uint32_t eye = 0; eye < 2; ++eye) {
+    const TextureRef* standIn = stereo_shadow::eye_texture(scene.color.get(), eye);
+    wgpu::TextureView eyeColor = standIn != nullptr ? standIn->sampleTextureView : wgpu::TextureView{};
+    if (scene.eyeColor[eye] && scene.eyeColor[eye].Get() != eyeColor.Get()) {
+      g_state.groupsStale.store(true, std::memory_order_release);
+    }
+    scene.eyeColor[eye] = std::move(eyeColor);
+  }
 }
 
 bool begin_visor_effects() {
@@ -2242,8 +2221,6 @@ bool begin_visor_effects() {
   if (target.x == 0 || target.y == 0) {
     return false;
   }
-  // PreRenderVisorEffectsCustom (0xfa0b30): CopyOpaqueColorBuffer of the post output, flags 1 (half
-  // size, no mips), into an sRGB texture whose reads return linear light: RGBA16F holding the decode.
   auto& visor = g_state.visor[current_frame_slot()];
   const uint32_t width = std::max(target.x >> 1, 1u);
   const uint32_t height = std::max(target.y >> 1, 1u);
@@ -2292,6 +2269,13 @@ void render_target_size(uint32_t& width, uint32_t& height) {
 
 void shutdown() {
   g_state.pipelines.clear();
+  for (auto& byU : g_state.samplerTable) {
+    for (auto& byV : byU) {
+      for (auto& sampler : byV) {
+        sampler = {};
+      }
+    }
+  }
   g_state.groups.clear();
   g_state.scene = {};
   g_state.masks = {};
@@ -2321,4 +2305,4 @@ void shutdown() {
     unregister_draw_type(draw);
   }
 }
-} // namespace aurora::gfx::vfx
+}

@@ -14,6 +14,7 @@
 #ifdef TARGET_PC
 #include "port_mods.h"
 #include "port_room_env.h"
+#include "vr/vr_view.h"
 #endif
 
 const float CRainSplashGenerator::SSplashLine::skInitialSpeed = 4.f;
@@ -76,6 +77,14 @@ CRainSplashGenerator::CRainSplashGenerator(const CVector3f& scale, int maxSplash
     x0_rainSplashes.push_back(SRainSplash());
   }
 }
+
+#ifdef TARGET_PC
+float gPortVrRainSplashAlpha = 4.f;
+float gPortVrRainSplashWidth = 2.f;
+namespace {
+bool sPortSplashVr = false;
+}
+#endif
 
 void CRainSplashGenerator::AddPoint(const CVector3f& pos) {
   if (x38_queueTail >= x0_rainSplashes.size()) {
@@ -159,10 +168,8 @@ void CRainSplashGenerator::Draw(const CTransform4f& xf) const {
     return;
   }
 #ifdef TARGET_PC
-  // Remastered draws no splash lines: CRainSplashGenMP1::Render 0xfaa67c is a bare ret, though
-  // the simulation still runs (kb topic/rain-snow-splash-render.md). Skip them wherever the
-  // Remastered room environment renders the frame (the same test CMFGame uses for the HDR scene).
-  if (PortRoomEnv::Enabled() && PortMods::RoomEnvLoaded()) {
+  sPortSplashVr = PortVr::VrImmersive();
+  if (!sPortSplashVr && PortRoomEnv::Enabled() && PortMods::RoomEnvLoaded()) {
     return;
   }
 #endif
@@ -237,13 +244,25 @@ void CRainSplashGenerator::SSplashLine::Draw(float alpha, float dt, const CVecto
     }
     int vertCount = static_cast< int >((x0_t - vt) / delta + 1.f);
 
+#ifdef TARGET_PC
+    const bool vr = sPortSplashVr;
+    const float alphaScale = vr ? gPortVrRainSplashAlpha : 1.f;
+    const float width = static_cast< float >(x14_lineWidth * 6) * (vr ? gPortVrRainSplashWidth : 1.f);
+    CGX::SetLineWidth(static_cast< uchar >(width < 1.f ? 1.f : (width > 255.f ? 255.f : width)), GX_TO_ZERO);
+#else
     CGX::SetLineWidth(x14_lineWidth * 6, GX_TO_ZERO);
+#endif
     CGX::Begin(GX_LINESTRIP, GX_VTXFMT0, vertCount);
 
     for (int i = 0; i < vertCount; ++i) {
       const float height = -4.f * vt * (vt - 1.f) * x10_zParabolaHeight;
       GXPosition3f32(vt * x4_xEnd + pos.GetX(), vt * x8_yEnd + pos.GetY(), height + pos.GetZ());
+#ifdef TARGET_PC
+      const float a = vt * alpha * alphaScale;
+      GXColor1u32(static_cast< uint >(a > 255.f ? 255.f : a) | 0xffffff00);
+#else
       GXColor1u32(static_cast< uint >(vt * alpha) | 0xffffff00);
+#endif
       vt += delta;
     }
     CGX::End();

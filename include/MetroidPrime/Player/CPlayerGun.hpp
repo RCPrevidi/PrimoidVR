@@ -15,6 +15,7 @@
 #include "Kyoto/Math/CAABox.hpp"
 #include "Kyoto/Math/CTransform4f.hpp"
 #include "Kyoto/TOneStatic.hpp"
+#include "Kyoto/TToken.hpp"
 #ifdef TARGET_PC
 #include "Kyoto/Particles/CPortEffectSet.hpp"
 #endif
@@ -43,6 +44,7 @@ class CPhazonBeam;
 class CElementGen;
 class CWorldShadow;
 class CGenDescription;
+class CWeaponDescription;
 class CFinalInput;
 class CGameCamera;
 
@@ -112,40 +114,27 @@ public:
   void DrawArm(const CStateManager&, const CVector3f&, const CModelFlags&) const;
   void Render(const CStateManager&, const CVector3f&, const CModelFlags&) const;
 #ifdef TARGET_PC
-  // Port: records the gun's camera-relative pose before a tick, so frames
-  // drawn between ticks can blend the bob and sway (FRAME_INTERPOLATION.md).
   void PortSnapshotPresentedPose(const CStateManager&) const;
-  // Port: the view the gun is drawn under (sim camera, blended pose) in first
-  // person, else worldView.
   CTransform4f PortGunView(const CStateManager&, const CTransform4f& worldView) const;
-  // Port (performance mode): draws the settled gun's opaque depth, as Render places it, under
-  // the depth prepass; false when its state isn't one this covers (Render draws it as before).
+  bool PortVrBodyCannonElbow(const CStateManager& mgr, bool gunView, CTransform4f& cannon,
+                             CVector3f& elbow) const;
+  void PortDrawCannonFx(const CStateManager& mgr, bool placed, const CTransform4f& cannon) const;
   bool PortRenderDepth(const CStateManager&, const CVector3f& pos) const;
-  // Port: Trilogy fn_801878D4's gun terms for a radial menu latch.
   bool PortTriRadialReady() const;
-  // Port: the world point pointer aim is on (valid only while pointer aim steers the gun).
   void PortSetPointerAimPoint(bool valid, const CVector3f& point) {
     mPortPointerAimValid = valid;
     mPortPointerAimPoint = point;
   }
-  // Port: lock-on free aim with the pointer off the centre. Shots go where the pointer is
-  // and nothing homes them back onto the locked target.
   bool PortShotOffLock(CStateManager& mgr) const;
-  // Port: the target a shot homes on (none for a shot sent off the lock).
   TUniqueId PortHomingTargetId(CStateManager& mgr);
-  // Port: moves a shot's start to where the muzzle is drawn when the gun is drawn at the
-  // retail FOV under a wider or narrower view.
-  // `aim` false moves only the start (where only the start is used: a combo's muzzle effect).
   void PortFireStackedBeams(float dt, CStateManager& mgr, const CTransform4f& xf,
                             uint targetHoming);
   void PortReleaseStackedBeams();
   void PortShotFromDrawnMuzzle(const CStateManager&, CTransform4f& xf, bool aim = true) const;
   void PortShotFromThirdPersonCannon(const CStateManager&, CTransform4f& xf, bool aim) const;
-  // Port: the charge and muzzle effects Render draws at the first-person gun's muzzle, drawn at
-  // `muzzleXf` (the third-person body's cannon) instead.
+  static constexpr int kPortFlashlightLightId = 0x7EF1A500;
+  bool PortVrFlashlight(const CStateManager& mgr, class CLight& out) const;
   void PortRenderMuzzleFxAt(const CStateManager&, const CTransform4f& muzzleXf) const;
-  // Port: where a shot from `from` along `dir` would arrive (the aim target at its depth, else
-  // the first thing on the line, else far ahead), for re-aiming a moved shot at it.
   CVector3f PortShotAimPoint(const CStateManager&, const CVector3f& from, const CVector3f& dir) const;
 #endif
   void GetLctrWithShake(CTransform4f& xfOut, const CModelData&, const rstl::string&, bool, bool);
@@ -168,19 +157,14 @@ public:
   void ResetBeamParams(CStateManager&, const CPlayerState&, bool);
   void ChangeWeapon(const CPlayerState&, CStateManager&);
   void StartPhazonBeamTransition(bool, CStateManager&, CPlayerState&);
-  // Port: console `phazongun`: sets the same flags standing in phazon with the Phazon Suit does.
   void PortForcePhazonBeam(bool on);
 #ifdef TARGET_PC
-  // Port: the Phazon Beam cheat (PortDebug::PhazonBeamCheat), applied once a frame from
-  // HandleWeaponChange.
   void PortApplyPhazonCheat(const CFinalInput&, CStateManager&);
 #endif
   void HandleWeaponChange(const CFinalInput&, CStateManager&);
   void HandleBeamChange(const CFinalInput&, CStateManager&);
 #ifdef TARGET_PC
   void PortSwitchToOwnedBeam(CStateManager&);
-  // Port: the time scale of a beam change (PortDebug::BeamSwitchSpeed) while one runs
-  // (weapon state 0x8), else 1.
   float PortBeamSwitchScale() const;
 #endif
   void SetPhazonBeamMorph(bool);
@@ -279,7 +263,7 @@ public:
   CGrappleArm& GetGrappleArm() const { return *x740_grappleArm.get(); }
   bool IsFidgeting() const { return x833_24_notFidgeting; }
 
-  void SetActorAttached(bool attached) { x835_31_actorAttached = attached; } // name?
+  void SetActorAttached(bool attached) { x835_31_actorAttached = attached; }
 
 private:
   class CGunMorph {
@@ -374,11 +358,9 @@ private:
   CSfxHandle x2e0_chargeSfx;
   CSfxHandle x2e4_invalidSfx;
   CSfxHandle x2e8_phazonBeamSfx;
-  // 0x1: FireOrBomb, 0x2: MissileOrPowerBomb
   uint x2ec_lastFireButtonStates;
   uint x2f0_pressedFireButtonStates;
   uint x2f4_fireButtonStates;
-  // 0x1: beam mode, 0x2: missile mode, 0x4: missile ready, 0x8: morphing, 0x10: combo fire
   int x2f8_stateFlags;
   int x2fc_fidgetAnimBits;
   uint x300_remainingMissiles;
@@ -505,33 +487,153 @@ private:
   bool x835_29_powerBombReady : 1;
   bool x835_30_inPhazonPool : 1;
   bool x835_31_actorAttached : 1;
-  // bool x835_32_unk : 1;
 
 #ifdef TARGET_PC
-  // Port: Remastered's rapid-fire charge (PortDebug::RapidCharge). Latched on
-  // the press: the beam's quick shots fired so far and the time since the last.
   void PortStartRapidCharge();
   bool PortRapidChargeShot(float dt, CStateManager& mgr);
   bool mPortRapidCharge;
-  // Phazon Beam cheat: it was on last frame (so turning it off releases the beam), and the
-  // beam picked while in the Phazon Beam, switched to once the exit morph is done (-1: none).
   bool mPortPhazonCheat = false;
   int mPortPhazonPendingBeam = -1;
-  // Hand on cannon (PortDebug::HandOnCannon): how long Samus has stood still under direct
-  // aim, and whether that holds R's free-look pose (left hand on the cannon).
   float mPortStillTime = 0.f;
   bool mPortHandOnCannon = false;
+  void PortVrUpdateGrab(CStateManager& mgr, float dt);
+  bool mPortVrGrab = false;
+  int mPortVrGrabSerial = 0;
+  bool mPortVrGrabNeedsRelease = false;
+  void PortVrUpdateFloatingHand(CStateManager& mgr);
+  bool mPortVrFloatWanted = false;
+  bool mPortVrFloat = false;
+  bool mPortVrBodyHand = false;
+  bool mPortVrArmOnCannon = false;
+  CTransform4f mPortVrFloatXf = CTransform4f::Identity();
+  float mPortVrPinHold = 0.f;
+  void PortVrUpdateLasso(CStateManager& mgr, float dt);
+  int mPortLassoState = 0;
+  float mPortLassoSqueeze = 0.f;
+  bool mPortLassoLatched = false;
+  TUniqueId mPortLassoTarget = kInvalidUniqueId;
+  TUniqueId mPortLassoHandoff = kInvalidUniqueId;
+  bool mPortLassoReelLogged = false;
+  float mPortLassoExtend = 0.f;
+  float mPortLassoDragged = 0.f;
+  float mPortLassoTime = 0.f;
+  CVector3f mPortLassoCatchPos = CVector3f::Zero();
+  float mPortLassoPrevFlat = -1.f;
+  float mPortLassoPrevStep = 0.f;
+  float mPortLassoStall = 0.f;
+  void PortVrUpdateMace(CStateManager& mgr, float dt);
+  bool mPortMacePrevValid = false;
+  CVector3f mPortMacePrev = CVector3f::Zero();
+  float mPortMaceClock = 0.f;
+  TUniqueId mPortMaceHitIds[8] = {kInvalidUniqueId, kInvalidUniqueId, kInvalidUniqueId, kInvalidUniqueId,
+                                  kInvalidUniqueId, kInvalidUniqueId, kInvalidUniqueId, kInvalidUniqueId};
+  float mPortMaceHitTimes[8] = {};
+  float mPortMaceSceneryTime = -100.f;
+  bool mPortPufferGasLogged[2] = {};
+  void PortVrUpdateSmash(CStateManager& mgr, float dt);
+  void PortVrUpdateSwingSound(CStateManager& mgr, bool armed, float speed, float dt);
+  CSfxHandle mPortSwingSfx;
+  CVector3f mPortMacePrevAround = CVector3f::Zero();
+  float mPortSwingLevel = 0.f;
+  int mPortSwingBeam = -1;
+  bool mPortSwingLogged = false;
+  bool mPortSmashAirborne = false;
+  float mPortSmashAirTime = 0.f;
+  bool mPortVrOffTrigger = false;
+  bool mPortVrOffSqueeze = false;
+  float mPortVrGripHold = 0.f;
+  bool mPortVrNearCannon = false;
+  CVector3f mPortVrGripPos = CVector3f::Zero();
+  float mPortVrGrabRoll = 0.f;
+  int mPortVrGrabBoxBeam = -1;
+  void PortVrUpdateRoll(float dt);
+  void PortVrUpdateDash(CStateManager& mgr, float dt);
+  bool mPortDashWasHeld = false;
+  float mPortDashTime = 0.f;
+  float mPortDashCooldown = 0.f;
+  float mPortDashGlowFade = 0.f;
+  CVector3f mPortDashDir = CVector3f::Zero();
+  CVector3f mPortDashStart = CVector3f::Zero();
+  TUniqueId mPortDashGlowId = kInvalidUniqueId;
+  TUniqueId mPortDashOrbitTarget = kInvalidUniqueId;
+  float mPortDashOrbitSign = 1.f;
+  float mPortDashOrbitRadius = 0.f;
+  float mPortDashOrbitArc = 0.f;
+  void PortVrUpdateStomp(CStateManager& mgr, float dt);
+  bool mPortStompWasHeld = false;
+  float mPortStompCooldown = 0.f;
+  int mPortStompPhase = 0;
+  float mPortStompTimer = 0.f;
+  CVector3f mPortStompDropFlat = CVector3f::Zero();
+  void PortVrUpdateClimb(CStateManager& mgr, float dt);
+  void PortVrClimbRelease(CStateManager& mgr, const char* why, bool fling, bool jumped = false);
+  void PortVrUpdateThrown(CStateManager& mgr, float dt);
+  void PortVrUpdatePunch(CStateManager& mgr, float dt);
+  void PortVrUpdateBody(CStateManager& mgr, float dt);
+  void PortVrUpdateCollision(CStateManager& mgr, float dt);
+  CVector3f PortVrHandCollision(const CStateManager& mgr, const CVector3f& wrist, float dt);
+  void PortVrUpdateShieldPose(CStateManager& mgr, float dt);
+  bool mPortShieldUp = false;
+  bool mPortShieldGrabWas = false;
+  bool mPortShieldKeepCharge = false;
+  int mPortClimbMode = 0;
+  bool mPortClimbSqueezeUsed = false;
+  TUniqueId mPortClimbActor = kInvalidUniqueId;
+  CVector3f mPortClimbAnchor = CVector3f::Zero();
+  CVector3f mPortClimbHold = CVector3f::Zero();
+  CVector3f mPortClimbBeam = CVector3f::Zero();
+  bool mPortClimbBeamOn = false;
+  CVector3f mPortClimbVel = CVector3f::Zero();
+  CVector3f mPortClimbPrevPalm = CVector3f::Zero();
+  float mPortClimbStartZ = 0.f;
+  float mPortClimbCooldown = 0.f;
+  float mPortClimbTime = 0.f;
+  TUniqueId mPortClimbThrown = kInvalidUniqueId;
+  CVector3f mPortClimbThrowVel = CVector3f::Zero();
+  float mPortClimbThrowTime = 0.f;
+  void PortVrUpdateDrain(CStateManager& mgr, float dt);
+  void PortVrDrainStop(CStateManager& mgr, const char* why);
+  TCachedToken< CWeaponDescription > mPortDrainDesc;
+  bool mPortDrainDescAsked = false;
+  TUniqueId mPortDrainBeam = kInvalidUniqueId;
+  TUniqueId mPortDrainTarget = kInvalidUniqueId;
+  bool mPortDrainOn = false;
+  CSfxHandle mPortDrainSfx;
+  float mPortDrainTimer = 0.f;
+  float mPortDrainRespawn = 0.f;
+  float mPortDrainLastHp = 0.f;
+  float mPortDrainOwed = 0.f;
+  TCachedToken< CWeaponDescription > mPortStompWaveShot;
+  bool mPortStompWaveAsked = false;
+  void PortVrUpdateMetroid(CStateManager& mgr, float dt);
+  void PortMetroidSetForm(CStateManager& mgr, bool on, const char* why, float dt);
+  void PortMetroidFill(CStateManager& mgr, float healthLost);
+  void PortVrUpdateSword(CStateManager& mgr, float dt, bool want, bool big = false, float charge = 0.f);
+  bool mPortMetroidBindWas = false;
+  float mPortMetroidShotAt = -10.f;
+  float mPortSwordHeld = 0.f;
+  bool mPortSwordOn = false;
+  bool mPortSwordBig = false;
+  float mPortSwordTimer = 0.f;
+  float mPortSwordTime = 0.f;
+  CVector3f mPortSwordLastDir = CVector3f::Zero();
+  CSfxHandle mPortSwordSfx;
+  bool mPortBigChargeKept = false;
+  float mPortVrRollTarget = 0.f;
+  float mPortVrRollGrabTime = 0.f;
+  float mPortVrUnitsPerMeter = 1.f;
+  void PortMissileOverCharge(float dt, CStateManager& mgr);
+  float mPortAutofireTimer = 0.f;
+  bool mPortChargeLatch = false;
+  bool mPortBigChargePending = false;
+  bool mPortBigCharge = false;
+  bool mPortVrPin = false;
+  CTransform4f mPortVrPinGunLocal = CTransform4f::Identity();
   int mPortRapidShots;
   float mPortRapidTimer;
   bool mPortPointerAimValid;
   CVector3f mPortPointerAimPoint;
 
-  // Port: Remastered's muzzle flashes with no retail counterpart (missile, super missile, ice
-  // combo, the per-beam charged-shot flashes), imported as synthetic PARTs. Slot 0 missile,
-  // 1 super missile, 2 ice combo, 3..7 charged shot of beam 0..4; absent = not imported.
-  // Each is a CEffectModule started with limit 2 (CGunWeaponMP1::Fire 0xca2d3c,
-  // CAuxWeaponMP1::LaunchMissile). The aux flashes draw before the gun
-  // (CAuxWeapon::RenderEffectModules), the charged-shot ones after it (PostRenderGunFx).
   enum { kPortFlashCount = 8, kPortFirstChargeFlash = 3 };
   void PortInitFlashes();
   void PortStartFlash(int slot);
@@ -541,8 +643,6 @@ private:
   int mPortFlashToken[kPortFlashCount];
   CPortEffectSet mPortFlashGens[kPortFlashCount];
 
-  // Port: Remastered's UnderWaterBubblesWeaponFire module (CPlayerGunMP1 +0x760, timer +0x768),
-  // a synthetic PART; absent = not imported.
   void PortGenerateUnderWaterBubbles(CStateManager& mgr);
   void PortUpdateUnderWaterBubbles(float dt, CStateManager& mgr);
   rstl::optional_object< TLockedToken< CGenDescription > > mPortBubbleToken;
@@ -553,4 +653,4 @@ private:
 };
 CHECK_SIZEOF(CPlayerGun, 0x838)
 
-#endif // _CPLAYERGUN
+#endif

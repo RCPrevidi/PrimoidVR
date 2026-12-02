@@ -1,6 +1,3 @@
-// F1 overlay: Touch scrolling, the page and desktop windows, and DrawUI. State and helpers shared
-// with the other parts are in debug_ui_internal.h.
-
 #include "debug_ui_internal.h"
 
 #include "port_env.h"
@@ -14,6 +11,7 @@
 #include "port_build_info.h"
 #include "port_textures.h"
 #include "port_log.h"
+#include "port_log_file.h"
 #include <SDL3/SDL_timer.h>
 
 #include "MetroidPrime/Cameras/CCameraManager.hpp"
@@ -38,11 +36,10 @@
 
 namespace PortDebug {
 
-// State only this part uses.
 namespace {
 bool sAudioSettingsApplied = false;
 bool sPresentationSettingsApplied = false;
-} // namespace
+}
 
 bool IsResizeGrip(ImGuiWindow* window, ImGuiID id) {
   for (int n = 0; n < 4; ++n) {
@@ -54,18 +51,11 @@ bool IsResizeGrip(ImGuiWindow* window, ImGuiID id) {
   return false;
 }
 
-// ImGui has no touch scrolling: a finger dragged down a page presses whatever
-// it landed on and scrolls nothing. A mostly vertical drag is taken away from
-// the widget it began on (so a button under it does not fire on release) and
-// scrolls the window instead, and the finger's speed carries on as a fling
-// after it lifts. A mostly horizontal drag is left alone, so sliders still
-// work, and so are the scrollbar, a window being moved or resized, and drags
-// that start outside the content area. Runs after NewFrame, before any window.
 struct TouchScroll {
   ImGuiWindow* window = nullptr;
   bool decided = false;
   bool dragging = false;
-  float velocity = 0.f; // pixels per second, positive scrolls down
+  float velocity = 0.f;
 };
 TouchScroll sTouchScroll;
 
@@ -93,8 +83,6 @@ void UpdateTouchScroll() {
   if (io.MouseDown[0]) {
     if (!scroll.decided) {
       const ImVec2 delta = ImGui::GetMouseDragDelta(ImGuiMouseButton_Left, 0.f);
-      // A share of the font size rather than io.MouseDragThreshold's fixed
-      // pixels, which on a dense phone screen is a jitter, not a drag.
       const float threshold = g.FontSize * 0.6f;
       if (delta.x * delta.x + delta.y * delta.y < threshold * threshold) {
         return;
@@ -121,15 +109,12 @@ void UpdateTouchScroll() {
     }
     ImGui::SetScrollY(scroll.window, scroll.window->Scroll.y - io.MouseDelta.y);
     if (io.DeltaTime > 0.f) {
-      // Smoothed, so the last jittery frame before the finger lifts does not
-      // decide the whole fling.
       const float instant = -io.MouseDelta.y / io.DeltaTime;
       scroll.velocity += (instant - scroll.velocity) * 0.4f;
     }
     return;
   }
 
-  // Released: keep scrolling at the finger's speed, easing off.
   if (!scroll.dragging) {
     scroll.window = nullptr;
     return;
@@ -145,9 +130,6 @@ void UpdateTouchScroll() {
   scroll.velocity *= std::exp(-4.f * io.DeltaTime);
 }
 
-// A finger that lifts leaves ImGui's cursor where it was, so whatever was last
-// tapped stays drawn as hovered. Move the cursor off-screen once the release
-// has been seen; queued now, it lands on the next frame.
 void ClearTouchHover() {
   ImGuiIO& io = ImGui::GetIO();
   if (io.MouseSource == ImGuiMouseSource_TouchScreen && io.MouseReleased[0] &&
@@ -156,10 +138,6 @@ void ClearTouchHover() {
   }
 }
 
-// SDL's safe area, except that on Android the top edge only keeps clear of the
-// cutout and a visible status bar. SDL's also avoids the swipe-down band, which
-// Android reports even with the bars hidden, leaving a wide empty strip; the
-// back-gesture edges at the sides stay avoided.
 static bool DrawArea(SDL_Window* window, SDL_Rect* area) {
   if (!SDL_GetWindowSafeArea(window, area))
     return false;
@@ -178,9 +156,6 @@ static bool DrawArea(SDL_Window* window, SDL_Rect* area) {
   return true;
 }
 
-// Full screen inside the display's drawable area (clear of the notch and any
-// bar on screen), no title bar to drag, a Close button a thumb can hit, and a
-// page list down the side in place of a tab strip too narrow to tap.
 bool DrawPageWindow() {
   const ImGuiViewport* viewport = ImGui::GetMainViewport();
   ImVec2 pos = viewport->WorkPos;
@@ -191,7 +166,6 @@ bool DrawPageWindow() {
   if (window != nullptr && DrawArea(window, &safe) &&
       SDL_GetWindowSize(window, &windowWidth, &windowHeight) && windowWidth > 0 &&
       windowHeight > 0 && safe.w > 0 && safe.h > 0) {
-    // ImGui's display size need not be in window coordinates.
     const float sx = size.x / static_cast< float >(windowWidth);
     const float sy = size.y / static_cast< float >(windowHeight);
     pos = ImVec2(pos.x + safe.x * sx, pos.y + safe.y * sy);
@@ -205,11 +179,11 @@ bool DrawPageWindow() {
                                       ImGuiWindowFlags_NoScrollbar |
                                       ImGuiWindowFlags_NoScrollWithMouse;
   bool open = true;
-  if (ImGui::Begin("Metroid Prime Port##touch", nullptr, kFlags)) {
+  if (ImGui::Begin("Primoid VR###Metroid Prime Port##touch", nullptr, kFlags)) {
     const ImGuiStyle& style = ImGui::GetStyle();
     const char* const kClose = "Close";
     const float closeWidth = ImGui::CalcTextSize(kClose).x + style.FramePadding.x * 4.f;
-    const char* const kTitle = "Metroid Prime Port";
+    const char* const kTitle = "Primoid VR";
     ImGui::AlignTextToFramePadding();
     ImGui::TextUnformatted(kTitle);
     const char* const kBuild = MP_BUILD_REVISION;
@@ -222,7 +196,6 @@ bool DrawPageWindow() {
       ImGui::TextDisabled("%s", kBuild);
     }
 #if !defined(__ANDROID__)
-    // Only when it fits beside the title, the build and the Close button.
     const std::string keyHint = HotkeyHint();
     const char* const kKeys = keyHint.c_str();
     if (ImGui::GetContentRegionAvail().x > ImGui::CalcTextSize(kTitle).x + buildWidth +
@@ -244,7 +217,6 @@ bool DrawPageWindow() {
     if (const int jumpPage = TakeJumpPage(); jumpPage >= 0) {
       sPage = jumpPage;
     }
-    // MP_DEBUG_TAB=<name> opens on that page, for captures of the overlay.
     static bool sStartPending = true;
     if (sStartPending) {
       for (int i = 0; i < kDebugPageCount; ++i) {
@@ -271,7 +243,6 @@ bool DrawPageWindow() {
     }
     ImGui::EndChild();
     ImGui::SameLine();
-    // Keyed by page, so each page keeps its own scroll position.
     const bool searching = Searching();
     ImGui::PushID(searching ? -1 : sPage);
     if (ImGui::BeginChild("##page", ImVec2(0.f, 0.f), ImGuiChildFlags_Borders)) {
@@ -291,13 +262,12 @@ bool DrawPageWindow() {
 bool DrawDesktopWindow() {
   ImGui::SetNextWindowPos(ImVec2(8.f, 8.f), ImGuiCond_FirstUseEver);
   ImGui::SetNextWindowSize(ImVec2(440.f, 200.f), ImGuiCond_FirstUseEver);
-  if (port::EnvString("MP_DEBUG_TAB") != nullptr) // a capture wants to see the tab
+  if (port::EnvString("MP_DEBUG_TAB") != nullptr)
     ImGui::SetNextWindowSize(ImVec2(520.f, 620.f), ImGuiCond_Once);
   bool open = true;
-  if (ImGui::Begin("Metroid Prime Port", &open, ImGuiWindowFlags_MenuBar)) {
+  if (ImGui::Begin("Primoid VR###Metroid Prime Port", &open, ImGuiWindowFlags_MenuBar)) {
     if (ImGui::BeginMenuBar()) {
       ImGui::TextUnformatted(HotkeyHint().c_str());
-      // Only when it fits beside the hotkey hint.
       const ImGuiStyle& style = ImGui::GetStyle();
       if (ImGui::GetContentRegionAvail().x >
           ImGui::CalcTextSize(MP_BUILD_REVISION).x + style.ItemSpacing.x * 3.f) {
@@ -314,7 +284,6 @@ bool DrawDesktopWindow() {
       }
       ImGui::EndChild();
     } else if (ImGui::BeginTabBar("##debug_tabs", ImGuiTabBarFlags_FittingPolicyScroll)) {
-      // MP_DEBUG_TAB=<name> opens on that tab, for captures of the overlay.
       static bool sStartPending = true;
       const int jumpPage = TakeJumpPage();
       for (int i = 0; i < kDebugPageCount; ++i) {
@@ -336,24 +305,28 @@ bool DrawDesktopWindow() {
   return open;
 }
 
-// A key another program changed in the settings file while the game runs,
-// stored as LoadSettings stores it and applied the way the overlay's own
-// control applies it. Only the keys PrimedGun's launcher edits; any other
-// keeps the game's value, which its next save writes back. False when the key
-// was not applied.
 static bool ApplyChangedSetting(const std::string& key, const std::string& value) {
   if (key == "cannon_textures_applied") {
-    // A request rather than a setting (no save writes it back): the launcher
-    // copied cannon textures into the user pack, also when the slot number
-    // stayed the same (Remove Shine).
     PortTextures::RequestUserPackReload();
     return true;
   }
   if (key.compare(0, 3, "vr_") == 0) {
-    // Stored and handed to Aurora at once (vr_enabled waits for the next start).
     return PortVr::ApplyVrSetting(key, value);
   }
-  if (key == "vsync") {
+  if (key == "logging") {
+    ApplySetting(key, value);
+    const bool on = sLogFile || port::EnvFlag("MP_LOG");
+    if (on && !PortLogFile::Active()) {
+      PortLogFile::Start();
+    }
+    if (!on) {
+      PortLog::Write("metroid_prime_port: logging=0 changed in the settings file: log off until it is turned on\n");
+    }
+    PortLog::SetEnabled(on);
+#if !defined(__ANDROID__)
+    aurora_set_log_level(on ? LOG_DEBUG : LOG_FATAL);
+#endif
+  } else if (key == "vsync") {
     ApplySetting(key, value);
     ApplyVsync();
   } else if (key == "fullscreen") {
@@ -368,9 +341,6 @@ static bool ApplyChangedSetting(const std::string& key, const std::string& value
     ApplySetting(key, value);
     ApplyGraphicsQuality();
   } else if (key == "graphics_backend") {
-    // Read at window creation: kept for the next start, as the Video page's combo keeps
-    // it (sGraphicsBackendAtStart stays this run's, so the page says a restart applies
-    // it), and written back by the next save instead of the API this run started on.
     PortDebug::EGraphicsBackend backend = sGraphicsBackend;
     const auto choices = PortGraphicsBackend::Choices();
     if (!PortDebug::ParseGraphicsBackend(value, backend) ||
@@ -384,10 +354,6 @@ static bool ApplyChangedSetting(const std::string& key, const std::string& value
   return true;
 }
 
-// PrimedGun's launcher writes the settings file while the game runs. A few
-// times a second (or at once with `now`) the file's time and size are looked
-// at; when they changed, the keys whose value differs from what the game last
-// read or wrote are applied.
 void PollSettingsFile(bool now) {
   const uint64_t ms = SDL_GetTicks();
   if (!now && ms - sSettingsPollMs < 250) {
@@ -437,7 +403,6 @@ void DrawUI() {
   EnsureInitialized();
   PollSettingsFile(false);
 #if !defined(__ANDROID__)
-  // A launcher request opens (never toggles shut) the existing F1 panel.
   static Uint64 nextOptionsRequestPoll = 0;
   if (SDL_GetTicks() >= nextOptionsRequestPoll) {
     nextOptionsRequestPoll = SDL_GetTicks() + 250;
@@ -455,20 +420,14 @@ void DrawUI() {
   }
 #endif
   if (!sAudioSettingsApplied) {
-    // Apply the startup audio switches (MP_DISABLE_AI_AUDIO) once the backends are alive.
     sAudioSettingsApplied = true;
     SetAiAudioEnabled(sAiAudioEnabled);
     SetMusyxAudioEnabled(sMusyxAudioEnabled);
   }
   if (!sPresentationSettingsApplied) {
-    // Apply persisted vsync once the swapchain surface exists (first drawn
-    // frame), so the present mode is chosen from real surface capabilities.
     sPresentationSettingsApplied = true;
     ApplyVsync();
-    // The saved upscale sharpening, which nothing else sends until the scale changes.
     ApplyPresentSharpness();
-    // Saved per-pixel lighting: AuroraConfig has no field for it, and the setters
-    // only send it on change.
     aurora_set_per_pixel_lighting(sPerPixelLighting && !sOriginalExperience);
   } else if (EffectiveVsync() != sAppliedVsync) {
     ApplyVsync();
@@ -486,15 +445,12 @@ void DrawUI() {
   ProcessCardPicks();
   ProcessGpuDriverPick();
 #if !defined(__ANDROID__)
-  // Every frame, not only with the panel open: an importer stops when its
-  // output pipe fills.
   PortImporters::Poll();
 #endif
   FinishRemasteredImport();
   DrawMenuHintToast();
   DrawStaleImportToast();
   HoldBackgroundShadersOnFrontEnd();
-  // Top centre, stacked in this order.
   BeginTopToastStack();
   DrawDiscReadFailedAlert();
   DrawShaderCompilationToast();
@@ -511,8 +467,6 @@ void DrawUI() {
   }
   SyncGameOptions();
   if (!sVisible) {
-    // Changes from the pause menu or the console are saved at exit; log them when
-    // they're made, at most once a second.
     static auto sLastChangeLog = std::chrono::steady_clock::now();
     if (sSettingsDirty && sSettingsLogged && std::chrono::steady_clock::now() - sLastChangeLog > std::chrono::seconds(1)) {
       sLastChangeLog = std::chrono::steady_clock::now();
@@ -539,15 +493,10 @@ void DrawUI() {
   }
   UpdateMenuSounds(sVisible);
 
-  // Not while a control is held: a dragged slider changes a setting every frame, and
-  // rewriting the settings file each time is a flash write per frame on a phone. It is
-  // saved the frame the control is let go.
   if (sSettingsDirty && !ImGui::IsAnyItemActive()) {
-    // What the launcher wrote since the last poll first, or this save would
-    // write the game's old values over it.
     PollSettingsFile(true);
     SaveSettings();
   }
 }
 
-} // namespace PortDebug
+}

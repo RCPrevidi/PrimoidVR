@@ -30,7 +30,6 @@
 #ifdef TARGET_PC
 namespace {
 PortGuid PortBusterGuid(const char* uuid) {
-  // Textual UUID -> bytes_le, as the PVRT stores them (as CMorphBall.cpp's PortBallGuid).
   u8 raw[16];
   int n = 0;
   for (const char* p = uuid; *p != '\0' && n < 16; ++p) {
@@ -49,13 +48,12 @@ PortGuid PortBusterGuid(const char* uuid) {
   return g;
 }
 
-// The distance variable of BusterSwoosh1 / BusterSwoosh2 (CWaveBusterMP1 ctor 0x1025080).
 const PortGuid& PortBusterGuid(int i) {
   static const PortGuid g[2] = {PortBusterGuid("44874012-58ff-4f3e-b6d3-99b34c1c0ba4"),
                                 PortBusterGuid("bd478bca-850e-4813-8d44-44499a014c13")};
   return g[i];
 }
-} // namespace
+}
 #endif
 
 static const CVector3f kTargetNodePosition(0.f, -3.f, -1.5f);
@@ -105,6 +103,7 @@ CWaveBuster::CWaveBuster(const TToken< CWeaponDescription >& desc, EWeaponType t
 , x3d0_28_collidedWithWorld(true)
 #ifdef TARGET_PC
 , xPortSwooshGeneration(0)
+, xPortNodeScale(1.f)
 #endif
 {
 #ifdef TARGET_PC
@@ -118,7 +117,6 @@ CWaveBuster::CWaveBuster(const TToken< CWeaponDescription >& desc, EWeaponType t
 #endif
 #ifdef TARGET_PC
   PortSetOwnPresentation();
-  // Its light comes from this generator; Render's scope does not cover GetLight.
   x390_busterLightGen->PortSetBeamTint(CPlayerState::kBI_Wave);
   xPortBusterVar[0] = x384_busterSwoosh1Gen->PortGetRealHandle(PortBusterGuid(0));
   xPortBusterVar[1] = x388_busterSwoosh2Gen->PortGetRealHandle(PortBusterGuid(1));
@@ -202,6 +200,9 @@ bool CWaveBuster::UpdateBeamFrame(CStateManager& mgr, float dt) {
   x3b0_sourceRadius += x3b4_sourceRadiusRate * dt;
   x3c4_targetAngle += x3bc_targetAngleRate * dt;
   CVector3f sourceNode = kSourceNodePosition;
+#ifdef TARGET_PC
+  sourceNode = sourceNode * xPortNodeScale;
+#endif
   sourceNode[kDZ] *= (GetHomingTargetId() != kInvalidUniqueId ? 1.25f : 1.f) -
                      x3b0_sourceRadius * x3b0_sourceRadius;
   x318_bezierB = x2e8_originalXf * CTransform4f::RotateY(CRelAngle::FromRadians(x3ac_sourceAngle)) *
@@ -306,7 +307,6 @@ void CWaveBuster::Think(float dt, CStateManager& mgr) {
       x3d0_27_collided = true;
 #ifdef TARGET_PC
       if (!xPortImpactGen.null()) {
-        // T = n x d (n x forearm column when parallel), columns (T, n, n x T), at the hit point.
         const CVector3f n = result.GetPlane().GetNormal();
         CVector3f t = CVector3f::Cross(n, forward);
         if (t.MagSquared() == 0.f) {
@@ -345,12 +345,16 @@ void CWaveBuster::Think(float dt, CStateManager& mgr) {
   if (UpdateBeamFrame(mgr, dt)) {
     ResetBeam(true);
   }
+#ifdef TARGET_PC
+  const CVector3f targetNode = kTargetNodePosition * xPortNodeScale;
+#else
+  const CVector3f& targetNode = kTargetNodePosition;
+#endif
   const CVector3f target =
       x2c0_homingTargetId != kInvalidUniqueId && x3d0_26_trackingTarget
           ? GetTransform() * CTransform4f::RotateY(CRelAngle::FromRadians(x3c4_targetAngle)) *
-                kTargetNodePosition
-          : GetTranslation() +
-                kTargetNodePosition.GetZ() * GetTransform().GetForward().AsNormalized();
+                targetNode
+          : GetTranslation() + targetNode.GetZ() * GetTransform().GetForward().AsNormalized();
   if (x3a0_bezierBlend < 0.5f && GetHomingTargetId() != kInvalidUniqueId) {
     x324_bezierC = CVector3f::Lerp(x330_previousBezierC, target, x3a0_bezierBlend / 0.5f);
     x3a0_bezierBlend += 0.125f * dt;
@@ -402,7 +406,6 @@ void CWaveBuster::AddToRenderer(const CFrustumPlanes& planes, const CStateManage
 
 void CWaveBuster::Render(const CStateManager& mgr) const {
 #ifdef TARGET_PC
-  // The player's Wave combo, in the picked Wave colour (port_beam_colours.h).
   PortBeamColours::Scope beamScope(CPlayerState::kBI_Wave);
 #endif
   RenderSwooshes();
@@ -468,7 +471,6 @@ void CWaveBuster::RenderElectricSpiral() const {
   CVector3f bezierD = GetTranslation();
   float spiralOffset = x398_spiralOffset;
 #ifdef TARGET_PC
-  // Draw the spiral between the last two ticks when uncapped.
   const float t = CCameraManager::GetPresentationInterpolation();
   if (t >= 0.f && t < 1.f && PortDebug::ParticleInterpolation()) {
     SPortSpiral now;
@@ -552,8 +554,6 @@ void CWaveBuster::RenderSwooshes() const {
 #endif
 #ifdef TARGET_PC
   {
-    // Remastered binds both swooshes to the distance between the actor and the beam's origin
-    // every update (UpdateSwooshesAndSparks 0x1026dac: |GetTransform().translation - xf@0x3fc.translation|).
     const float distance = (GetTranslation() - origin).Magnitude();
     x384_busterSwoosh1Gen->PortBindReal(xPortBusterVar[0], distance);
     x388_busterSwoosh2Gen->PortBindReal(xPortBusterVar[1], distance);

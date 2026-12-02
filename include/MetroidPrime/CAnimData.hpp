@@ -94,19 +94,15 @@ public:
   }
   CParticleDatabase& GetParticleDB() { return x120_particleDB; }
   const CParticleDatabase& GetParticleDB() const { return x120_particleDB; }
-  // SetIsAnimating__9CAnimDataFb
   void SetAnimDir(EAnimDir dir) { x104_animDir = dir; }
   CAABox GetBoundingBox() const;
   CAABox GetBoundingBox(const CTransform4f& xf) const;
   CSegId GetLocatorSegId(const rstl::string& name) const;
   void ResetPOILists();
-  // GetAverageVelocity__9CAnimDataCFi
   void AdvanceParticles(const CTransform4f&, float, const CVector3f&, CStateManager&);
   void PoseSkinnedModel(const CSkinnedModel&, const CPoseAsTransforms&,
                         const rstl::optional_object< CVertexMorphEffect >&, const float*) const;
   void DrawSkinnedModel(const CSkinnedModel&, const CModelFlags&) const;
-  // InitializeCache__9CAnimDataFv
-  // FreeCache__9CAnimDataFv
   void SetInfraModel(const TLockedToken< CModel >&, const TLockedToken< CSkinRules >&);
   void SetXRayModel(const TLockedToken< CModel >&, const TLockedToken< CSkinRules >&);
   void SubstituteModelData(const TLockedToken< CSkinnedModel >&);
@@ -120,17 +116,14 @@ public:
   static void PrimitiveSetToTokenVector(const rstl::set< CPrimitive >&, rstl::vector< CToken >&,
                                         bool);
   void BuildPose();
-  // PreRender__9CAnimDataFv
   void SetupRender(const CSkinnedModel&, const rstl::optional_object< CVertexMorphEffect >&,
                    const float*) const;
-  // Render__9CAnimDataCFRC13CSkinnedModelRC11CModelFlagsRCQ24rstl37optional_object<18CVertexMorphEffect>PCf
   void Render(const CSkinnedModel&, const CModelFlags&,
               const rstl::optional_object< CVertexMorphEffect >&, const float*) const;
   void RenderAuxiliary(const CFrustumPlanes&) const;
   void RecalcPoseBuilder(const CCharAnimTime*) const;
   float GetAnimationDuration(int animIn) const;
   float GetAnimTimeRemaining(const rstl::string& name) const;
-  // IsAnimTimeRemaining__9CAnimDataCFfRCQ24rstl66basic_string<c,Q24rstl14char_traits<c>,Q24rstl17rmemory_allocator>
   bool IsAnimTimeRemaining(float, const rstl::string&) const;
   CTransform4f GetLocatorTransform(const rstl::string&, const CCharAnimTime*) const;
   CTransform4f GetLocatorTransform(CSegId, const CCharAnimTime*) const;
@@ -140,19 +133,14 @@ public:
   void SetPlaybackRate(float set);
   void MultiplyPlaybackRate(float scale);
   CCharAnimTime GetTimeOfUserEvent(EUserEventType type, const CCharAnimTime& time) const;
-  // GetAdvancementDeltas__9CAnimDataCFRC13CCharAnimTimeRC13CCharAnimTime
   void Touch(const CSkinnedModel&, int) const;
   void InitializeEffects(CStateManager&, TAreaId, const CVector3f&);
-  // SetPhase__9CAnimDataFf -> SetPhase__11IAnimReaderFf
   void SetPhase(float ph);
   void AddAdditiveAnimation(uint idx, float weight, bool active, bool fadeOut);
   void DelAdditiveAnimation(uint idx);
   bool IsAdditiveAnimation(uint idx) const;
   const rstl::rc_ptr< CAnimTreeNode >& GetAdditiveAnimationTree(uint idx) const;
   const rstl::ncrc_ptr< CAnimTreeNode >& GetRootAnimationTree() const;
-  // GetAnimationTree__9CAnimDataCFv
-  // AnimationTree__9CAnimDataFv
-  // IsAdditiveAnimation__9CAnimDataCFUi
   bool IsAdditiveAnimationAdded(uint idx) const;
   CAdvancementDeltas UpdateAdditiveAnims(float);
   CAdvancementDeltas AdvanceAdditiveAnims(float);
@@ -160,50 +148,24 @@ public:
   void AddAdditiveSegData(const CSegIdList&, CSegStatementSet&) const;
   int GetEventResourceIdForAnimResourceId(int id) const;
   rstl::rc_ptr< CAnimationManager > GetAnimationManager();
-  // SetPoseValid__9CAnimDataFb
 
   float GetAdditiveAnimationWeight(uint idx);
 
   short GetCurrentAnimation() const { return x208_currentAnim; }
   const CCharacterInfo& GetCharacterInfo() const { return xc_charInfo; }
   const CCharLayoutInfo* GetCharLayoutInfo() const { return *xcc_layoutData; }
-  // GetDeltaRotation__9CAnimDataCFv
-  // GetDeltaOffset__9CAnimDataCFv
-  // IsDeltaOffsetInUse__9CAnimDataCFv
-  // GetAdvancementDeltas__19CAdvancementResultsCFv
-  // SetDeltaRotation__9CAnimDataFRC11CQuaternionb
-  // SetDeltaOffset__9CAnimDataFRC9CVector3fb
-  // SetDeltaOffsetInUse__9CAnimDataFv
-  // IsDeltaRotationInUse__9CAnimDataCFv
-  // IsDeltaOffsetPrimed__9CAnimDataCFv
-  // GetAnimDir__9CAnimDataCFv
-  // GetIsLoop__9CAnimDataCFv
-  // IsAnimating__9CAnimDataCFv
   void SetPoseBuilderValid(bool valid) { x220_30_poseBuilt = valid; }
   rstl::rc_ptr< CAnimationManager > GetAnimationManager() const;
-  // GetPoseValid__9CAnimDataCFv
-  // GetPoseBuilderValid__9CAnimDataCFv
   rstl::ncrc_ptr< CAnimSysContext > GetAnimSysContext() const;
-  // CacheInt32PoiList__9CAnimDataFRC13CCharAnimTimeiRCQ24rstl25ncrc_ptr<13CAnimTreeNode>
 
   const rstl::optional_object< TLockedToken< CSkinnedModelWithAvgNormals > >& GetIceModel() const {
     return xe4_iceModelData;
   }
   const CPASDatabase& GetPASDatabase() const { return xc_charInfo.GetPASDatabase(); }
-  // EnableLooping__9CAnimDataFb
-  // GetSkinnedModel__9CAnimDataCFv
-  // GetXRayModel__9CAnimDataCFv
-  // GetInfraModel__9CAnimDataCFv
   const CPoseAsTransforms& GetPose() const { return x224_pose; }
   CHierarchyPoseBuilder& PoseBuilder() const { return x2fc_poseBuilder; }
   float GetPlaybackRate() const { return x200_speedScale; }
-  // Pose__9CAnimDataFv
   const CHierarchyPoseBuilder& GetPoseBuilder() const { return x2fc_poseBuilder; }
-
-  // CacheSoundPoiList__9CAnimDataFRCQ24rstl25ncrc_ptr<13CAnimTreeNode>RC13CCharAnimTimei
-  // CacheParticlePoiList__9CAnimDataFRCQ24rstl25ncrc_ptr<13CAnimTreeNode>RC13CCharAnimTimei
-  // CacheBoolPoiList__9CAnimDataFRCQ24rstl25ncrc_ptr<13CAnimTreeNode>RC13CCharAnimTimei
-  // CacheInt32PoiList__9CAnimDataFRCQ24rstl25ncrc_ptr<13CAnimTreeNode>RC13CCharAnimTimei
 
   void SetParticleLightIdx(int lightIdx) { x21c_particleLightIdx = lightIdx; }
 
@@ -211,26 +173,20 @@ public:
   static void FreeCache();
 
 #ifdef TARGET_PC
-  // Port: pose smoothing between ticks (docs/FRAME_INTERPOLATION.md, phase 3).
-  // The pose skinning should draw: a blend of the last two tick poses while a
-  // presented frame is drawn, otherwise the sim pose.
   const CPoseAsTransforms& PortPresentedPose() const;
-  // SetAnimation through the ANCS transition, but a transition the ANCS leaves as a snap
-  // cross-fades over `blendSeconds` instead (the third-person body's clip changes).
+  static void PortSetPresentBuilt(const CAnimData* data);
   void PortSetAnimationBlended(const CAnimPlaybackParms& parms, float blendSeconds);
-  // Makes the next PreRender sample the tree again (after a SetPhase with no advance).
   void PortInvalidatePose() {
     x220_31_poseCached = false;
     x220_30_poseBuilt = false;
   }
   struct SPortPoseHistory;
-  // Owns xPortPoseHistory; never copied.
   CAnimData(const CAnimData&) = delete;
   CAnimData& operator=(const CAnimData&) = delete;
 #endif
 
 private:
-  friend struct PortStateCodec; // save states (platform/port_savestate_fields.cpp)
+  friend struct PortStateCodec;
 #ifdef TARGET_PC
   void PortNotePoseBuild();
 #endif
@@ -281,8 +237,7 @@ private:
   static rstl::reserved_vector< CInt32POINode, 16 > mInt32POINodes;
   static rstl::reserved_vector< CParticlePOINode, 20 > mParticlePOINodes;
   static rstl::reserved_vector< CSoundPOINode, 20 > mSoundPOINodes;
-  // in cpp -> rstl::reserved_vector< CInt32POINode, 16 > sInt32TransientCache;
 };
 CHECK_SIZEOF(CAnimData, 0x434 + 0x144)
 
-#endif // _CANIMDATA
+#endif

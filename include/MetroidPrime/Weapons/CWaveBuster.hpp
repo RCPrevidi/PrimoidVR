@@ -14,15 +14,13 @@ class CParticleSwoosh;
 class CSwooshDescription;
 
 class CWaveBuster : public CGameProjectile {
-  friend struct PortEntitySchema; // save-state field schema (platform/include/port_entity_schema.h)
+  friend struct PortEntitySchema;
 public:
-  // CEntity
   ~CWaveBuster() override;
   DECLARE_TYPES_MATCH_OR_ACCEPT;
   void Think(float dt, CStateManager& mgr) override;
   void AcceptScriptMsg(EScriptObjectMessage msg, TUniqueId sender, CStateManager& mgr) override;
 
-  // CActor
   void AddToRenderer(const CFrustumPlanes& planes, const CStateManager& mgr) const override;
   void Render(const CStateManager& mgr) const override;
   rstl::optional_object< CAABox > GetTouchBounds() const override;
@@ -35,6 +33,12 @@ public:
   void UpdateFx(const CTransform4f& xf, float dt, CStateManager& mgr);
   void ResetBeam(bool deactivate);
   bool IsFiring() const { return x3d0_24_firing; }
+#ifdef TARGET_PC
+  void PortSetDrain(float nodeScale) {
+    xPortNodeScale = nodeScale;
+    x3a0_bezierBlend = 0.5f;
+  }
+#endif
 
 private:
   float GetViewAngleToTarget(CVector3f& direction, const CActor& actor) const;
@@ -88,11 +92,8 @@ private:
   bool x3d0_27_collided : 1;
   bool x3d0_28_collidedWithWorld : 1;
 #ifdef TARGET_PC
-  // RenderSwooshes spins the swooshes and spawns sparks on every draw, which
-  // retail did once per 60 Hz frame; uncapped frames do it once per tick.
   mutable uint xPortSwooshGeneration;
-  // Presentation smoothing (particle_interpolation): the spiral the last two
-  // ticks drew.
+  float xPortNodeScale;
   struct SPortSpiral {
     SPortSpiral() : xf(CTransform4f::Identity()), offset(0.f) {}
     CTransform4f xf;
@@ -102,10 +103,7 @@ private:
     float offset;
   };
   mutable PortTickPair< SPortSpiral > xPortSpiral;
-  // Remastered's BusterImpact (a synthetic PART; null when the mod lacks it): emits at the point
-  // the beam hits, oriented by the hit normal (CWaveBusterMP1::Think 0x010262e0).
   rstl::single_ptr< CElementGen > xPortImpactGen;
-  // Handles of BusterSwoosh1/2's distance variable (kPortNoVar when the gen isn't Remastered).
   u16 xPortBusterVar[2];
 #endif
 };
@@ -113,4 +111,4 @@ CHECK_SIZEOF(CWaveBuster, (VERSION >= VERSION_GM8P_00 && VERSION != VERSION_GM8E
                            : VERSION >= VERSION_GM8P_00                             ? 0x3e8
                                                                                     : 0x3d8))
 
-#endif // _CWAVEBUSTER
+#endif

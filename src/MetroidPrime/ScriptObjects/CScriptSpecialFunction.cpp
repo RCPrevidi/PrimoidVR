@@ -48,6 +48,172 @@
 #include "math.h"
 #include "rstl/optional_object.hpp"
 
+#ifdef TARGET_PC
+#include <chrono>
+#include "MetroidPrime/CExplosion.hpp"
+#include "MetroidPrime/Player/CPlayer.hpp"
+#include "Kyoto/Particles/CElementGen.hpp"
+#include "MetroidPrime/CHealthInfo.hpp"
+#include "MetroidPrime/Enemies/CPatterned.hpp"
+#include "port_log.h"
+#include "Kyoto/CResFactory.hpp"
+#include "MetroidPrime/Tweaks/CTweakGunRes.hpp"
+
+namespace {
+const CAssetId kPortPodPart = 0x7909612F;
+const CAssetId kPortShroomPart = 0x13F23AB1;
+struct SPortBlastNote {
+  bool valid = false;
+  double time = 0.0;
+  CVector3f pos = CVector3f::Zero();
+  CAssetId part = kInvalidAssetId;
+  CVector3f scale = CVector3f(1.f, 1.f, 1.f);
+  CDamageInfo damage;
+  uint editor = 0;
+};
+SPortBlastNote sPortLastEffect;
+SPortBlastNote sPortLastRadial;
+
+double PortBlastNow() {
+  return std::chrono::duration< double >(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void PortTryPairBlast() {
+  if (!sPortLastEffect.valid || !sPortLastRadial.valid) {
+    return;
+  }
+  const double dt = sPortLastEffect.time - sPortLastRadial.time;
+  if (dt > 0.35 || dt < -0.35 || (sPortLastEffect.pos - sPortLastRadial.pos).Magnitude() > 4.f) {
+    return;
+  }
+  PortLog::Write("[vr] blast pair: effect %08X x%.2f (editor %08X) + radial damage %.1f r %.1f, weapon %d (editor %08X)\n",
+                 uint(sPortLastEffect.part), sPortLastEffect.scale.GetX(), sPortLastEffect.editor,
+                 sPortLastRadial.damage.GetDamage(),
+                 sPortLastRadial.damage.GetRadius(), int(sPortLastRadial.damage.GetWeaponMode().GetType()),
+                 sPortLastRadial.editor);
+  sPortLastEffect.valid = false;
+  sPortLastRadial.valid = false;
+}
+}
+
+void PortNoteEffectActivated(CAssetId part, const CVector3f& pos, const CVector3f& scale, uint editor) {
+  if (part == kInvalidAssetId) {
+    return;
+  }
+  sPortLastEffect.valid = true;
+  sPortLastEffect.time = PortBlastNow();
+  sPortLastEffect.pos = pos;
+  sPortLastEffect.part = part;
+  sPortLastEffect.scale = scale;
+  sPortLastEffect.editor = editor;
+  PortTryPairBlast();
+}
+
+void PortNoteRadialDamage(const CVector3f& pos, const CDamageInfo& damage, uint editor) {
+  sPortLastRadial.valid = true;
+  sPortLastRadial.time = PortBlastNow();
+  sPortLastRadial.pos = pos;
+  sPortLastRadial.damage = damage;
+  sPortLastRadial.editor = editor;
+  PortTryPairBlast();
+}
+
+namespace {
+TLockedToken< CGenDescription >* sPortPodTok = nullptr;
+TLockedToken< CGenDescription >* sPortShroomTok = nullptr;
+
+TLockedToken< CGenDescription >* PortLockBlastEffect(CAssetId part) {
+  return rs_new TLockedToken< CGenDescription >(gpSimplePool->GetObj(SObjectTag('PART', part)));
+}
+
+bool PortSpawnKnownBlast(CStateManager& mgr, CAssetId part, const char* what,
+                         const CDamageInfo& damage, const CVector3f& pos, TUniqueId owner,
+                         float damageScale, float size,
+                         TLockedToken< CGenDescription >*& token, bool bombLook) {
+  const bool canDraw = gpResourceFactory != nullptr && gpResourceFactory->CanBuild(SObjectTag('PART', part));
+  const bool haveEffect = canDraw && !bombLook;
+  if (haveEffect && token == nullptr) {
+    token = PortLockBlastEffect(part);
+  }
+  const TLockedToken< CGenDescription > effect =
+      haveEffect ? *token
+                 : TLockedToken< CGenDescription >(gpSimplePool->GetObj(SObjectTag('PART', gpTweakGunRes->x2c_bombExplode)));
+  const TUniqueId id = mgr.AllocateUniqueId();
+  if (CExplosion* explosion = rs_new CExplosion(
+          effect, id, true, CEntityInfo(mgr.GetPlayer()->GetCurrentAreaId(), CEntity::NullConnectionList),
+          rstl::string_l(""), CTransform4f::Translate(pos), 1, CVector3f(1.f, 1.f, 1.f) * size,
+          CColor::White())) {
+    mgr.AddObject(explosion);
+  }
+  if (damageScale > 0.f) {
+    CDamageInfo blast(damage.GetWeaponMode(), damage.GetDamage() * damageScale,
+                      damage.GetRadius() * size, damage.GetKnockBackPower());
+    blast.SetRadiusDamage(damage.GetRadiusDamage() * damageScale);
+    mgr.ApplyDamageToWorld(owner, *mgr.GetPlayer(), pos, blast,
+                           CMaterialFilter::MakeIncludeExclude(CMaterialList(kMT_Solid),
+                                                               CMaterialList(0)));
+  }
+  return true;
+}
+
+CDamageInfo PortBlastFallback(const CWeaponMode& mode, float damage, float radius) {
+  CDamageInfo info(mode, damage, radius, damage);
+  info.SetRadiusDamage(damage);
+  return info;
+}
+}
+
+bool PortSpawnPodKaboom(CStateManager& mgr, const CVector3f& pos, TUniqueId owner, float damageScale,
+                        bool bombLook) {
+  return PortSpawnKnownBlast(mgr, kPortPodPart, "pod kaboom",
+                             PortBlastFallback(CWeaponMode::Plasma(), 10.f, 10.f), pos, owner, damageScale,
+                             1.f, sPortPodTok, bombLook);
+}
+
+bool PortSpawnShroomBurst(CStateManager& mgr, const CVector3f& pos, TUniqueId owner, float damageScale,
+                          float size, bool bombLook) {
+  return PortSpawnKnownBlast(mgr, kPortShroomPart, "shroom burst",
+                             PortBlastFallback(CWeaponMode::Power(), 7.f, 7.5f), pos, owner, damageScale,
+                             size, sPortShroomTok, bombLook);
+}
+
+float PortShroomBurstDamage() {
+  return PortBlastFallback(CWeaponMode::Power(), 7.f, 7.5f).GetDamage();
+}
+
+void PortApplyKnownBlastDamage(CStateManager& mgr, bool pod, const CVector3f& pos, TUniqueId owner,
+                               float damageScale, float size) {
+  const CDamageInfo known = pod ? PortBlastFallback(CWeaponMode::Plasma(), 10.f, 10.f)
+                                : PortBlastFallback(CWeaponMode::Power(), 7.f, 7.5f);
+  CDamageInfo blast(known.GetWeaponMode(), known.GetDamage() * damageScale, known.GetRadius() * size, 0.f);
+  blast.SetRadiusDamage(known.GetRadiusDamage() * damageScale);
+  mgr.ApplyDamageToWorld(owner, *mgr.GetPlayer(), pos, blast,
+                         CMaterialFilter::MakeIncludeExclude(CMaterialList(kMT_Solid), CMaterialList(0)));
+}
+
+void PortTickBlasts(CStateManager& mgr) {
+  static double sNextTry = 0.0;
+  if ((sPortPodTok != nullptr && sPortShroomTok != nullptr) || gpResourceFactory == nullptr) {
+    return;
+  }
+  const double now = PortBlastNow();
+  if (now >= sNextTry) {
+    sNextTry = now + 1.0;
+    const struct {
+      CAssetId part;
+      TLockedToken< CGenDescription >** token;
+      const char* what;
+    } effects[] = {{kPortPodPart, &sPortPodTok, "pod kaboom"}, {kPortShroomPart, &sPortShroomTok, "shroom burst"}};
+    for (const auto& e : effects) {
+      if (*e.token == nullptr && gpResourceFactory->CanBuild(SObjectTag('PART', e.part))) {
+        *e.token = PortLockBlastEffect(e.part);
+        PortLog::Write("[vr] %s: effect %08X preloaded\n", e.what, uint(e.part));
+      }
+    }
+  }
+}
+#endif
+
 CScriptSpecialFunction::CScriptSpecialFunction(
     TUniqueId uid, const rstl::string& name, const CEntityInfo& info, const CTransform4f& xf,
     ESpecialFunction func, const rstl::string& lcName, float f1, float f2, float f3, float f4,
@@ -83,9 +249,6 @@ CScriptSpecialFunction::CScriptSpecialFunction(
 , x1e4_25_spinnerCanMove(false)
 , x1e4_26_sfx2Played(true)
 , x1e4_27_sfx3Played(false)
-// , x1e4_28_frustumEntered(false)
-// , x1e4_29_frustumExited(false)
-// , x1e4_30_(false)
 , x1e4_31_inAreaDamage(false)
 , x1e5_24_doSave(false)
 , x1e5_25_playerInArea(false)
@@ -167,7 +330,6 @@ void CScriptSpecialFunction::AddToRenderer(const CFrustumPlanes&, const CStateMa
 
   if (xe8_function == kSF_FogVolume && x1e4_30_) {
 #ifdef TARGET_PC
-    // Remastered's special function draws no fog volume (PortRoomEnv::FogOwnsRoom).
     if (PortRoomEnv::FogOwnsRoom()) {
       return;
     }
@@ -241,7 +403,7 @@ public:
     return false;
   }
 };
-} // namespace
+}
 
 void CScriptSpecialFunction::AcceptScriptMsg(EScriptObjectMessage msg, TUniqueId uid,
                                              CStateManager& mgr) {
@@ -319,8 +481,6 @@ void CScriptSpecialFunction::AcceptScriptMsg(EScriptObjectMessage msg, TUniqueId
         pState.SetPickup(CPlayerState::kIT_Missiles,
                          pState.GetItemCapacity(CPlayerState::kIT_Missiles));
 #ifdef TARGET_PC
-        // Port: an Archipelago seed's missile stations refill power bombs too
-        // (randomprime's missileStationPbRefill, on in every seed).
         if (PortAp::SeedGivesStartItems()) {
           pState.SetPickup(CPlayerState::kIT_PowerBombs,
                            pState.GetItemCapacity(CPlayerState::kIT_PowerBombs));
@@ -419,6 +579,9 @@ void CScriptSpecialFunction::AcceptScriptMsg(EScriptObjectMessage msg, TUniqueId
       if (msg == kSM_Action) {
         CDamageInfo dInfo = x11c_damageInfo;
         dInfo.SetRadius(xfc_float1);
+#ifdef TARGET_PC
+        PortNoteRadialDamage(GetTranslation(), dInfo, GetEditorId().value);
+#endif
         mgr.ApplyDamageToWorld(
             GetUniqueId(), *this, GetTranslation(), dInfo,
             CMaterialFilter::MakeIncludeExclude(CMaterialList(kMT_Solid), CMaterialList(0)));
@@ -493,7 +656,6 @@ void CScriptSpecialFunction::AcceptScriptMsg(EScriptObjectMessage msg, TUniqueId
         }
       } break;
       }
-      // Fall through to the density controller.
     }
     case kSF_EnvFxDensityController: {
       if (msg == kSM_Action) {
@@ -633,7 +795,6 @@ void CScriptSpecialFunction::AcceptScriptMsg(EScriptObjectMessage msg, TUniqueId
 
 bool CScriptSpecialFunction::ShouldSkipCinematic(CStateManager& mgr) const {
 #ifdef TARGET_PC
-  // Skippable cutscenes (randomprime): skip even if never watched.
   if (PortSkipCutscenes::Active())
     return true;
 #endif
@@ -672,9 +833,6 @@ void CScriptSpecialFunction::ThinkSaveStation(float, CStateManager& mgr) {
       SendScriptMsgs(kSS_MaxReached, mgr, kSM_None);
     } else {
       SendScriptMsgs(kSS_Zero, mgr, kSM_None);
-      // Port: a randomizer seed warps to its start room when the save prompt
-      // chose "Warp to start", or declined with L and R held (randomprime's
-      // patch_warp_to_start).
       const CControllerGamepadData& pad = gpController->GetGamepadData(0);
       const bool chosen = CSaveGameScreen::PortTakeWarpToStart();
       uint32_t startWorld = 0;
@@ -682,7 +840,6 @@ void CScriptSpecialFunction::ThinkSaveStation(float, CStateManager& mgr) {
       if ((chosen || (pad.GetButton(kBU_L).GetIsPressed() && pad.GetButton(kBU_R).GetIsPressed())) &&
           PortAp::WarpToStart(startWorld, startArea)) {
         PortDebug::RequestWorldTeleport(startWorld, startArea);
-        // The Impact Crater's relay would bring Samus back in at this station.
         if (mgr.GetWorld()->GetAreaAlways(GetCurrentAreaId()).GetAreaAssetId() == 0x93668996) {
           const TUniqueId relay = mgr.GetIdForScript(TEditorId(0x00000093));
           if (mgr.ObjectById(relay) != nullptr) {
@@ -721,7 +878,6 @@ void CScriptSpecialFunction::ThinkIntroBossRingController(float dt, CStateManage
     }
     CalculateRenderBounds();
     if (minMag) {
-      // Never actually happens
       for (int i = 0; i < x198_ringControllers.size(); ++i) {
         if (CEntity* ent = mgr.ObjectById(x198_ringControllers[i].x0_id)) {
           ent->SetActive(false);
@@ -825,9 +981,6 @@ void CScriptSpecialFunction::ThinkSpinnerController(float dt, CStateManager& mgr
   const float pointOneByDt = 0.1f * dt;
   const float twoByDt = 2.f * dt;
 #ifdef TARGET_PC
-  // The push is added once per tick but the decay is per second, so off 60 Hz the push is
-  // scaled to keep the 60 Hz lift per second (at 30 Hz a power shot did not move the
-  // Sunchamber mirrors and a missile no longer raised them fully).
   const float pushScale = PortDebug::TickPeriod() * 60.f;
 #else
   const float pushScale = 1.f;
@@ -930,7 +1083,6 @@ void CScriptSpecialFunction::ThinkSpinnerController(float dt, CStateManager& mgr
           x1e4_26_sfx2Played = false;
         }
 
-        // Retail samples the average before updating it with the current movement.
         rstl::optional_object< float > previousAverage = x184_.GetAverage();
 
         if (noSfxPlayed) {

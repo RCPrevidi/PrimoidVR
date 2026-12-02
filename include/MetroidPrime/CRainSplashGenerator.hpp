@@ -66,6 +66,9 @@ public:
   void Update(float dt, CStateManager& mgr);
   void Draw(const CTransform4f& xf) const;
   void GeneratePoints(const CVector3f* vertices, const CVector3f* normals, int count);
+#ifdef TARGET_PC
+  bool PortWantsPoints() const { return x48_25_raining && x20_generateTimer > x24_generateInterval; }
+#endif
 
 private:
   rstl::vector< SRainSplash > x0_rainSplashes;
@@ -93,4 +96,4 @@ private:
 };
 CHECK_SIZEOF(CRainSplashGenerator, 0x4c)
 
-#endif // _CRAINSPLASHGENERATOR
+#endif

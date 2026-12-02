@@ -32,11 +32,18 @@ CPlasmaBeam::CPlasmaBeam(const CAssetId characterId, const EWeaponType type,
 , x230_fireShotDelayTimer(0.f)
 , x234_fireShotDelay(0.f)
 , x238_lightingResetDelayTimer(0.f)
-, x23c_stateArea(kInvalidAreaId) {}
+, x23c_stateArea(kInvalidAreaId)
+#ifdef TARGET_PC
+, mPortHeatShimmer(gpSimplePool->GetObj("ShotSmoke"))
+#endif
+{}
 
 CPlasmaBeam::~CPlasmaBeam() {}
 
 void CPlasmaBeam::ReInitVariables() {
+#ifdef TARGET_PC
+  mPortHeatShimmerGen = nullptr;
+#endif
   x228_chargeFx = nullptr;
   x22c_24_loaded = false;
   x1cc_enabledSecondaryEffect = kSFT_None;
@@ -45,6 +52,11 @@ void CPlasmaBeam::ReInitVariables() {
 bool CPlasmaBeam::IsFiring(const CStateManager& mgr) const { return x234_fireShotDelay > 0.f; }
 
 void CPlasmaBeam::PostRenderGunFx(const CStateManager& mgr, const CTransform4f& xf) {
+#ifdef TARGET_PC
+  if (mPortHeatShimmerGen.get()) {
+    mPortHeatShimmerGen->Render();
+  }
+#endif
   if (x228_chargeFx.get() && x1cc_enabledSecondaryEffect != kSFT_None)
     x228_chargeFx->Render();
   CGunWeapon::PostRenderGunFx(mgr, xf);
@@ -52,6 +64,18 @@ void CPlasmaBeam::PostRenderGunFx(const CStateManager& mgr, const CTransform4f& 
 
 void CPlasmaBeam::UpdateGunFx(const bool shotSmoke, const float dt, const CStateManager& mgr,
                               const CTransform4f& xf) {
+#ifdef TARGET_PC
+  if (!mPortHeatShimmerGen.get() && CGunWeapon::IsLoaded() && mPortHeatShimmer.TryCache()) {
+    mPortHeatShimmerGen = rs_new CElementGen(mPortHeatShimmer);
+    mPortHeatShimmerGen->SetParticleEmission(true);
+  }
+  if (mPortHeatShimmerGen.get()) {
+    const CTransform4f locator =
+        x10_solidModelData->GetScaledLocatorTransform(rstl::string_l(skMuzzleLocator));
+    mPortHeatShimmerGen->SetGlobalTranslation(locator.GetTranslation() + PortDreadMuzzleShift());
+    mPortHeatShimmerGen->Update(dt);
+  }
+#endif
   if (x228_chargeFx.get() && x1cc_enabledSecondaryEffect != kSFT_None) {
     if (x228_chargeFx->IsSystemDeletable())
       x1cc_enabledSecondaryEffect = kSFT_None;
@@ -92,9 +116,8 @@ void CPlasmaBeam::Fire(const bool underwater, const float dt,
                        const float chargeFactor2) {
   bool fired = false;
 #ifdef TARGET_PC
-  // CPlasmaBeamMP1::Fire: Remastered fires both shots 0.2 down the gun's up axis.
   CTransform4f shotXf = xf;
-  if (PortRemasteredMuzzle()) {
+  if (PortRemasteredMuzzle() && !mPortDreadCannon) {
     shotXf.SetTranslation(xf.GetTranslation() + xf.GetUp() * -0.2f);
   }
 #else
@@ -130,8 +153,6 @@ void CPlasmaBeam::Fire(const bool underwater, const float dt,
 }
 
 #ifdef TARGET_PC
-// Stacked: a charged Plasma shot passes 1 as its scale factor, like Fire; the normal shot's
-// own fire-rate delay is not applied (the lead beam's cycle decides when to fire).
 void CPlasmaBeam::PortFireStackedProjectile(const bool underwater, const float dt,
                                             const CPlayerState::EChargeStage chargeState,
                                             const CTransform4f& xf, CStateManager& mgr,
@@ -171,11 +192,18 @@ void CPlasmaBeam::AcceptScriptMsg(EScriptObjectMessage msg, TUniqueId sender, CS
 void CPlasmaBeam::Load(CStateManager& mgr, const bool subtypeBasePose) {
   CGunWeapon::Load(mgr, subtypeBasePose);
   x21c_plasma2nd1.Lock();
+#ifdef TARGET_PC
+  mPortHeatShimmer.Lock();
+#endif
 }
 
 void CPlasmaBeam::Unload(CStateManager& mgr) {
   CGunWeapon::Unload(mgr);
   x21c_plasma2nd1.Unlock();
+#ifdef TARGET_PC
+  mPortHeatShimmerGen = nullptr;
+  mPortHeatShimmer.Unlock();
+#endif
   DeleteBeam(mgr);
   ReInitVariables();
 }

@@ -163,7 +163,7 @@ inline std::string HandshakePayload(const std::string& appId) {
 }
 
 inline std::string ActivityPayload(long pid, const Presence& presence, const std::string& nonce) {
-  const std::string defaultText = "Metroid Prime native port";
+  const std::string defaultText = "Primoid VR";
   port::JsonWriter json;
   json.BeginObject().Key("cmd").String("SET_ACTIVITY").Key("args").BeginObject().Key("pid").Number(pid);
   json.Key("activity").BeginObject();

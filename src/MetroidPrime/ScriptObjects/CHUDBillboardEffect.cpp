@@ -25,6 +25,7 @@
 
 #include "port_debug.h"
 #ifdef TARGET_PC
+#include "port_vr_helmet.h"
 #include "vr/vr_view.h"
 #endif
 
@@ -75,8 +76,6 @@ CHUDBillboardEffect::CHUDBillboardEffect(
   xe8_generator->SetModulationColor(color);
   xe8_generator->SetLocalScale(xf8_localScale);
 #ifdef TARGET_PC
-  // PortVr: drawn between VrBeginVisorDraw and VrEndVisorDraw (vr/vr_view.h), by the renderer's
-  // sorted list (AddToRenderer) or by Render below.
   xe8_generator->PortSetVisor(true);
 #endif
 }
@@ -100,16 +99,7 @@ void CHUDBillboardEffect::PreRender(CStateManager& mgr, const CFrustumPlanes& fr
       !PortDebug::HideVisorEffects()) {
     CTransform4f camXf = mgr.GetCameraManager()->GetCurrentCameraTransform(mgr);
 #ifdef TARGET_PC
-    // PortVr: the effect stays in the game camera's space, as on the TV, and is drawn on the visor
-    // route (the generator is marked in the ctor), which the eyes see head-locked: it follows the
-    // head exactly, roll included. Placed ahead of a CPU head pose instead, it lagged the eyes,
-    // dropped the head's roll and, 0.01 units past the near plane, was clipped by a few
-    // millimetres of head movement.
     if (xPortManagedType == 4) {
-      // Remastered places the goo manager's effect in HUD space (CHUDVisorEffectData): x right
-      // and y up on the plane D ahead of the eye, scaled per frame by GetHUDVisorEffectScale
-      // (D * tan(fov / 2), times the aspect across), so a splat at (x, y) with size s lands at
-      // (x, y) in normalized screen coordinates with half-extent s.
       const CGameCamera& cam = mgr.GetCameraManager()->GetCurrentCamera(mgr);
       const float d = xec_translation.GetY();
       const float halfHeight = d * std::tan(cam.GetRenderFov() * (M_PIF / 180.f) * 0.5f);
@@ -119,17 +109,6 @@ void CHUDBillboardEffect::PreRender(CStateManager& mgr, const CFrustumPlanes& fr
       xe8_generator->SetLocalScale(
           CVector3f(cam.GetAspectRatio() * halfHeight, 1.f, halfHeight));
     } else if (PortIsRemasteredHUD()) {
-      // CHUDBillboardEffectMP1 ctor 0xd7e75c: Remastered drops the retail dist/scale/translation.
-      // Its only caller, the GOC Create 0xd80010, passes scale skOneVector and offset
-      // skZeroVector, so the effect sits in the HUD camera's space at (0, 0, -D), D the visor
-      // plane depth, with scale (1, 1, 1), times GetHUDVisorEffectScale 0xcb0ef8 =
-      // (aspect * D * tan(fov / 2), D * tan(fov / 2), 1) for scale type 1. Type 1 maps a particle
-      // at (x, y) to (x, y) in normalized screen coordinates, sprites stretched with it (16:9);
-      // type 0 leaves HUD units, one of them 1 / (D * tan(fov / 2)) of the half-height. The port
-      // scales that HUD scene by d / D onto its own near plane, keeping each particle's
-      // direction from the eye (and the VisorRain depth ratio, vfx.cpp). Remastered ran at 16:9
-      // only: other aspects keep the 16:9 sprite size and spread the spawns instead
-      // (PortUpdateSpawnSpread).
       const CGameCamera& cam = mgr.GetCameraManager()->GetCurrentCamera(mgr);
       const float d = GetNearClipDistance(mgr);
       const float unit = d * std::tan(cam.GetRenderFov() * (M_PIF / 180.f) * 0.5f) *
@@ -143,9 +122,6 @@ void CHUDBillboardEffect::PreRender(CStateManager& mgr, const CFrustumPlanes& fr
         const float hudUnit = unit / (kPortHUDDepth * kPortHUDTanHalfFov);
         xe8_generator->SetLocalScale(CVector3f(hudUnit, d / kPortHUDDepth, hudUnit));
       }
-      // The HUD camera clips at kPortHUDNear (CGuiCamera ctor 0xbd4e60), nearer than the visor
-      // plane the port puts on its own near plane: a 3D model (VisorSteam) would lose its part
-      // in between, so the generator draws models that much farther out from the eye.
       if (x104_26_isElementGen) {
         static_cast< CElementGen& >(*xe8_generator)
             .PortSetHudScene(cam.GetNearClipDistance() * kPortHUDDepth / (d * kPortHUDNear));
@@ -157,7 +133,6 @@ void CHUDBillboardEffect::PreRender(CStateManager& mgr, const CFrustumPlanes& fr
       xe8_generator->SetGlobalOrientation(camXf);
     }
 #ifdef TARGET_PC
-    // camXf is the presented camera: blending it again would trail a frame behind.
     if (x104_26_isElementGen)
       static_cast< CElementGen& >(*xe8_generator).PortGlobalIsPresented();
 #endif
@@ -172,27 +147,20 @@ void CHUDBillboardEffect::Render(const CStateManager& mgr) const {
   if (x104_25_enableRender && !x104_24_renderAsParticleGen) {
 #ifdef TARGET_PC
     PortVr::VrBeginVisorDraw();
-#endif
-    xe8_generator->Render();
-#ifdef TARGET_PC
+    CParticleGen* const gen = xe8_generator.get();
+    PortVrHelmet::DrawVisorCut([gen] { gen->Render(); });
     PortVr::VrEndVisorDraw();
+#else
+    xe8_generator->Render();
 #endif
   }
 }
 
 #ifdef TARGET_PC
-// Port: the effects are authored to fill a 4:3 view (GetScaleForPOV). Wider screens keep the
-// vertical FOV and extend sideways, narrower ones extend vertically (Vert+), and the headset's
-// eyes see wider still, so spread where the particles and bolts spawn along the extended axes.
-// Scaling the system instead would stretch every sprite and bolt with it. The visor goo manager
-// places its splats itself. Remastered's HUD-space effects are authored for 16:9, with HUD y up.
 void CHUDBillboardEffect::PortUpdateSpawnSpread(const CStateManager& mgr) {
   CVector3f spread(1.f, 1.f, 1.f);
   if (xPortManagedType == 4) {
-    // Placed by PortAddVisorGooSplat.
   } else {
-    // The frame the effect is authored for: 4:3 at the camera's unwidened FOV (16:9 for
-    // Remastered's), whose half height is this tangent from the eye.
     const bool remastered = PortIsRemasteredHUD();
     const float frameAspect = remastered ? kPortHUDAspect : 4.f / 3.f;
     const CGameCamera& cam = mgr.GetCameraManager()->GetCurrentCamera(mgr);
@@ -204,11 +172,9 @@ void CHUDBillboardEffect::PortUpdateSpawnSpread(const CStateManager& mgr) {
     } else if (aspect > 0.f) {
       up = frameAspect / aspect;
     }
-    // PortVr: the eyes see far more than the game camera, so in the headset the effect spreads
-    // over their whole view, as it covers the screen on the TV, instead of a box ahead.
     float eyeTanWidth;
     float eyeTanHeight;
-    if (PortVr::VrEyeTangents(eyeTanWidth, eyeTanHeight)) {
+    if (!PortVrHelmet::Shown() && PortVr::VrEyeTangents(eyeTanWidth, eyeTanHeight)) {
       const float frameTan = std::tan(cam.GetRenderFov() * (M_PIF / 180.f) * 0.5f) *
                              rstl::min_val(1.f, aspect / frameAspect);
       if (frameTan > 0.f) {
@@ -216,7 +182,6 @@ void CHUDBillboardEffect::PortUpdateSpawnSpread(const CStateManager& mgr) {
         up = rstl::max_val(up, eyeTanHeight / frameTan);
       }
     }
-    // Remastered's HUD space has y up, retail's camera space z.
     spread.SetX(across);
     if (remastered) {
       spread.SetY(up);
@@ -227,8 +192,6 @@ void CHUDBillboardEffect::PortUpdateSpawnSpread(const CStateManager& mgr) {
   PortApplySpawnSpread(spread);
 }
 
-// Remastered marks its PARTs and its ELC2s (the GunTurret visor ELSC): the ctor 0xd7e75c places
-// a generator and an electric alike, so both take the HUD space. Retail effects stay retail.
 bool CHUDBillboardEffect::PortIsRemasteredHUD() const {
   return x104_26_isElementGen
              ? static_cast< const CElementGen& >(*xe8_generator).PortIsRemastered()
@@ -266,7 +229,6 @@ void CHUDBillboardEffect::Think(float dt, CStateManager& mgr) {
     }
     if (xe8_generator->IsSystemDeletable()) {
 #ifdef TARGET_PC
-      // CHUDBillboardEffectMP1::Think 0xd7f2fc: a finished effect leaves the manager at once.
       PortRemoveFromFaceReflection(mgr);
 #endif
       mgr.DeleteObjectRequest(GetUniqueId());
@@ -289,13 +251,10 @@ static bool PortHasVisorData(const CParticleGen& gen) {
 
 void CHUDBillboardEffect::AcceptScriptMsg(EScriptObjectMessage msg, TUniqueId uid,
                                           CStateManager& mgr) {
-  // CHUDBillboardEffectMP1: a managed effect going away resets its manager.
   if (msg == kSM_Deleted && xPortManagedType == 4 &&
       mgr.PortVisorGooManager().effect == GetUniqueId()) {
     PortSetVisorGoo(mgr, kInvalidUniqueId, 0.f);
   }
-  // A billboard whose PART or ELC2 has visor effect data is added to the override list
-  // (AddBillboardEffect); Remastered adds it from the ctor, the port on registration (unverified).
   if (msg == kSM_Registered && PortHasVisorData(*xe8_generator)) {
     PortVisorOverrides::Add(mgr.PortVisorOverrideManager(), GetUniqueId());
     xPortVisorOverride = true;
@@ -303,9 +262,6 @@ void CHUDBillboardEffect::AcceptScriptMsg(EScriptObjectMessage msg, TUniqueId ui
     PortVisorOverrides::Remove(mgr.PortVisorOverrideManager(), GetUniqueId());
     xPortVisorOverride = false;
   }
-  // The face reflection counts every billboard (AddBillboardEffect from the ctor 0xd7eca8,
-  // RemoveBillboardEffect from AcceptScriptMsg 0xd7ef60 and Think); the rain-splash one is
-  // counted by CEnvFxManager instead.
   if (msg == kSM_Registered && !xPortFaceCounted && !xPortFaceUncounted) {
     PortFaceReflection::AddBillboard(mgr.PortFaceReflectionManager());
     xPortFaceCounted = true;
@@ -322,9 +278,6 @@ void CHUDBillboardEffect::PortRemoveFromFaceReflection(CStateManager& mgr) {
   }
 }
 
-// ExtractCurrentData: the generator's VE* values at its current frame (unverified: the frame the
-// KEYE/PULS elements are evaluated at). A missing element keeps white / 1.
-// CParticleElectric2::MPT_GetVisorEffectData 0xb78d5c reads its ELC2's the same way.
 template < class Gen >
 static void PortExtractVisorData(const Gen& gen, PortVisorOverrides::Data& d) {
   const auto* desc = gen.PortDesc();
@@ -357,7 +310,6 @@ void CHUDBillboardEffect::PortUpdateVisorOverrides(CStateManager& mgr, float dt)
         if (!fx) {
           return false;
         }
-        // The generator's vtable+0x40 check: HasAnyParticlesRecursive (0x24d42c, 0xb77b08).
         if (fx->x104_26_isElementGen) {
           const CElementGen& gen = static_cast< const CElementGen& >(*fx->xe8_generator);
           PortExtractVisorData(gen, d);
@@ -378,8 +330,6 @@ bool CHUDBillboardEffect::PortHasVisorGoo(CStateManager& mgr) {
   return TCastToPtr< CHUDBillboardEffect >(mgr.ObjectById(mgr.PortVisorGooManager().effect));
 }
 
-// SetManagedEffect(4, id): the old effect is unmanaged, the new one is updated once and its size
-// variable looked up; an invalid id resets the ring.
 void CHUDBillboardEffect::PortSetVisorGoo(CStateManager& mgr, TUniqueId uid, float dt) {
   CStateManager::PortVisorGooState& goo = mgr.PortVisorGooManager();
   if (CHUDBillboardEffect* old = TCastToPtr< CHUDBillboardEffect >(mgr.ObjectById(goo.effect))) {
@@ -393,12 +343,10 @@ void CHUDBillboardEffect::PortSetVisorGoo(CStateManager& mgr, TUniqueId uid, flo
     return;
   }
   fx->xPortManagedType = 4;
-  // Before the update below: the goo manager computes the splat placement itself.
   fx->PortApplySpawnSpread(CVector3f(1.f, 1.f, 1.f));
   fx->xe8_generator->Update(dt);
   goo.sizeHandle = kPortNoVar;
   if (fx->x104_26_isElementGen) {
-    // 0c7177e8-ec26-4794-b8f3-64e9517fa245, as stored (the first three fields little-endian).
     PortGuid kSize;
     kSize.bytes = {0xe8, 0x77, 0x71, 0x0c, 0x26, 0xec, 0x94, 0x47,
                    0xb8, 0xf3, 0x64, 0xe9, 0x51, 0x7f, 0xa2, 0x45};

@@ -69,11 +69,6 @@ CScriptPickup::CScriptPickup(TUniqueId uid, const rstl::string& name, const CEnt
 CScriptPickup::~CScriptPickup() {}
 
 #ifdef TARGET_PC
-// Port: map_pickups = Seen. Marks this pickup's map dot once the player has
-// looked at it for half a second: within 40 units of the camera, near the middle
-// of the view and with a clear line from the eye to the pickup (static geometry
-// and solid actors block; see-through surfaces such as gratings, the pickup
-// itself and characters do not).
 void CScriptPickup::PortMarkSeen(float dt, CStateManager& mgr) {
   if (PortMapPickups::Mode() != PortDebug::kMapPickups_Seen) {
     return;
@@ -108,7 +103,6 @@ bool CScriptPickup::PortInSight(CStateManager& mgr) {
   if (xpc_dotIndex < 0 || PortMapPickups::Seen(xpc_dotIndex)) {
     return false;
   }
-  // Only the first-person camera sees pickups: not the morph ball, cinematic or boss cameras.
   const CFirstPersonCamera* camera = mgr.CameraManager()->FirstPersonCamera();
   if (camera == nullptr || mgr.CameraManager()->GetCurrentCameraId() != camera->GetUniqueId()) {
     return false;
@@ -120,8 +114,6 @@ bool CScriptPickup::PortInSight(CStateManager& mgr) {
   if (distSq > 40.f * 40.f || !delta.CanBeNormalized()) {
     return false;
   }
-  // In front of the camera and in the middle half of the view, so a pickup at the
-  // edge of the screen doesn't count.
   if (CVector3f::Dot(camera->GetTransform().GetColumn(kDY), delta) <= 0.f) {
     return false;
   }
@@ -129,14 +121,11 @@ bool CScriptPickup::PortInSight(CStateManager& mgr) {
   if (fabsf(screen.GetX()) > 0.5f || fabsf(screen.GetY()) > 0.5f) {
     return false;
   }
-  // As CVisorFlare's occlusion test: see-through surfaces don't block the view.
   static const CMaterialFilter kSightFilter = CMaterialFilter::MakeIncludeExclude(
       CMaterialList(kMT_Solid),
       CMaterialList(kMT_Player, kMT_Character, kMT_CameraPassthrough, kMT_ProjectilePassthrough,
                     kMT_SeeThrough));
-  // Stop a little short, so floor and wall hugging pickups don't block themselves.
   const CVector3f end = center - delta.AsNormalized() * 0.5f;
-  // True when nothing blocks the line.
   return mgr.RayCollideWorld(eye, end, kSightFilter, this);
 }
 #endif
@@ -205,8 +194,6 @@ void CScriptPickup::Think(float dt, CStateManager& mgr) {
   } else if (x28c_24_generated) {
     if (mgr.GetPlayer()->GetPlayerGun()->GetChargePercentage() >
         CPlayerGun::GetTractorBeamFactor()) {
-      // Charge attraction is a sphere around the collection point, independent
-      // of the game camera, headset facing, and cannon aim.
       const CVector3f posDelta =
           GetTranslation() - (mgr.GetPlayer()->GetTranslation() + CVector3f::Up() * 2.f);
       if (posDelta.MagSquared() < skDrawInDistance * skDrawInDistance) {
@@ -225,8 +212,6 @@ void CScriptPickup::Think(float dt, CStateManager& mgr) {
 void CScriptPickup::Touch(CActor& act, CStateManager& mgr) {
   if (GetActive() && !(x278_delayTimer >= 0) && TCastToPtr< CPlayer >(act)) {
     CPlayerState::EItemType itemType = x258_itemType;
-    // An Archipelago location: the server gives whatever this pickup holds,
-    // so the retail item is not granted here.
     const bool apOwned =
         mgr.GetWorld() != nullptr &&
         PortAp::OwnsPickup(
@@ -257,8 +242,6 @@ void CScriptPickup::Touch(CActor& act, CStateManager& mgr) {
       const uint32_t randoEntity = static_cast< uint32_t >(GetEditorId().Value());
       PortRandomizer::RecordCheck(randoWorld, randoArea, randoEntity,
                                   static_cast< int >(itemType));
-      // Tell the Archipelago server about the check too, when this location has
-      // an id configured. PortAp builds the same key the randomizer uses.
       char checkKey[32];
       PortRandomizer::FormatLocationKey(randoWorld, randoArea, randoEntity, checkKey,
                                         sizeof(checkKey));
@@ -269,8 +252,12 @@ void CScriptPickup::Touch(CActor& act, CStateManager& mgr) {
         PortAp::AnnouncePickup(randoWorld, randoArea, randoEntity);
     }
     if (!apOwned) {
-      mgr.PlayerState()->InitializePowerUp(itemType, x260_capacity);
-      mgr.PlayerState()->IncrPickUp(itemType, x25c_amount);
+      const bool missiles = itemType == CPlayerState::kIT_Missiles;
+      const int scaledCapacity =
+          missiles ? x260_capacity * CPlayerState::PortMissileExpansion() / 5 : x260_capacity;
+      const int scaledAmount = missiles ? x25c_amount * CPlayerState::PortMissileExpansion() / 5 : x25c_amount;
+      mgr.PlayerState()->InitializePowerUp(itemType, scaledCapacity);
+      mgr.PlayerState()->IncrPickUp(itemType, scaledAmount);
       if (mgr.GetWorld() != nullptr) {
         PortRandomizer::LogPickupGrant(
             static_cast< uint32_t >(mgr.GetWorld()->IGetWorldAssetId()),

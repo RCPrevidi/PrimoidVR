@@ -26,6 +26,7 @@
 #include "MetroidPrime/ScriptObjects/CScriptSpecialFunction.hpp"
 #include "port_mods.h"
 #include "port_room_env.h"
+void PortNoteEffectActivated(CAssetId part, const CVector3f& pos, const CVector3f& scale, uint editor);
 #endif
 uint CScriptEffect::mNumParticlesDrawing = 0;
 uint CScriptEffect::mNumParticlesUpdating = 0;
@@ -165,7 +166,6 @@ void CScriptEffect::Think(float dt, CStateManager& mgr) {
     if (x111_25_dieWhenSystemsDone) {
       x140_destroyDelayTimer += dt;
 #ifdef TARGET_PC
-      // Remastered's CScriptEffectMP1::Think (0xd9a8b8) waits 30 s, retail 15 s.
       const float destroyDelay =
           PortRoomEnv::Enabled() && PortMods::RoomEnvLoaded() ? 30.f : 15.f;
 #else
@@ -231,6 +231,12 @@ void CScriptEffect::AcceptScriptMsg(EScriptObjectMessage msg, TUniqueId uid, CSt
     }
     break;
   case kSM_Activate:
+#ifdef TARGET_PC
+    if (x104_particleSystem.get()) {
+      PortNoteEffectActivated(xf8_particleSystemToken.GetTag().GetId(), GetTranslation(),
+                              x104_particleSystem->GetGlobalScale(), GetEditorId().value);
+    }
+#endif
     if (x110_26_rebuildSystemsOnActivate) {
       if (x104_particleSystem.get()) {
         const CVector3f scale = x104_particleSystem->GetGlobalScale();
@@ -291,7 +297,6 @@ void CScriptEffect::AcceptScriptMsg(EScriptObjectMessage msg, TUniqueId uid, CSt
       if (GetActive()) {
         x104_particleSystem->SetParticleEmission(true);
       } else {
-        // Remastered's CScriptEffectMP1::DoUpdate shuts the effect down (SHTM/SHTT).
         x104_particleSystem->ShutdownEffect();
       }
     }
@@ -318,7 +323,6 @@ void CScriptEffect::AddToRenderer(const CFrustumPlanes& frustum, const CStateMan
   }
   const CAABox& bounds = GetRenderBoundsCached();
 #ifdef TARGET_PC
-  // A barrier mesh rises well above its platform's model bounds: never cull it by them.
   const bool cull = xPortBarrierController == kInvalidUniqueId;
 #else
   const bool cull = true;
@@ -353,7 +357,6 @@ void CScriptEffect::AddToRenderer(const CFrustumPlanes& frustum, const CStateMan
       x138_actorLights->BuildDynamicLightList(mgr, bounds);
     }
 #ifdef TARGET_PC
-    // Remastered sorts the whole effect against water by its root generator's WSTP (0xd9bc88).
     if (x104_particleSystem.get() != nullptr) {
       gpRender->PortSetNextWaterSort(x104_particleSystem->PortWaterSort());
     }

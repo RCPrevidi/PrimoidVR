@@ -15,7 +15,7 @@
 class CPirateRagDoll;
 
 class CSpacePirate : public CPatterned {
-  friend struct PortEntitySchema; // save-state field schema (platform/include/port_entity_schema.h)
+  friend struct PortEntitySchema;
   friend class CPirateRagDoll;
 
 public:
@@ -113,10 +113,8 @@ public:
                const CPatternedInfo& pInfo, CInputStream& in, int propCount);
   static uint GetNumProperties() { return skNumProperties; }
 #ifdef TARGET_PC
-  // The ANCS a pirate loads: a beam trooper gets its beam's Remastered look
-  // (keyed by weapon type) when the import wrote one. `in` sits at the pirate
-  // data, right after the actor parameters.
   static CAssetId PortTrooperLook(CAssetId ancs, const CPatternedInfo& pInfo, CInputStream& in);
+  CPirateRagDoll* PortRagDoll() const { return x85c_ragDoll.get(); }
 #endif
   void DetachActorFromPirate();
   bool AttachActorToPirate(TUniqueId id);
@@ -178,25 +176,6 @@ private:
     float xc_FallBackCheck;
     float x10_FallBackRadius;
     float x14_HearingRadius;
-    /*
-     * 0x1: pendingAmbush
-     * 0x2: ceilingAmbush
-     * 0x4: nonAggressive
-     * 0x8: melee
-     * 0x10: noShuffleCloseCheck
-     * 0x20: onlyAttackInRange
-     * 0x40: unk
-     * 0x80: noKnockbackImpulseReset
-     * 0x200: noMeleeAttack
-     * 0x400: breakAttack
-     * 0x1000: seated
-     * 0x2000: shadowPirate
-     * 0x4000: alertBeforeCloak
-     * 0x8000: noBreakDodge
-     * 0x10000: floatingCorpse
-     * 0x20000: ragdollNoAiCollision
-     * 0x40000: trooper
-     */
     uint x18_flags;
     bool x1c_;
     CProjectileInfo x20_Projectile;
@@ -336,4 +315,4 @@ private:
 };
 CHECK_SIZEOF(CSpacePirate, (VERSION >= VERSION_GM8P_00 ? 0x8f0 : 0x8e0))
 
-#endif // _CSPACEPIRATE
+#endif

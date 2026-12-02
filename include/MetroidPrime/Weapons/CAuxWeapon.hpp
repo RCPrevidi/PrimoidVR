@@ -37,6 +37,9 @@ public:
   void AcceptScriptMsg(EScriptObjectMessage, TUniqueId, CStateManager&);
 
   bool IsLoaded() const { return x80_24_isLoaded; }
+#ifdef TARGET_PC
+  void PortSetMissileScale(float scale) { mPortMissileScale = scale; }
+#endif
 
 private:
   void FreeComboVoiceId();
@@ -63,7 +66,10 @@ private:
   int x78_loadBeamId;
   CSfxHandle x7c_comboSfx;
   bool x80_24_isLoaded : 1;
+#ifdef TARGET_PC
+  float mPortMissileScale = 1.f;
+#endif
 };
 CHECK_SIZEOF(CAuxWeapon, 0x84)
 
-#endif // _CAUXWEAPON
+#endif

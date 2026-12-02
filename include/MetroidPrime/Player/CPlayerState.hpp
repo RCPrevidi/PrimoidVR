@@ -61,7 +61,6 @@ public:
     kIT_Spirit = 39,
     kIT_Newborn = 40,
 
-    /* This must remain at the end of the list */
     kIT_Max
   };
 
@@ -149,26 +148,30 @@ public:
   void SetPickup(const EItemType type, const int amount);
   static float GetEnergyTankCapacity();
   static float GetBaseHealthCapacity();
-  // Port: the energy a tank holds (100 on the disc); the suit's own is one less.
   static void PortSetEnergyTankCapacity(float capacity);
 #ifdef TARGET_PC
-  // Port: the most missiles and power bombs a pickup may raise the capacity
-  // to (250 and 8 on the disc).
   static void PortSetAmmoLimits(int missiles, int powerBombs);
-  // Port: sets an ammo count as saved, past the limits in force.
   void PortRestoreAmmo(EItemType type, int amount, int capacity);
-  // Port: whether the infinite ammo cheat covers this counter (missiles, power bombs).
+  static void PortSetMissileExpansion(int perPickup);
+  static int PortMissileExpansion();
   static bool PortInfiniteAmmo(EItemType type);
-  // Port: the ammo firing may use: the real amount, or with infinite ammo at least the
-  // capacity (1 with none), so an empty counter still fires. The real amount is unchanged.
   int PortUsableAmount(EItemType type) const;
+  static float PortMetroidMeter();
+  static void PortSetMetroidMeter(float meter);
+  bool PortMetroidForm() const;
+  void PortWearMetroidSuit(bool on);
+  EPlayerSuit PortMetroidRealSuit() const;
+  static void PortRequestMetroidToggle();
+  static bool PortTakeMetroidToggle();
+  static void PortMetroidReset();
+  static void PortClearExtraScanTimes();
 #endif
   const float CalculateHealth();
   void InitializePowerUp(CPlayerState::EItemType type, int capacity);
   void SetPowerUp(CPlayerState::EItemType type, int capacity);
   static bool IsValidScan(CAssetId res);
-  void SetScanCompletionRateFirst(int rate) { x180_scanCompletionRateFirst = rate; }   // name?
-  void SetScanCompletionRateSecond(int rate) { x184_scanCompletionRateSecond = rate; } // name?
+  void SetScanCompletionRateFirst(int rate) { x180_scanCompletionRateFirst = rate; }
+  void SetScanCompletionRateSecond(int rate) { x184_scanCompletionRateSecond = rate; }
 
   void InitializeScanTimes();
 
@@ -222,10 +225,10 @@ private:
   EPlayerSuit x20_currentSuit;
   rstl::reserved_vector< CPowerUp, 41 > x24_powerups;
   rstl::vector< rstl::pair< CAssetId, float > > x170_scanTimes;
-  int x180_scanCompletionRateFirst; // pair?
+  int x180_scanCompletionRateFirst;
   int x184_scanCompletionRateSecond;
   CStaticInterference x188_staticIntf;
 };
 CHECK_SIZEOF(CPlayerState, 0x198)
 
-#endif // _CPLAYERSTATE
+#endif

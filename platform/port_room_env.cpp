@@ -1,5 +1,3 @@
-// Room environments at run time: which areas have one, their cubes on the GPU, and the
-// cube and ambient for a model. See port_room_env.h.
 #include "port_room_env_internal.h"
 #include "vr/vr_view.h"
 
@@ -9,44 +7,23 @@ namespace PortRoomEnv {
 namespace EnvDetail {
 
 FrameState sFrame;
-std::vector<uint32_t> sLoadedSpare; // FrameState::loaded of the frame before last
+std::vector<uint32_t> sLoadedSpare;
 int sAuto = -1;
 int sStatic = -1;
 int sAreaLights = -1;
 
-// Areas in memory; one without a file has an empty File.
 std::unordered_map<uint32_t, Area> sAreas;
 uint32_t sNextSerial = 1;
 
-// Work kept off the render thread: decoding a cube's BC6H into the RGBA16F that
-// GXCreatePBRCube takes, and filling a grid's empty points in for GXCreatePBRVolume. Load
-// queues every cube and volume of an area as it reads the file; one thread works through
-// them in order, and UpdateFrame hands what is done to the GPU, one a frame. Last comes
-// Keep: a copy of the parts of the file still read once the cubes are made, which takes
-// the file's place, so the cubes' blocks (most of it) are freed. A job reads its area's
-// File, which stays as it is until the job is done: Free cancels the area's jobs, and
-// waits for the one running to stop, before the file goes, and Keep is the area's last.
-// Defined after sAreas so that it is destroyed, and its thread joined, first.
 Worker sWorker;
 
-// Remastered keeps one world-wide virtual texture of baked lighting, its tiles keyed by world
-// position. Every area registers its own copy of each tile it has when it loads
-// (CBakedLightingProbeTexture, from InitializeRenderNodes 0x3fc2f4 through
-// OnRegisterContextNode 0x1ca01c): the first copy stays mapped and later ones wait on standby,
-// and when the mapped copy's area unloads (0x1ca650) the most recently registered standby copy
-// takes over, or the tile is unmapped. sTiles is that table, sTileSets the tiles of each
-// registered area, and sTileSeq the order areas have been asked to load in. The one world
-// grid is composed from every mapped key (SubmitWorld, ResolveVolume), and composed again when
-// a key changes owner or an area comes or goes.
 PortRoomEnvTiles::TileTable sTiles;
 std::unordered_map<uint32_t, std::shared_ptr<const PortRoomEnvTiles::TileSet>> sTileSets;
 uint64_t sTileSeq = 0;
 
 World sWorld;
-File sNoFile; // the file of the world's job, which reads none
+File sNoFile;
 
-// The grids an area samples: the composed one of a version 21 file, else the file's own.
-// Version 21 areas share the world grid (World), so it is not one of theirs.
 const std::vector<Grid>& Grids(const Area& area) {
   static const std::vector<Grid> none;
   return area.file.tiles != nullptr ? none : area.file.grids;
@@ -55,22 +32,21 @@ const std::vector<Grid>& Grids(const Area& area) {
 uint32_t sNextCube = 1;
 uint32_t sNextVolume = 1;
 int sVolumes = -1;
-int sBombTint = -1;             // MP_REMASTERED_BOMB_TINT
-float sPowerBombTime = -1.f;    // SetPowerBombTime
-float sBakedLight[3] = {1.f, 1.f, 1.f}; // BakedLightModulation
+int sBombTint = -1;
+float sPowerBombTime = -1.f;
+float sBakedLight[3] = {1.f, 1.f, 1.f};
 float sAmbientScale = -1.f;
 float sVolumeView = -1.f;
 bool sHint = false;
-bool sBrdfSent = false; // the mods' brdf.lut, or the lack of one, is with Aurora
+bool sBrdfSent = false;
 uint32_t sHintArea = 0;
 float sHintCentre[3];
-float sHintLightmap[3] = {}; // SetLightmapHint; PortRoomGeo::HasLightmapLookup
+float sHintLightmap[3] = {};
 int sEnabled = -1;
 int sBloom = -1;
 uint32_t sViewArea = 0;
 int sGrade = -1;
 GradeFade sGradeFade;
-// The grade on screen: its area and index, to tell a grade turned off from one outranked.
 uint32_t sGradeArea = 0;
 int sGradeIndex = -1;
 uint64_t sGradeOrder = 0;
@@ -80,9 +56,8 @@ FogFade sFog;
 uint64_t sFogOrder = 0;
 uint64_t sRegionOrder = 0;
 int sVolFog = -1;
-// Console `roomenv fogregions on|off`: drop the fog regions to see what they add.
 bool sFogRegions = true;
-uint64_t sFogRegionsHidden = 0; // the view area's, by index (debug)
+uint64_t sFogRegionsHidden = 0;
 bool sPlayerFluid = false;
 bool sCameraWater = false;
 uint8_t sExposureSwap = 1;
@@ -92,18 +67,12 @@ WorldVolumeState sWorldVolumeState;
 std::vector<EnvVarLive> sEnvVars;
 std::vector<EnvOp> sWorldEnvOps;
 float sCameraPoint[3] = {};
-// LUTs handed to Aurora already; they are kept there for the run.
 std::unordered_set<uint32_t> sGradeLuts;
-// Model draws come in runs at one position; the last answer is kept until the frame or a
-// setting moves on.
 bool sLastValid = false;
 bool sLastFound = false;
 Selection sLast;
-// Counts the changes to what Select finds for a point (see Invalidate).
 uint32_t sEpoch = 1;
 
-// The areas, their cubes or volumes on the GPU, or a setting that picks among them changed:
-// every point Select has looked from is looked at again.
 void Invalidate() {
   sLastValid = false;
   ++sEpoch;
@@ -118,7 +87,7 @@ float HalfToFloat(uint16_t h) {
   if (exponent == 0) {
     value = std::ldexp(float(mantissa), -24);
   } else if (exponent == 31) {
-    value = mantissa == 0 ? 65504.f : 0.f; // infinity is clamped, a NaN is dropped
+    value = mantissa == 0 ? 65504.f : 0.f;
   } else {
     value = std::ldexp(float(mantissa | 0x400), exponent - 25);
   }
@@ -127,9 +96,8 @@ float HalfToFloat(uint16_t h) {
 
 void Free(Area& area) {
   if (area.pending.valid()) {
-    area.pending.wait(); // the loader thread reads nothing of the area, but the future must not outlive it
+    area.pending.wait();
   }
-  // Before the file goes: the worker may be reading it.
   sWorker.Cancel(area.serial);
   for (GpuCube& cube : area.cubes) {
     if (cube.id != 0) {
@@ -159,24 +127,17 @@ uint16_t FloatToHalf(float value) {
     return exponent < -10 ? sign : uint16_t(sign | ((mantissa | 0x800000) >> (14 - exponent)));
   }
   if (exponent >= 31) {
-    return uint16_t(sign | 0x7BFF); // the largest half, for anything past it
+    return uint16_t(sign | 0x7BFF);
   }
   return uint16_t(sign | (exponent << 10) | (mantissa >> 13));
 }
 
-// MP_ROOM_ENV_LIGHTMAP: the rooms' baked lightmaps, which light room geometry in place of
-// the coarser volume.
 bool Lightmaps() {
   static const bool on = port::EnvFlag("MP_ROOM_ENV_LIGHTMAP", true);
   return on;
 }
 
 
-// A grid as the textures of GXCreatePBRVolume. Remastered samples the grid as it is: the
-// empty points (inside walls, or away from the bake) read 0 and the filter blends them in,
-// with no fill and no validity flag. MP_ROOM_ENV_FILL_LAYERS=n (for comparisons) lets the
-// empty points take the light of their lit neighbours first, n layers deep.
-// On the worker; false when cancelled.
 bool FillVolume(const File& file, const Grid& grid, std::vector<uint8_t>& texels, const std::atomic<bool>& cancel) {
   constexpr size_t kPoint = 24;
   static const int kLayers = int(port::EnvFloat("MP_ROOM_ENV_FILL_LAYERS", 0.f));
@@ -186,10 +147,9 @@ bool FillVolume(const File& file, const Grid& grid, std::vector<uint8_t>& texels
   std::vector<uint8_t> points(source, source + count * kPoint);
   const auto lit = [&points](size_t index) {
     const uint8_t* p = points.data() + index * kPoint;
-    // Means are not negative, so any set bit but the sign is light.
     return ((p[0] | p[2] | p[4]) != 0) || (((p[1] | p[3] | p[5]) & 0x7F) != 0);
   };
-  std::vector<uint8_t> state(count); // 1: lit, 2: filled in this layer
+  std::vector<uint8_t> state(count);
   for (size_t i = 0; i < count; ++i) {
     state[i] = lit(i) ? 1 : 0;
   }
@@ -262,7 +222,7 @@ bool FillVolume(const File& file, const Grid& grid, std::vector<uint8_t>& texels
     const uint8_t* p = points.data() + i * kPoint;
     std::memcpy(mean + i * 8, p, 6);
     std::memcpy(lobe + i * 8, p + 6, 6);
-    mean[i * 8 + 7] = lobe[i * 8 + 7] = 0x3C; // alpha 1.0
+    mean[i * 8 + 7] = lobe[i * 8 + 7] = 0x3C;
     for (int channel = 0; channel < 3; ++channel) {
       uint8_t* out = direction + (count * channel + i) * 4;
       std::memcpy(out, p + 15 + channel * 3, 3);
@@ -272,8 +232,6 @@ bool FillVolume(const File& file, const Grid& grid, std::vector<uint8_t>& texels
   return true;
 }
 
-// A version 21 area's grid: its region's mapped tiles composed into points (ResolveGrid), then
-// filled as FillVolume does. On the worker; false when cancelled.
 bool ResolveVolume(const VolumeInput& input, const File* file, Result& out, const std::atomic<bool>& cancel) {
   const PortRoomEnvTiles::Lookup lookup = [&input](const PortRoomEnvTiles::TileKey& key) {
     const auto it = input.mapped.find(key);
@@ -309,7 +267,6 @@ bool ResolveVolume(const VolumeInput& input, const File* file, Result& out, cons
   return FillVolume(*file, out.grid, out.volume, cancel);
 }
 
-// How far outside a grid a point is, in metres; 0 inside.
 float GridDistance(const Grid& grid, const float pos[3]) {
   const float* m = grid.worldToGrid;
   const float scale = std::sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
@@ -323,8 +280,6 @@ float GridDistance(const Grid& grid, const float pos[3]) {
   return scale > 1e-12f ? std::sqrt(sum) / scale : 3.4e38f;
 }
 
-// A cube's average luminance, from its last mip (a texel or four a face), and the largest
-// channel of its average colour.
 float CubeAverage(const File& file, const Cube& cube, float& peak) {
   const uint32_t edge = std::max(cube.size >> (cube.mipCount - 1), 1u);
   const size_t blockBytes = size_t((edge + 3) / 4) * ((edge + 3) / 4) * 16;
@@ -344,9 +299,6 @@ float CubeAverage(const File& file, const Cube& cube, float& peak) {
   return float((0.2126 * sum[0] + 0.7152 * sum[1] + 0.0722 * sum[2]) / count);
 }
 
-// What Remastered multiplies the room's radiance by before its tone curve: 2^(3 - EV). Before
-// a frame is measured (and without auto exposure) EV is the tonemap's own (UpdateTonemapping
-// 0xaffb18 with L < 0); UpdateFrame moves it from there.
 float RoomExposure(const Area& area) {
   const float ev = area.file.tonemap[0];
   if (!std::isfinite(ev)) {
@@ -356,27 +308,21 @@ float RoomExposure(const Area& area) {
 }
 
 
-// The frame's exposure, for radiance from `area`: one exposure covers the whole picture
-// (see UpdateFrame), or the area's own before the frame has one.
 float FrameExposure(const Area& area) {
   return sFrame.exposure > 0.f ? sFrame.exposure : area.exposure;
 }
 
-// The exposure baked light is read at: the frame's, or 1 with no tone data, where Remastered draws
-// through STonemapParams::BuildLinear(3.0) (E = 1) and uses the baked values as they are.
 float ProbeExposure(const Area& area) {
   const float exposure = FrameExposure(area);
   return exposure > 0.f ? exposure : 1.f;
 }
 
-// MP_ROOM_ENV_GAIN: scales the room's baked and sun light alike.
 float LightGain() {
   static const float gain = port::EnvFloat("MP_ROOM_ENV_GAIN", 1.f);
   return gain;
 }
 
 
-// A probe's GPU cube; null when it has none, is black or the worker has not made it yet.
 GpuCube* ProbeCube(Area& area, const Probe& probe) {
   if (probe.cube == kProbeNoCube) {
     return nullptr;
@@ -385,7 +331,6 @@ GpuCube* ProbeCube(Area& area, const Probe& probe) {
   return gpu.id != 0 ? &gpu : nullptr;
 }
 
-// The blend's keys are an area's MREA (high half) and the probe's index in its file.
 uint64_t ProbeKey(uint32_t mrea, size_t index) { return (uint64_t(mrea) << 32) | uint64_t(index); }
 
 bool FindProbe(uint64_t key, Area*& area, const Probe*& probe) {
@@ -399,7 +344,6 @@ bool FindProbe(uint64_t key, Area*& area, const Probe*& probe) {
   return true;
 }
 
-// The blend's probes that have a cube: a black one adds nothing to the blended cube.
 struct BlendSource {
   uint64_t key;
   Area* area;
@@ -435,8 +379,6 @@ void FreeBlend() {
   sBlend.blend = {};
 }
 
-// Moves the blend to the camera, and has Aurora draw a new blended cube when its probes or
-// their weights changed.
 void UpdateProbeBlend() {
   ProbeBlendState& s = sBlend;
   if (!Enabled() || !ProbeBlend() || !s.hasView) {
@@ -456,7 +398,7 @@ void UpdateProbeBlend() {
   BlendSource sources[kMaxBlend];
   const size_t count = BlendSources(sources);
   if (count < 2) {
-    return; // a lone cube is bound as it is
+    return;
   }
   bool same = s.shown >= 0 && s.count == count;
   for (size_t i = 0; same && i < count; ++i) {
@@ -478,7 +420,6 @@ void UpdateProbeBlend() {
     ids[i] = sources[i].gpu->id;
     weights[i] = sources[i].weight;
   }
-  // It fails outside a frame's drawing; the next frame tries again.
   if (GXPortBlendPBRCube(s.dst[next], ids, weights, uint32_t(count))) {
     s.shown = next;
     s.count = count;
@@ -489,7 +430,7 @@ void UpdateProbeBlend() {
   }
 }
 
-}  // namespace EnvDetail
+}
 
 using namespace EnvDetail;
 
@@ -498,7 +439,6 @@ void BuildTone(float mid, float contrast, float toe, float shoulder, float rows[
   const float a75 = std::atan2(0.75f, mid);
   const float slope = std::tan(a25 + contrast * (a75 - a25));
   const float lineEnd = mid + 0.75f * shoulder / slope;
-  // The toe: a cubic through the origin that meets the line at `mid`, in value and slope.
   const float half = 0.5f * (0.75f / mid - slope);
   const float c = (half - slope >= 0.f ? slope : half) * (1.f - toe);
   rows[0][0] = (slope + c) / (mid * mid) - 0.5f / (mid * mid * mid);
@@ -509,7 +449,6 @@ void BuildTone(float mid, float contrast, float toe, float shoulder, float rows[
   rows[1][1] = 0.25f - slope * mid;
   rows[1][2] = mid;
   rows[1][3] = lineEnd;
-  // The shoulder: from the line's end towards 1.
   const float top = 0.25f + 0.75f * shoulder;
   const float k = 1.f - top > 0.f ? slope / (1.f - top) : 0.f;
   rows[2][0] = 1.f - top;
@@ -533,7 +472,6 @@ bool Tone(float rows[3][4]) {
   return true;
 }
 
-// Hands Aurora the first mod's roomenv/brdf.lut, or tells it to use the analytic fit.
 void SendBrdfLut() {
   sBrdfSent = true;
   std::vector<uint8_t> data;
@@ -552,19 +490,11 @@ void SendBrdfLut() {
   GXSetPBRBrdfLut(data.empty() ? nullptr : data.data(), uint32_t(data.size()));
 }
 
-// Remastered's X-ray visor post (kb topic/xray-post-shader-00089f0.md); MP_XRAY_POST=0 keeps the
-// retail visor, as does Original experience.
 static float sXRayTime = 0.f;
 static bool sXRayActive = false;
 
 static bool XRayPostEnabled() {
   static const bool sEnv = port::EnvFlag("MP_XRAY_POST", true);
-  // PortVr: nor in the headset's immersive view. The passes are aurora encoder tasks on the mono
-  // EFB, which the eye passes don't replay, so each eye keeps retail's X-ray (its blur copy is
-  // taken per eye) and, in UpdateFrame, retail's baked light. This is the one gate for pass A
-  // (CStateManager::DrawWorld), pass B (CPlayerVisor::DrawXRayEffect) and the light override;
-  // it is asked on every call, as the headset moves between the immersive view and the virtual
-  // screen (mono, where the post draws) while the game runs.
   return sEnv && !PortDebug::OriginalExperience() && !PortVr::VrImmersive();
 }
 
@@ -581,8 +511,6 @@ void UpdateFrame() {
   }
   PowerBombBakedLight(sBombTint != 0 ? sPowerBombTime : -1.f, sBakedLight);
   if (sXRayActive && XRayPostEnabled()) {
-    // init_frame 0xfb34b0 sets CBakedLightingManager's modulation override (0.6, 0.6, 0.6); it
-    // replaces the colour entirely, power-bomb flash included (UpdateLightModulationColor 0x1c6f4c).
     constexpr float kXRayShadowMod = 0.6f;
     sBakedLight[0] = sBakedLight[1] = sBakedLight[2] = kXRayShadowMod;
   }
@@ -590,11 +518,9 @@ void UpdateFrame() {
   using Clock = std::chrono::steady_clock;
   FinishLoads();
   TakeResults();
-  // The exposure moves every frame, so a model's last answer is stale.
   sLastValid = false;
   FrameState& f = sFrame;
   const auto now = Clock::now();
-  // Built in last frame's spare list and swapped in, so no frame allocates.
   std::vector<uint32_t>& loaded = sLoadedSpare;
   loaded.clear();
   for (const auto& entry : sAreas) {
@@ -602,8 +528,6 @@ void UpdateFrame() {
   }
   const auto view = sAreas.find(sViewArea);
   if (view == sAreas.end() || !view->second.hasFile) {
-    // A room without an environment keeps the frame as it was, unless the one it came from
-    // is gone too.
     if (f.started && f.area != sViewArea && sAreas.find(f.area) == sAreas.end()) {
       f = {};
     }
@@ -614,7 +538,6 @@ void UpdateFrame() {
   Area& area = view->second;
   const File& file = area.file;
   const float* const t = file.tonemap;
-  // The hint in force: a registered fluid hint, else the room's plain one.
   struct Hint {
     float exposure[2];
     float bias, sigma, staticLerp;
@@ -625,21 +548,15 @@ void UpdateFrame() {
     eff = {{h.exposure[0], h.exposure[1]}, h.bias, h.sigma, h.staticLerp};
   }
   const bool hint = fluidPick >= 0 || eff.exposure[0] != 0.f || eff.exposure[1] != 0.f;
-  // A hint that registered this frame is type 1: SetValue instead of the Gaussian's easing. The
-  // types are cleared after every frame, wherever the view was.
   const bool hintSnap = fluidPick >= 0 && area.hintSnap;
   for (auto& entry : sAreas) {
     entry.second.hintSnap = false;
   }
-  // CSceneTonemapParams' static exposure: a fixed point in the hint's range, or the
-  // tonemap's own EV without one.
   const float staticEv = hint ? eff.exposure[0] + (eff.exposure[1] - eff.exposure[0]) * eff.staticLerp : t[0];
   const float target[6] = {t[0], t[1], file.contrast, t[2], t[3], staticEv};
   float radiance[3] = {};
   uint32_t serial = 0;
   const bool hasRadiance = GXPortFrameRadiance(radiance, &serial);
-  // Walking into a room that was already loaded eases, even when the room left is gone at
-  // once; arriving in one that wasn't (a world load, a warp) starts there.
   const bool jump = !f.started || (f.area != sViewArea &&
                                    std::find(f.loaded.begin(), f.loaded.end(), sViewArea) == f.loaded.end());
   f.loaded.swap(loaded);
@@ -655,10 +572,6 @@ void UpdateFrame() {
     std::memcpy(f.to, target, sizeof(target));
   }
   f.area = sViewArea;
-  // TransitionTonemapParams 0xb005bc: idle at `from`; a target that differs starts a move at
-  // progress 0, and every moving frame adds dt over the transition time (1 s up or down,
-  // skTonemap_ParamTransition*Time) before it blends. Retargeting mid-move keeps `from` and
-  // the progress; the move ends by making the target `from`.
   {
     ParamTransition tr;
     std::memcpy(tr.from, f.from, sizeof(tr.from));
@@ -676,7 +589,6 @@ void UpdateFrame() {
     f.progress = tr.progress;
     f.moving = tr.moving;
   }
-  // UpdateTonemapping 0xaffb18 measures every frame in a room with a hint, whatever is drawn.
   f.measuring = hint && AutoExposure() && Enabled();
   if (hasRadiance && serial != sAverage.serial) {
     sAverage.serial = serial;
@@ -684,7 +596,6 @@ void UpdateFrame() {
       sAverage.Take(radiance);
     }
   }
-  // The Gaussian steps every 60th of a second.
   f.carry += std::chrono::duration<float>(now - f.last).count();
   f.last = now;
   int steps = 0;
@@ -720,7 +631,6 @@ float ParticleInverseExposure(bool blended) {
   if (!sFrame.hasTone || !Enabled() || (blended && sFrame.exposure <= 0.f)) {
     return 1.f;
   }
-  // The same frame/tonemap values used by FrameExposure and GlowScale, before material shading.
   const float inverse = blended ? 1.f / sFrame.exposure : std::exp2(sFrame.shown[5] - 3.f);
   return std::isfinite(inverse) && inverse > 0.f ? inverse : 1.f;
 }
@@ -733,22 +643,78 @@ float GlowScale() {
   if (sStatic == 0 || !sFrame.hasTone || !Enabled()) {
     return 1.f;
   }
-  // The light is divided by the static exposure and the frame then multiplied by its own:
-  // 2^(3 - EV) / 2^(3 - static EV).
   const float scale = std::exp2(sFrame.shown[5] - sFrame.ev);
   return std::isfinite(scale) && scale > 0.f ? scale : 1.f;
 }
 
-// Remastered's thermal visor post (kb topic/thermal-post.md); MP_THERMAL_POST=0 keeps the retail
-// blend, as does Original experience or a mod without the imported gradient.
 static float sThermalTime = 0.f;
 static bool sThermalLutSent = false;
 
+static bool sVrThermalTune = true;
+static bool sVrThermalPending = true;
+static int sVrThermalGate = -1;
+
+static bool sVrThermalClean = true;
+static bool sVrThermalCleanPending = true;
+
+bool VrThermalTuneKey(const char* key, float number) {
+  if (std::strcmp(key, "vr_thermal_clean") == 0) {
+    sVrThermalCleanPending = number != 0.f;
+    return true;
+  }
+  if (std::strcmp(key, "vr_thermal_remastered") != 0) {
+    return false;
+  }
+  sVrThermalPending = number != 0.f;
+  return true;
+}
+
+void VrThermalTuneDone() {
+  if (sVrThermalPending != sVrThermalTune) {
+    PortLog::Write("[vr] thermal post: vr_thermal_remastered %d -> %d (headset: %s)\n", sVrThermalTune ? 1 : 0,
+                   sVrThermalPending ? 1 : 0, sVrThermalPending ? "Remastered's post" : "retail's blend");
+    sVrThermalTune = sVrThermalPending;
+  }
+  sVrThermalPending = true;
+  static bool sCleanLogged = false;
+  if (!sCleanLogged || sVrThermalCleanPending != sVrThermalClean) {
+    sCleanLogged = true;
+    PortLog::Write("[vr] thermal: vr_thermal_clean=%d (headset cold blend: %s)\n", sVrThermalCleanPending ? 1 : 0,
+                   sVrThermalCleanPending ? "no noise, no wobble" : "retail's noise and wobble");
+  }
+  sVrThermalClean = sVrThermalCleanPending;
+  sVrThermalCleanPending = true;
+}
+
+bool VrThermalClean() { return sVrThermalClean && PortVr::VrImmersive(); }
+
 static bool ThermalPostEnabled() {
   static const bool sEnv = port::EnvFlag("MP_THERMAL_POST", true);
-  // PortVr: nor in the headset's immersive view, whose eyes keep retail's cold and hot blends
-  // (CStateManager::DrawWorld), for the reason given at XRayPostEnabled.
-  return sEnv && !PortDebug::OriginalExperience() && !PortVr::VrImmersive();
+  if (!sEnv || PortDebug::OriginalExperience()) {
+    return false;
+  }
+  if (!PortVr::VrImmersive()) {
+    return true;
+  }
+  static const bool sVrEnv = port::EnvFlag("MP_VR_THERMAL_POST", true);
+  const char* why = nullptr;
+  if (!sVrEnv) {
+    why = "MP_VR_THERMAL_POST=0";
+  } else if (!sVrThermalTune) {
+    why = "vr_thermal_remastered=0";
+  } else if (!GXPortThermalPostAvailable()) {
+    why = "multiview eye passes, which the post has no path for";
+  }
+  const int gate = why == nullptr ? 1 : 0;
+  if (gate != sVrThermalGate) {
+    sVrThermalGate = gate;
+    if (gate != 0) {
+      PortLog::Write("[vr] thermal post: headset gate open (Remastered's post per eye)\n");
+    } else {
+      PortLog::Write("[vr] thermal post: headset gate closed (retail's blend): %s\n", why);
+    }
+  }
+  return gate != 0;
 }
 
 void ThermalTick(float dt, bool thermalActive) {
@@ -776,15 +742,12 @@ bool ThermalPass(bool hot, float areaHeat) {
   if (!(FrameExposure() > 0.f) || !Tone(tone)) {
     return false;
   }
-  // The cold pass's noise offset: two draws of Remastered's CRandom16 (seed 0x54524d4c), one
-  // generator kept across calls.
   static CRandom16 sRandom(0x54524d4c);
   float r[4] = {0.f, 0.f, 0.f, 0.f};
   if (!hot) {
     r[0] = sRandom.Float();
     r[1] = sRandom.Float();
   }
-  // The ghost: the previous frame's target over this one, past 0.1 s of thermal time.
   const float v[4] = {hot ? 1.f : 0.f, areaHeat, sThermalTime, sThermalTime > 0.1f ? 1.f : 0.f};
   return GXPortThermalPass(tone, v, r);
 }
@@ -803,8 +766,6 @@ bool XRayPass(bool distortion) {
   if (!(exposure > 0.f) || !Tone(tone)) {
     return false;
   }
-  // Shader 00089f0's constants (kb topic/xray-post-shader-00089f0.md): the tweak values of
-  // init_frame 0xfb34b0; the BSS words are never written.
   const float p[8][4] = {
       {0.28986f, 1.3f, distortion ? 1.f : 0.f, 1.f / exposure},
       {0.f, 0.f, 0.01f, -1.5f},
@@ -815,8 +776,6 @@ bool XRayPass(bool distortion) {
       {0.18f, 0.22f, 0.44f, 0.7f},
       {0.f, 15.f, 0.f, 0.f},
   };
-  // SetupViewForDraw's depth range.
-  // skXRayResolution: the scale of the target the world is drawn into (init_frame 0xfb34b0).
   const float depthRange[3] = {0.125f, 1.f, distortion ? 0.7f : 1.f};
   return GXPortXRayPass(p, tone, depthRange);
 }
@@ -826,13 +785,10 @@ float SkyGain() {
   if (GlowScale() <= 0.f || sStatic == 0 || !sFrame.hasTone || !Enabled()) {
     return 0.f;
   }
-  // The shader multiplies an unlit surface by GlowScale, 2^(static EV - EV); this makes the
-  // product Remastered's 2^(3 - EV) on a sky's HDR colour.
   const float gain = std::exp2(3.f - sFrame.shown[5]);
   return std::isfinite(gain) && gain > 0.f ? gain : 0.f;
 }
 
-// The gain both GlowGain and UnlitGain apply: the frame's exposure, or the sky's where one is set.
 float ExposedGain(bool frameExposed, float fallback) {
   const float sky = SkyGain();
   const float gain = frameExposed || sky <= 0.f ? sFrame.exposure : sky;
@@ -841,33 +797,26 @@ float ExposedGain(bool frameExposed, float fallback) {
 
 float GlowGain(bool frameExposed) {
   if (PortPauseLighting::active) return 1.f;
-  // Without tone data Remastered draws through STonemapParams::BuildLinear(3.0) (0x211ab0):
-  // exposure 1, so the glow is left as authored (kb topic/post-output.md "No tonemap data").
   constexpr float kFallback = 1.f;
   static const bool sOff = !port::EnvFlag("MP_REMASTERED_GLOW_EXPOSURE", true);
   if (sOff || !sFrame.hasTone || !Enabled()) {
     return kFallback;
   }
-  // The shader multiplies the glow by GlowScale, 2^(static EV - EV), where the static
-  // exposure is in use; this is the rest of Remastered's 2^(3 - EV).
   return ExposedGain(frameExposed, kFallback);
 }
 
 float ParticleLightGain(bool inverseExposed) {
-  // MP_PARTICLE_LIGHT_SCALE multiplies it (debug).
   static const float sScale = std::max(port::EnvFloat("MP_PARTICLE_LIGHT_SCALE", 1.f), 0.f);
   const float invPi = sScale / 3.14159265f;
   const float exposure = Enabled() ? sFrame.exposure : 0.f;
   if (!(exposure > 0.f) || !std::isfinite(exposure)) {
     return invPi;
   }
-  // GlowScale is E / E_static, or 1 where the static exposure is off (the frame's stands in).
   return (inverseExposed ? GlowScale() : exposure) * LightGain() * invPi;
 }
 
 float UnlitGain(bool frameExposed) {
   if (PortPauseLighting::active) return 1.f;
-  // Outside an exposed room Remastered's static default (exposure 1) applies: nothing to add.
   if (!sFrame.hasTone || !Enabled()) {
     return 1.f;
   }
@@ -912,9 +861,6 @@ bool Bloom(float& threshold, float tints[5][3]) {
   if (!Enabled() || !BloomEnabled()) {
     return false;
   }
-  // Bloom runs where the room (or its world) has a BloomEffect, tone curve or not
-  // (NPostFX::get_bloom_data 0xb4b7f0; kb topic/bloom-no-bloomeffect.md). The importer pads a
-  // BloomEffect's tints to five, so fewer means none.
   const auto view = sAreas.find(sViewArea);
   if (view == sAreas.end() || view->second.file.bloomTints.size() < 20) {
     return false;
@@ -935,11 +881,10 @@ const std::vector<IceDarkener>* IceDarkeners(uint32_t mrea) {
 }
 
 namespace {
-float sDominantLight[3] = {0.f, 0.f, -1.f}; // skDownVector, retail's -Z
-} // namespace
+float sDominantLight[3] = {0.f, 0.f, -1.f};
+}
 
 void UpdateLightHints() {
-  // Areas in the order they loaded, as their entities came in.
   std::vector<Area*> order;
   for (auto& [mrea, area] : sAreas) {
     if (area.hasFile && !area.file.lightHints.empty()) {
@@ -984,10 +929,6 @@ bool ColorGrade(LayerActive layerActive, void* context, uint32_t& a, uint32_t& b
     sGradeFade.started = false;
     return false;
   }
-  // The room's grade, as CAreaPrioritizedGameHintManager picks it (HintOutranks): of the
-  // requested ones whose layer is active, the room's own before the master's, then the
-  // highest priority, then the one turned on last. A room
-  // without a file keeps whatever the frame had, as the doors between two rooms do.
   const auto view = sAreas.find(sViewArea);
   if (view != sAreas.end() && view->second.hasFile) {
     const Area& area = view->second;
@@ -1008,8 +949,6 @@ bool ColorGrade(LayerActive layerActive, void* context, uint32_t& a, uint32_t& b
         pickOrder = order;
       }
     }
-    // The grade shown so far, when it is this room's and has been turned off: the fade is
-    // its fade-out, not the new one's fade-in.
     const Grade* off = nullptr;
     if (sGradeArea == sViewArea && sGradeIndex >= 0 && sGradeIndex != pickIndex &&
         size_t(sGradeIndex) < file.grades.size() &&
@@ -1027,11 +966,7 @@ bool ColorGrade(LayerActive layerActive, void* context, uint32_t& a, uint32_t& b
     if (!f.started) {
       f = {true, target, target, 0.f, 0.f, now};
     } else if (pick == nullptr) {
-      // No grade requested: CColorGradeManager::OnHintChangedCallback (0x6b86ec) returns
-      // without a transition when the new hint is null, so the last grade keeps its full
-      // weight (Remastered never fades to identity).
     } else if (target != f.to) {
-      // Mid-fade, the new fade starts from whichever grade showed more.
       const float shown = f.seconds > 0.f
           ? std::chrono::duration<float>(now - f.start).count() / f.seconds : 1.f;
       f.from = shown >= 0.5f ? f.to : f.from;
@@ -1063,7 +998,6 @@ bool ColorGrade(LayerActive layerActive, void* context, uint32_t& a, uint32_t& b
 
 namespace {
 
-// The backlight's strengths now: top, then back.
 void BacklightNow(float out[2]) {
   const BacklightFade& f = sBacklight;
   float t = 1.f;
@@ -1075,7 +1009,7 @@ void BacklightNow(float out[2]) {
   }
 }
 
-} // namespace
+}
 
 void UpdateBacklight(LayerActive layerActive, void* context) {
   BacklightFade& f = sBacklight;
@@ -1083,14 +1017,12 @@ void UpdateBacklight(LayerActive layerActive, void* context) {
     f = {};
     return;
   }
-  // A room without a file keeps whatever the frame had, as the grade does.
   const auto view = sAreas.find(sViewArea);
   if (view == sAreas.end() || !view->second.hasFile) {
     return;
   }
   const Area& area = view->second;
   const File& file = area.file;
-  // As CAreaPrioritizedGameHintManager picks (HintOutranks, see ColorGrade).
   const BacklightHint* pick = nullptr;
   int pickIndex = -1;
   uint64_t pickOrder = 0;
@@ -1117,8 +1049,6 @@ void UpdateBacklight(LayerActive layerActive, void* context) {
     f.from[0] = f.to[0] = target[0];
     f.from[1] = f.to[1] = target[1];
   } else if (hinted != f.hinted || (hinted && (f.area != sViewArea || f.index != pickIndex))) {
-    // No hint before: the first one is set at once. Hint to hint: over the new one's fade-in;
-    // hint to none: over the old one's fade-out, back to the defaults.
     f.seconds = !hinted ? f.fadeOut : f.hinted ? pick->fadeIn : 0.f;
     for (int i = 0; i < 2; ++i) {
       f.from[i] = now[i];
@@ -1135,11 +1065,9 @@ void UpdateBacklight(LayerActive layerActive, void* context) {
 }
 
 namespace {
-// What the last Sun call made of each of the camera area's suns, for SunInfo.
 enum class SunWhy : char { Picked, Weaker, Off, Layer, Lit };
 std::vector< SunWhy > sSunWhy;
 
-// The room's Remastered lighting: the camera area's file, at the frame's exposure (0: none).
 const Area* SunArea(float& exposure) {
   exposure = 0.f;
   if (!Enabled()) {
@@ -1149,13 +1077,10 @@ const Area* SunArea(float& exposure) {
   if (view == sAreas.end() || !view->second.hasFile) {
     return nullptr;
   }
-  // Remastered's light units only mean something at its exposure.
   exposure = FrameExposure(view->second);
   return exposure > 0.f ? &view->second : nullptr;
 }
 
-// A light's colour times intensity now: its timeline's splines at the state's time when animated
-// (intensity, and the gradient at the colour spline), else the stored colour.
 void TimelineColor(const LightTimeline& l, const float stored[3], const Area::Light* state, float out[3]) {
   if (!l.animated || state == nullptr) {
     std::copy(stored, stored + 3, out);
@@ -1179,15 +1104,10 @@ void TimelineColor(const LightTimeline& l, const float stored[3], const Area::Li
   }
 }
 
-// Sun `i`'s state, once the area's script has started.
 const Area::Light* SunStateOf(const Area& area, size_t i) {
   return i < area.suns.size() ? &area.suns[i] : nullptr;
 }
 
-// Whether a sun shines now: active (as the room geometry's script and its links last set it, else as it
-// starts) and, on a story layer, only for its cinematic. The intro's suns are its shots' lighting: the next
-// shot hides them, but a skipped intro (randomprime's patches) never plays it, and they'd light the hangar
-// from overhead.
 SunWhy SunState(const SunLight& s, const Area::Light* state, LayerActive layerActive, void* context,
                 bool cinematic) {
   bool on = s.on;
@@ -1205,7 +1125,7 @@ SunWhy SunState(const SunLight& s, const Area::Light* state, LayerActive layerAc
   }
   return SunWhy::Lit;
 }
-} // namespace
+}
 
 bool Sun(LayerActive layerActive, void* context, bool cinematic, float toSun[3], float color[3]) {
   sSunWhy.clear();
@@ -1226,8 +1146,6 @@ bool Sun(LayerActive layerActive, void* context, bool cinematic, float toSun[3],
       sSunWhy[i] = state;
       continue;
     }
-    // Every directional LightDynamic is a scene light (SunLights); only one with the cast bit builds
-    // a shadow map (RebuildLightProxy), and the sun that casts is lit through the shadow's own slot.
     if (!s.casts) {
       continue;
     }
@@ -1245,9 +1163,6 @@ bool Sun(LayerActive layerActive, void* context, bool cinematic, float toSun[3],
     return false;
   }
   sSunWhy[size_t(pick - suns.data())] = SunWhy::Picked;
-  // Remastered builds the light from colour times intensity alone (NLightLoaders::build_light)
-  // and its Lambert term has the 1/pi, which the PBR shader's lights leave out; the exposure,
-  // applied in Remastered's tonemap pass, is in the port's light colours, as the baked light's.
   const float scale = exposure * LightGain() / 3.14159265f;
   for (int i = 0; i < 3; ++i) {
     toSun[i] = pick->toSun[i];
@@ -1273,7 +1188,6 @@ void SunLights(LayerActive layerActive, void* context, bool cinematic, const flo
   for (size_t i = 0; i < area->file.suns.size(); ++i) {
     const SunLight& s = area->file.suns[i];
     const Area::Light* state = SunStateOf(*area, i);
-    // A cast-bit sun is the shadow's (Sun).
     if (s.casts || SunState(s, state, layerActive, context, cinematic) != SunWhy::Lit) {
       continue;
     }
@@ -1285,7 +1199,6 @@ void SunLights(LayerActive layerActive, void* context, bool cinematic, const flo
       color[c] = std::isfinite(now[c]) ? std::max(now[c], 0.f) * scale : 0.f;
       lit = lit || color[c] > 0.f;
     }
-    // Kind 2 of GXPortSetRoomLights' records: a direction, no position or falloff.
     float axis[3];
     for (int r = 0; r < 3; ++r) {
       const float* m = worldToView[r];
@@ -1336,7 +1249,6 @@ std::string SunInfo() {
 }
 
 namespace {
-// A light now, in world space, as build_light makes it (kb func/light-dynamic.md).
 struct LightNow {
   float color[3];
   float nearFar[2];
@@ -1350,7 +1262,6 @@ LightNow EvalLight(const PointLight& l, const Area::Light& state) {
   }
   const float t = float(state.time);
   TimelineColor(l, l.color, &state, n.color);
-  // The stored near and far already have the entity's scale; the splines' don't.
   if (l.hasSpline[kLightSplineNear] && l.hasSpline[kLightSplineFar]) {
     n.nearFar[0] = l.scale[0] * l.splines[kLightSplineNear].Eval(t);
     n.nearFar[1] = l.scale[1] * l.splines[kLightSplineFar].Eval(t);
@@ -1362,13 +1273,9 @@ LightNow EvalLight(const PointLight& l, const Area::Light& state) {
   }
   return n;
 }
-} // namespace
+}
 
 namespace {
-// The walk both RoomLights forms take: a light that is active, on an active layer and not black, with its
-// timeline evaluated. `fn(l, n)` gets the file's light and its state now (n.color is colour x intensity).
-// A light's proxy lives in its area's scene proxy (CLightDynamicGOC::RebuildLightProxy 0x78a748,
-// NGOCUtils::get_render_scene 0x47c0e0), which is inactive while the area is occluded.
 template <typename F>
 void ForEachRoomLight(F&& fn) {
   for (const auto& [mrea, area] : sAreas) {
@@ -1392,7 +1299,7 @@ void ForEachRoomLight(F&& fn) {
     }
   }
 }
-} // namespace
+}
 
 void RoomLights(const float worldToView[3][4], std::vector<float>& out) {
   static const bool sOn = port::EnvFlag("MP_ROOM_LIGHTS", true);
@@ -1407,14 +1314,12 @@ void RoomLights(const float worldToView[3][4], std::vector<float>& out) {
   if (exposure <= 0.f) {
     return;
   }
-  // As the sun's (see Sun).
   const float scale = exposure * LightGain() / 3.14159265f;
   ForEachRoomLight([&](const PointLight& l, const LightNow& n) {
     float color[3];
     for (int c = 0; c < 3; ++c) {
       color[c] = std::isfinite(n.color[c]) ? std::max(n.color[c], 0.f) * scale : 0.f;
     }
-    // FromValues: far <= near moves far just past near.
     const float near = std::max(n.nearFar[0], 0.f);
     float far = std::max(n.nearFar[1], 0.f);
     if (!(far > near)) {
@@ -1438,7 +1343,6 @@ void RoomLights(const float worldToView[3][4], std::vector<float>& out) {
     if (!std::all_of(std::begin(record), std::end(record), [](float v) { return std::isfinite(v); })) {
       return;
     }
-    // The game's fullest room (the frigate hangar) has 16; the cap only bounds a hostile file's FIFO write and shader loop.
     constexpr size_t kMaxRoomLights = 64;
     if (out.size() >= kMaxRoomLights * 16) {
       return;
@@ -1456,12 +1360,9 @@ void RoomLights(std::vector< PortClusteredLights::LightSource >& out) {
   if (view == sAreas.end() || !view->second.hasFile) {
     return;
   }
-  // The same gate as the PBR form: without the room's exposure there is no Remastered lighting to gather
-  // (the probe's AmbientAt is empty then too), and the port's own room lighting is what the effect sees.
   if (FrameExposure(view->second) <= 0.f) {
     return;
   }
-  // The clustered gather's own cap; it reads the first kMaxLights records, so more would never be seen.
   ForEachRoomLight([&](const PointLight& l, const LightNow& n) {
     if (out.size() >= size_t(PortClusteredLights::kMaxLights)) {
       return;
@@ -1472,7 +1373,6 @@ void RoomLights(std::vector< PortClusteredLights::LightSource >& out) {
     }
     std::memcpy(source.pos, l.pos, sizeof(source.pos));
     std::memcpy(source.toLight, l.toLight, sizeof(source.toLight));
-    // FromValues: far <= near moves far just past near (as the PBR form and MakeLight do).
     source.nearD = std::max(n.nearFar[0], 0.f);
     source.farD = std::max(n.nearFar[1], 0.f);
     if (!(source.farD > source.nearD)) {
@@ -1555,7 +1455,6 @@ FogCore FogOf(const FogHint& h) {
   return c;
 }
 
-// A fog's LUT at distance `d`: entry i is at (i/63)^2 * range, so the index is sqrt(d / range) * 63.
 float SampleFogLut(const FogCore& c, float d) {
   if (!(c.range > 1.2e-7f)) {
     return c.lut[0];
@@ -1579,7 +1478,7 @@ FogCore BlendFog(const FogCore& a, const FogCore& b, float t) {
   o.noiseStrength = mix(a.noiseStrength, b.noiseStrength);
   o.lightCap = mix(a.lightCap, b.lightCap);
   for (int i = 0; i < 3; ++i) {
-    o.wind[i] = b.wind[i]; // snaps
+    o.wind[i] = b.wind[i];
     o.worldShift[i] = b.worldShift[i];
     o.colorB[i] = mix(a.colorB[i], b.colorB[i]);
     o.colorA[i] = mix(a.colorA[i], b.colorA[i]);
@@ -1594,7 +1493,7 @@ FogCore BlendFog(const FogCore& a, const FogCore& b, float t) {
   return o;
 }
 
-} // namespace
+}
 
 bool VolFogEnabled() {
   if (sVolFog < 0) {
@@ -1631,7 +1530,6 @@ void UpdateFog(LayerActive layerActive, void* context, float dt) {
     StepTransitions(area, dt);
     StepLights(mrea, area, dt);
   }
-  // As the backlight picks (HintOutranks). A room without a file has no hints.
   const FogHint* pick = nullptr;
   int pickIndex = -1;
   const auto view = sAreas.find(sViewArea);
@@ -1655,8 +1553,6 @@ void UpdateFog(LayerActive layerActive, void* context, float dt) {
   }
   const bool hinted = pick != nullptr;
   if (hinted != f.hinted || (hinted && (f.area != sViewArea || f.index != pickIndex))) {
-    // OnHintChangedCallback: from what is on screen, with the new hint's fade-in, or the old
-    // one's fade-out when none is left.
     f.from = f.out;
     f.elapsed = 0.f;
     if (hinted) {
@@ -1670,8 +1566,6 @@ void UpdateFog(LayerActive layerActive, void* context, float dt) {
       f.seconds = f.fadeOutSeconds;
       f.spline = f.fadeOut;
     }
-    // A change before the state manager's first EndFrame (its update count is 0: the world
-    // has just loaded) snaps, with nothing on screen yet to fade from.
     if (f.frames == 0) {
       f.fading = false;
     }
@@ -1685,7 +1579,6 @@ void UpdateFog(LayerActive layerActive, void* context, float dt) {
     f.fadeOutSeconds = pick->fadeOut;
     f.fadeOut = pick->fadeOutSpline;
   }
-  // The target: the hint's fog, or with none what is shown without density.
   FogCore target = f.out;
   if (hinted) {
     target = FogOf(*pick);
@@ -1694,8 +1587,6 @@ void UpdateFog(LayerActive layerActive, void* context, float dt) {
   }
   f.active = hinted || f.fading;
   if (f.fading) {
-    // Time interpolation: the phase is not clamped, and the frame that reaches the last key
-    // still shows the blend.
     f.elapsed += dt;
     const float phase = f.linear ? f.elapsed / f.seconds : f.spline.Eval(f.elapsed);
     f.out = BlendFog(f.from, target, phase);
@@ -1714,7 +1605,6 @@ void FogRegions(std::vector<const FogRegion*>& out) {
   if (!Enabled() || !VolFogEnabled() || !sFogRegions) {
     return;
   }
-  // The proxies' add order: the areas in the order they loaded, each in file order.
   std::vector<const Area*> areas;
   const Area* view = nullptr;
   for (const auto& [mrea, area] : sAreas) {
@@ -1725,7 +1615,6 @@ void FogRegions(std::vector<const FogRegion*>& out) {
   }
   std::sort(areas.begin(), areas.end(), [](const Area* a, const Area* b) { return a->serial < b->serial; });
   for (const Area* area : areas) {
-    // ShouldRegionBeActive's area gate: the area's scene proxy is active.
     if (!area->visible) {
       continue;
     }
@@ -1733,7 +1622,6 @@ void FogRegions(std::vector<const FogRegion*>& out) {
       const FogRegion& region = area->live[i];
       const bool on = i < area->regions.size() ? area->regions[i].on : region.on;
       const bool layer = region.layer < 0 || region.layer >= 64 || (area->layers >> region.layer & 1) != 0;
-      // UpdateRenderState's fluid gate.
       const bool fluid = region.fluid == 1 ? sCameraWater : region.fluid == 2 ? !sCameraWater : true;
       const bool hidden = area == view && i < 64 && (sFogRegionsHidden >> i & 1) != 0;
       if (on && layer && fluid && !hidden) {
@@ -1747,7 +1635,6 @@ bool VolumetricFog(Fog& out) {
   if (!Enabled() || !VolFogEnabled() || !sFog.active) {
     return false;
   }
-  // With no density anywhere the pass would leave the frame as it is.
   const FogCore& c = sFog.out;
   if (!(c.decay > 1e-9f)) {
     static std::vector<const FogRegion*> regions;
@@ -1769,7 +1656,6 @@ bool VolumetricFog(Fog& out) {
   out.noiseFreq = c.noiseFreq;
   out.noiseStrength = c.noiseStrength;
   out.lightCap = c.lightCap;
-  // Remastered's m3 (minus the wind's travel) plus its world's origin, in its axes (-x, z, y).
   const float travel[3] = {c.worldShift[0] + c.wind[0] * sFog.time, c.worldShift[1] + c.wind[1] * sFog.time,
                            c.worldShift[2] + c.wind[2] * sFog.time};
   out.noiseOffset[0] = travel[0];
@@ -1909,7 +1795,6 @@ std::string FogInfo() {
 void OnScriptState(uint32_t mrea, uint32_t sender, int state) {
   auto found = sAreas.find(mrea);
   if (found == sAreas.end()) {
-    // Script objects send states before the next SetLoadedAreas, which keeps the area.
     found = sAreas.emplace(mrea, Area()).first;
     Load(mrea, found->second);
     Invalidate();
@@ -1933,7 +1818,6 @@ void SendScriptState(uint32_t sender, int state) {
 
 void SetFluid(bool player, bool camera, uint64_t items) {
   sItems = items;
-  // State 0 as the fluid is entered, 1 as it is left (the writer's convention).
   if (player != sPlayerFluid) {
     sPlayerFluid = player;
     for (auto& [mrea, area] : sAreas) {
@@ -1947,7 +1831,6 @@ void SetFluid(bool player, bool camera, uint64_t items) {
       if (camera) {
         DriveCameraWaterItems(mrea, area, items);
       }
-      // The hints hear the camera's fluid state in every loaded area (once their file is in).
       if (area.hasFile && area.hints.Set(area.file.fluidHints, camera)) {
         area.hintSnap = true;
       }
@@ -1984,12 +1867,10 @@ void SetCameraPoint(const float pos[3], const float playerMin[3], const float pl
     PortLog::Write("room env: camera %s world volume %u at %.1f %.1f %.1f\n", e.state == 0 ? "entered" : "left",
                    e.volume, pos[0], pos[1], pos[2]);
     for (auto& [mrea, area] : sAreas) {
-      // One still loading hears the state so far when it finishes (ReplayWorldVolumes).
       if (!area.pending.valid()) {
         DriveGrades(mrea, area, kSenderWorldVolume + e.volume, e.state);
       }
     }
-    // Live only: a replay (ReplayWorldVolumes) changes no variable again.
     RunEnvOps(sWorldEnvOps, kSenderWorldVolume + e.volume, e.state);
   }
 }
@@ -2019,7 +1900,6 @@ void SetAreaPoints(uint32_t mrea, const float camera[3], const float playerMin[3
     }
   }
   for (size_t k = 0; k < area.file.roomVolumes.size(); ++k) {
-    // A trigger that is off tests nothing, and keeps no side of its box (DriveRoomVolumes).
     if (area.roomActive[k] == 0) {
       continue;
     }
@@ -2047,7 +1927,6 @@ void ResetGrades() {
   sBacklight = {};
   sFog = {};
   for (auto& [mrea, area] : sAreas) {
-    // A load still waiting for its file starts its grades when it finishes.
     if (!area.pending.valid()) {
       StartGrades(mrea, area, false, false);
       LoadEnvVars(mrea, area);
@@ -2136,7 +2015,6 @@ void SetViewArea(uint32_t mrea) {
   if (sViewArea != mrea) {
     sViewArea = mrea;
     sLastValid = false;
-    // It draws this frame: no waiting for its file past here.
     const auto found = sAreas.find(mrea);
     if (found != sAreas.end()) {
       Finish(mrea, found->second);
@@ -2257,8 +2135,6 @@ bool HasVolume(uint32_t mrea) {
   if (found == sAreas.end()) {
     return false;
   }
-  // Only once the worker has made every volume the area has: until then its models are lit
-  // as they are without volumes.
   const Area& area = found->second;
   if (area.file.tiles != nullptr) {
     return area.ownAverage > 0.f && sWorld.has();
@@ -2278,11 +2154,9 @@ bool HasVolume(uint32_t mrea) {
 
 namespace {
 
-// What an area's lightmap is multiplied by. Like the volume's level (see Compose): the
-// lightmap holds irradiance as the grid does, read at the frame's exposure (1 with no tone data).
 float LightmapLevel(const Area& area) { return ProbeExposure(area) * LightGain(); }
 
-} // namespace
+}
 
 bool HasLightmapOnly(uint32_t mrea) {
   if (!Enabled() || !VolumesEnabled()) {
@@ -2298,7 +2172,6 @@ bool HasLightmapOnly(uint32_t mrea) {
 
 namespace {
 
-// The material cubes made so far, by file id; 0 for a file that could not be read.
 struct MaterialCubeGpu {
   uint32_t id = 0;
   uint32_t mips = 0;
@@ -2306,7 +2179,7 @@ struct MaterialCubeGpu {
 std::unordered_map<uint32_t, MaterialCubeGpu> sMaterialCubes;
 uint32_t sNextMaterialCube = 0;
 
-} // namespace
+}
 
 uint32_t MaterialCube(uint32_t fileId, float params[4]) {
   auto [it, added] = sMaterialCubes.try_emplace(fileId);
@@ -2385,7 +2258,6 @@ void SetLoadedAreas(const uint32_t* mreas, size_t count) {
   for (auto it = sAreas.begin(); it != sAreas.end();) {
     if (std::find(mreas, mreas + count, it->first) == mreas + count) {
       if (it->second.registered) {
-        // Its mapped tiles go to the most recent copy another area holds (or unmap).
         if (!sTiles.Unregister(it->first).empty()) {
           sWorld.dirty = true;
         }
@@ -2407,7 +2279,7 @@ void SetLoadedAreas(const uint32_t* mreas, size_t count) {
       changed = true;
     }
   }
-  RegisterReady(); // also composes the world texture again when a tile changed hands
+  RegisterReady();
   if (changed) {
     Invalidate();
   }
@@ -2417,7 +2289,7 @@ void SetAreaLayers(uint32_t mrea, uint64_t active) {
   const auto found = sAreas.find(mrea);
   if (found != sAreas.end() && found->second.layers != active) {
     found->second.layers = active;
-    Invalidate(); // the probes Locate may pick
+    Invalidate();
   }
 }
 
@@ -2430,25 +2302,21 @@ void SetAreaVisible(uint32_t mrea, bool visible) {
 
 namespace {
 
-// Where a model's cube, volume and ambient come from, before any exposure: what the point
-// and the hint pick among the loaded areas. It stays good while the areas, their cubes and
-// volumes on the GPU and the settings that pick (see Invalidate) stay as they are.
 struct Located {
-  const Area* cubeArea = nullptr; // the probe's area, when its cube is on the GPU
+  const Area* cubeArea = nullptr;
   const Probe* probe = nullptr;
   const GpuCube* cube = nullptr;
-  const Area* volumeArea = nullptr; // the hint's area, when its nearest grid has a volume
+  const Area* volumeArea = nullptr;
   const Grid* grid = nullptr;
   uint32_t volume = 0;
-  const Area* ambientArea = nullptr; // whose grid gave `sample`, when one did
-  float average = 0.f;               // that grid's
+  const Area* ambientArea = nullptr;
+  float average = 0.f;
   Ambient sample;
 };
 
-// What else a Located depends on: the point Select looks from, and the volume hint.
 struct SelectKey {
-  uint32_t pos[3] = {}; // the point's bits
-  uint32_t hintArea = 0; // 0 without a hint
+  uint32_t pos[3] = {};
+  uint32_t hintArea = 0;
   bool hint = false;
   bool operator==(const SelectKey& other) const {
     return std::memcmp(pos, other.pos, sizeof(pos)) == 0 && hintArea == other.hintArea && hint == other.hint;
@@ -2466,17 +2334,12 @@ struct SelectKeyHash {
   }
 };
 
-// Every point Select has looked from since the last Invalidate, so a model that stays put
-// (room geometry, most of a room's actors) is found again without a search. When `sLocated`
-// fills it becomes `sLocatedOld`, whose entries move back as they are asked for again.
 constexpr size_t kMaxLocated = 4096;
 std::unordered_map<SelectKey, Located, SelectKeyHash> sLocated;
 std::unordered_map<SelectKey, Located, SelectKeyHash> sLocatedOld;
 uint32_t sLocatedEpoch = 0;
 SelectKey sLastKey;
 
-// The probe, volume and ambient for a point. A cube or volume the worker has not made yet
-// is left out, as a black cube is.
 void Locate(const float pos[3], Located& out) {
   out = {};
   Area* bestArea = nullptr;
@@ -2496,9 +2359,19 @@ void Locate(const float pos[3], Located& out) {
       out.cube = gpu;
     }
   }
+  bool worldLit = false;
   if (VolumesEnabled() && !sHint && sWorld.has() && !sAreas.empty() && sAreas.begin()->second.file.tiles != nullptr) {
-    // A draw with no hint area: Remastered samples the same world texture by position, so it
-    // gets the world volume, with the first area's exposure.
+    Ambient lit;
+    worldLit = SampleGrid(sNoFile, sWorld.grid, pos, lit) && std::max({lit.mean[0], lit.mean[1], lit.mean[2]}) > 0.f;
+    static int sUnlitLogged = 0;
+    if (!worldLit && sUnlitLogged < 8) {
+      ++sUnlitLogged;
+      PortLog::Write("room env: a draw at %.1f %.1f %.1f is outside the lit world volume: lit by the room's own lights "
+                     "(no world volume)\n",
+                     pos[0], pos[1], pos[2]);
+    }
+  }
+  if (worldLit) {
     out.volumeArea = &sAreas.begin()->second;
     out.grid = &sWorld.grid;
     out.volume = sWorld.volume;
@@ -2507,8 +2380,6 @@ void Locate(const float pos[3], Located& out) {
     if (found != sAreas.end()) {
       Area& area = found->second;
       if (area.file.tiles != nullptr) {
-        // One texture for the world, sampled by position alone (a tap past the mapped
-        // tiles reads the transparent black border).
         if (sWorld.has()) {
           out.volumeArea = &area;
           out.grid = &sWorld.grid;
@@ -2537,8 +2408,6 @@ void Locate(const float pos[3], Located& out) {
     }
   }
   if (AmbientScale() > 0.f) {
-    // The first grid with light whose texture holds the point is the one. Remastered has
-    // no fallback spot: outside a texture the sampler reads its transparent black border.
     for (auto& [mrea, area] : sAreas) {
       for (const Grid& grid : Grids(area)) {
         if (grid.average > 0.f && SampleGrid(area.file, grid, pos, out.sample)) {
@@ -2548,7 +2417,6 @@ void Locate(const float pos[3], Located& out) {
         }
       }
     }
-    // Version 21 areas: the world grid. Its exposure is the hint's area's, else the first's.
     if (sWorld.grid.average > 0.f && !sAreas.empty() && SampleGrid(sNoFile, sWorld.grid, pos, out.sample)) {
       const auto hint = sAreas.find(sHintArea);
       out.ambientArea = hint != sAreas.end() ? &hint->second : &sAreas.begin()->second;
@@ -2557,8 +2425,6 @@ void Locate(const float pos[3], Located& out) {
   }
 }
 
-// Remastered's blend around the camera: every model reflects the same cube, scaled by the
-// blended intensity (a lone probe's cube by its share of it, the rest being black).
 void ComposeBlend(const BlendSource* sources, size_t sourceCount, float gain, float lod, Selection& out) {
   const Blend& blend = sBlend.blend;
   const BlendSource* heaviest = &sources[0];
@@ -2573,7 +2439,6 @@ void ComposeBlend(const BlendSource* sources, size_t sourceCount, float gain, fl
     out.cube = sources[0].gpu->id;
     share = sources[0].weight;
   } else if (s.shown >= 0) {
-    // The last blend drawn, which is this one but for a frame where Aurora could not draw.
     out.cube = s.dst[s.shown];
   } else {
     out.cube = heaviest->gpu->id;
@@ -2584,7 +2449,6 @@ void ComposeBlend(const BlendSource* sources, size_t sourceCount, float gain, fl
   out.cubeIntensity = blend.intensity * share;
   out.params[1] = PortRoomEnvLod::CubeLod(mips, lod);
   out.params[2] = float(mips > 2 ? mips - 2 : 0);
-  // Each probe's cube may be turned its own way; the blend takes the heaviest one's.
   std::memcpy(out.worldToCube, heaviest->probe->worldToCube, sizeof(out.worldToCube));
   if (blend.max > 1e-6f && std::fabs(blend.intensity) >= 1e-5f) {
     out.occlusionMin = blend.min / blend.intensity;
@@ -2592,14 +2456,11 @@ void ComposeBlend(const BlendSource* sources, size_t sourceCount, float gain, fl
   }
 }
 
-// The mip a reflection is read from is the cube's own top one, as Remastered's is; the
-// variable only lowers it (PortRoomEnvLod::CubeLod).
 float ReflectionLod() {
   static const float lod = port::EnvFloat("MP_ROOM_ENV_LOD", PortRoomEnvLod::kNoCap);
   return lod;
 }
 
-// The Selection for what Locate found, at the frame's exposure and the settings now.
 bool Compose(const Located& located, Selection& out) {
   const float gain = LightGain();
   const float lod = ReflectionLod();
@@ -2613,8 +2474,6 @@ bool Compose(const Located& located, Selection& out) {
   } else if (located.cube != nullptr) {
     const Probe& probe = *located.probe;
     const GpuCube& gpu = *located.cube;
-    // The cube keeps its level at the frame's exposure (1 with no tone data): a probe in a dark
-    // corner reflects a dark corner.
     const float exposure = ProbeExposure(*located.cubeArea);
     out.cube = gpu.id;
     out.params[0] = exposure * probe.scale * gain;
@@ -2629,7 +2488,6 @@ bool Compose(const Located& located, Selection& out) {
     const float scale = std::sqrt(m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
     out.volume = located.volume;
     for (int row = 0; row < 3; ++row) {
-      // Point i is the middle of texel i.
       const float size = float(grid.size[row]);
       for (int col = 0; col < 4; ++col) {
         out.worldToVolume[row * 4 + col] = (m[row * 4 + col] + (col == 3 ? 0.5f : 0.f)) / size;
@@ -2638,18 +2496,12 @@ bool Compose(const Located& located, Selection& out) {
         out.worldToAxes[row * 3 + col] = m[row * 4 + col] / scale;
       }
     }
-    // The baked light is the level, at the frame's exposure (1 with no tone data). The grid
-    // holds irradiance, and a diffuse surface sends 1/pi of that back.
     out.volumeLevel = ProbeExposure(*located.volumeArea) * gain / 3.14159265f;
     out.volumeBias = volumeBias;
     out.volumeDiagnostic = static_cast<float>(VolumeView());
   }
   if (located.ambientArea != nullptr) {
     const Ambient& sample = located.sample;
-    // The baked level itself, at the frame's exposure (1 with no tone data): Remastered adds no
-    // ambient constant in a shipped room (kb topic/ambient-constant.md Round 3), so the retail
-    // area ambient takes no part. The grid holds irradiance, of which a diffuse surface sends 1/pi
-    // back, as the volume's level has it.
     const float exposure = ProbeExposure(*located.ambientArea) * ambient * gain / 3.14159265f;
     out.hasAmbient = true;
     out.ambientAbsolute = true;
@@ -2660,11 +2512,8 @@ bool Compose(const Located& located, Selection& out) {
       std::memcpy(out.ambient[3 + i], sample.direction[i], sizeof(sample.direction[i]));
     }
     if (out.volume == 0 && out.occlusionInvMax > 0.f) {
-      // The shader occludes the reflection by the grid at each pixel; without the grid on
-      // the GPU, the model's spot stands for all of it.
       const float brightest = std::max(std::max(sample.mean[0], sample.mean[1]), sample.mean[2]);
       const float seen = std::min(std::max(brightest * out.occlusionInvMax, 0.f), 1.f);
-      // Not 0: the shader takes an exposure of 0 for a cube that is not HDR.
       const float factor = std::max(out.occlusionMin + (1.f - out.occlusionMin) * seen, 1e-4f);
       out.params[0] *= factor;
       out.occlusionMin = 0.f;
@@ -2674,8 +2523,6 @@ bool Compose(const Located& located, Selection& out) {
   return out.cube != 0 || out.hasAmbient || out.volume != 0;
 }
 
-// The hinted instance's lookup into its area's lightmap, once that is on the GPU; outside the
-// cache, which is by position, since instances that share a middle need not share a lookup.
 bool AddLightmap(Selection& out) {
   out.lightmap = 0;
   if (!sHint || !PortRoomGeo::HasLightmapLookup(sHintLightmap) || !Enabled() || !VolumesEnabled()) {
@@ -2687,7 +2534,6 @@ bool AddLightmap(Selection& out) {
   }
   const float level = LightmapLevel(found->second);
   static const float scale = port::EnvFloat("MP_ROOM_ENV_LIGHTMAP_SCALE", 1.f);
-  // The shader takes a level of 0 for no lightmap (a scale of 0 is a one-texel lookup).
   if (!(level * scale > 0.f)) {
     return false;
   }
@@ -2696,13 +2542,12 @@ bool AddLightmap(Selection& out) {
   out.lightmapRect[1] = sHintLightmap[1];
   out.lightmapRect[2] = sHintLightmap[2];
   out.lightmapRect[3] = level * scale / 3.14159265f;
-  // Remastered's axes, as the room's grid has them: world (x, y, z) -> (-x, z, y).
   static const float kAxes[9] = {-1.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 1.f, 0.f};
   std::memcpy(out.worldToLightmap, kAxes, sizeof(kAxes));
   return true;
 }
 
-} // namespace
+}
 
 bool Select(const float origin[3], Selection& out) {
   const float* const pos = sHint ? sHintCentre : origin;
@@ -2772,8 +2617,6 @@ bool AmbientAt(const float pos[3], Ambient& out) {
   if (!Enabled() || AmbientScale() <= 0.f) {
     return false;
   }
-  // One entry: a particle batch asks for one point, and the same point again on the next frame while it
-  // lives, and Locate walks every loaded area's grids.
   static float sLastPos[3];
   static Ambient sLastAmbient;
   static bool sLastHit = false;
@@ -2876,7 +2719,6 @@ std::string Info(const float pos[3]) {
       const float average = hasCube ? area.cubes[probe.cube].average : 0.f;
       const float peak = hasCube ? area.cubes[probe.cube].peak : 0.f;
       const bool black = !hasCube || area.cubes[probe.cube].failed;
-      // The box's centre solves worldToBox * p = 0.
       const float* const m = probe.worldToBox;
       const float a[9] = {m[0], m[1], m[2], m[4], m[5], m[6], m[8], m[9], m[10]};
       const float det = a[0] * (a[4] * a[8] - a[5] * a[7]) - a[1] * (a[3] * a[8] - a[5] * a[6]) +
@@ -2937,8 +2779,6 @@ std::string Info(const float pos[3]) {
                   sWorld.volume, here);
     out += line;
   }
-  // The tile table: per registered area, its load order, tiles, and how many it owns (the
-  // mapped copy of a key is the first loaded one; see Grids()).
   for (const auto& [mrea, area] : sAreas) {
     const auto set = sTileSets.find(mrea);
     if (!area.registered || set == sTileSets.end()) {
@@ -2957,4 +2797,4 @@ std::string Info(const float pos[3]) {
   return out;
 }
 
-} // namespace PortRoomEnv
+}

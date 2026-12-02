@@ -2,6 +2,7 @@
 #include "port_cannon_repair.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <map>
@@ -77,7 +78,6 @@ uint64_t Hash(const Bytes& d) {
   return h;
 }
 uint32_t MirrorBone(uint32_t b) {
-  // Real paired animation bones; the CINF fingerprint verifies this exact skeleton.
   if (b == 19)
     return 20;
   if (b == 20)
@@ -87,18 +87,18 @@ uint32_t MirrorBone(uint32_t b) {
   if (b == 22)
     return 21;
   if (b >= 27 && b <= 36)
-    return b + 13; // g2..g11 <-> L_g2..L_g11
+    return b + 13;
   if (b >= 40 && b <= 49)
     return b - 13;
   if (b == 38)
     return 50;
   if (b == 50)
-    return 38; // gBase
+    return 38;
   if (b == 39)
     return 51;
   if (b == 51)
-    return 39; // gPanel
-  return b;    // centre/rings/g1/g12
+    return 39;
+  return b;
 }
 Weights BlendWeights(const Weights& a, const Weights& b, float t) {
   Weights out;
@@ -143,8 +143,6 @@ bool OriginalWing(const Weights& weights) {
   return weights.size() == 1 && weights.begin()->first >= 19 && weights.begin()->first <= 22;
 }
 void Seam(Vertex& v) {
-  // Join fixed/centre pieces only. Opposite nozzle/panel bones must remain independent:
-  // averaging their weights ties together the very flaps a beam-change animation opens.
   v.p.x = 0;
   if (v.weights == ReflectWeights(v.weights)) {
     v.n.x = 0;
@@ -238,7 +236,6 @@ bool Rebuild(const Bytes& model, const Bytes& skin, Result& result, bool arm = f
     const size_t at = mp + (i ? U32(mats, ends + (i - 1) * 4) : 0);
     descs.push_back(U32(mats, at + 8 + U32(mats, at + 4) * 4));
   }
-  // Preserve all five beam material sets and verify they share the same corner layout.
   for (size_t set = 1; set < matSets; ++set) {
     const auto& ms = parts[set];
     size_t at = 4 + U32(ms, 0) * 4;
@@ -278,13 +275,11 @@ bool Rebuild(const Bytes& model, const Bytes& skin, Result& result, bool arm = f
       const size_t p = pi * 12, n = ni * 12;
       v.p = {F32(parts[posPart], p), F32(parts[posPart], p + 4), F32(parts[posPart], p + 8)};
       if (arm) {
-        // Retail rigid arms use signed 16-bit normals. Convert rebuilt normals to floats
-        // and clear the short-normal flag below; UVs/materials retain their layouts.
         const size_t at = ni * 6;
         v.n = Normalize({float(int16_t(U16(parts[normPart], at))),
                          float(int16_t(U16(parts[normPart], at + 2))),
                          float(int16_t(U16(parts[normPart], at + 4)))});
-        v.weights = {{0, 1.f}}; // Deduplication only; no CSKR is emitted for rigid arms.
+        v.weights = {{0, 1.f}};
       } else {
         v.n = {F32(parts[normPart], n), F32(parts[normPart], n + 4), F32(parts[normPart], n + 8)};
         v.weights = skinWeights[pi];
@@ -301,8 +296,6 @@ bool Rebuild(const Bytes& model, const Bytes& skin, Result& result, bool arm = f
       std::vector< Vertex > poly = {load(begin + a * stride), load(begin + b * stride),
                                     load(begin + c * stride)},
                             clipped;
-      // The four nozzle wings are already complete in retail. Retain BOTH sides,
-      // original corners, normals, UVs and bone assignments: no mirror or seam edit.
       if (OriginalWing(poly[0].weights)) {
         if (poly[1].weights != poly[0].weights || poly[2].weights != poly[0].weights)
           throw std::runtime_error("mixed original nozzle wing");
@@ -321,14 +314,10 @@ bool Rebuild(const Bytes& model, const Bytes& skin, Result& result, bool arm = f
             movingSide = side;
           }
         }
-      // A moving panel is a complete component, not a half of the fixed body. Some
-      // nozzle corners deliberately cross X=0. Cutting/welding them creates a web
-      // between opening flaps; retaining the bad-side sliver duplicates its geometry.
       if (movingSide > 0)
         return;
       if (movingSide < 0)
         clipped = poly;
-      // Clip crossing triangles instead of keeping whole triangles from the bad half.
       for (size_t i = 0; movingSide == 0 && i < poly.size(); ++i) {
         const auto& v = poly[i];
         const auto& prev = poly[(i + poly.size() - 1) % poly.size()];
@@ -343,7 +332,6 @@ bool Rebuild(const Bytes& model, const Bytes& skin, Result& result, bool arm = f
         const Vec cross = Cross(t.v[1].p - t.v[0].p, t.v[2].p - t.v[0].p);
         if (Dot(cross, cross) < 1.e-18f)
           continue;
-        // A face wholly on the cut plane is an internal divider, not exterior skin.
         if (t.v[0].p.x == 0 && t.v[1].p.x == 0 && t.v[2].p.x == 0)
           continue;
         output.push_back(t);
@@ -358,7 +346,6 @@ bool Rebuild(const Bytes& model, const Bytes& skin, Result& result, bool arm = f
     };
     while (at < end && data[at]) {
       const uint8_t op = data[at] & 0xf8;
-      // The rebuilt rigid arms use float normals: VAT0, not the original VAT1 S16 layout.
       const uint8_t format = arm ? 0 : data[at] & 7;
       const size_t n = U16(data, at + 1);
       at += 3;
@@ -383,8 +370,6 @@ bool Rebuild(const Bytes& model, const Bytes& skin, Result& result, bool arm = f
       at += n * stride;
     }
   }
-  // UVs are corner attributes: they do not split the welded position/normal/weight vertices.
-  // Sort by influence set because CSKR stores consecutive virtual-bone runs.
   std::map< Key, Vertex > vertices;
   for (const auto& t : output)
     for (const auto& v : t.v)
@@ -490,20 +475,21 @@ bool Rebuild(const Bytes& model, const Bytes& skin, Result& result, bool arm = f
   return result.triangles > (arm ? 100 : 2000) && result.seamVertices > 0;
 }
 const std::map< uint32_t, uint64_t > armHashes = {
-    {0x07111aa7, UINT64_C(0x6792a11272965d6b)}, // Power
-    {0x81856809, UINT64_C(0x38250519a5a717e9)}, // Gravity
-    {0x4ad9bbac, UINT64_C(0xa9d71cdf25b18e14)}, // Varia
-    {0x57dc8b14, UINT64_C(0x4fa8a7b79b95066f)}, // Phazon
-    {0x9c8058b1, UINT64_C(0xccb023eda5023762)}, // Fusion
-    {0xd148f9ba, UINT64_C(0x1a0814da3a1c7ef6)}, // Fusion Gravity
-    {0x1a142a1f, UINT64_C(0xf9bef35e3fbe0fcb)}, // Fusion Varia
-    {0x201e4b6f, UINT64_C(0xe2a4e8367c50daef)}, // Fusion Phazon
+    {0x07111aa7, UINT64_C(0x6792a11272965d6b)},
+    {0x81856809, UINT64_C(0x38250519a5a717e9)},
+    {0x4ad9bbac, UINT64_C(0xa9d71cdf25b18e14)},
+    {0x57dc8b14, UINT64_C(0x4fa8a7b79b95066f)},
+    {0x9c8058b1, UINT64_C(0xccb023eda5023762)},
+    {0xd148f9ba, UINT64_C(0x1a0814da3a1c7ef6)},
+    {0x1a142a1f, UINT64_C(0xf9bef35e3fbe0fcb)},
+    {0x201e4b6f, UINT64_C(0xe2a4e8367c50daef)},
 };
 std::mutex mutex;
 bool attempted = false;
 Result cached;
+std::atomic< bool > repaired{false};
 std::map< uint32_t, Result > arms;
-} // namespace
+}
 bool Build(const Bytes& model, const Bytes& skin, const Bytes& skeleton, Result& result) {
   result = Result{};
   if (Hash(model) != UINT64_C(0xb05e91167c85f48d) || Hash(skin) != UINT64_C(0xd974f8278da52c52) ||
@@ -555,15 +541,18 @@ const PortCustomRes::Resource* Find(uint32_t id, const PortCustomRes::DiscReader
     Bytes m, s, b;
     if (read(kModel, m) && read(kSkin, s) && read(kSkeleton, b))
       Build(m, s, b, cached);
+    repaired.store(!cached.model.data.empty());
   }
   if (cached.model.data.empty())
     return nullptr;
   return id == kModel ? &cached.model : &cached.skin;
 }
+bool CannonRepaired() { return repaired.load(std::memory_order_relaxed); }
 void Reset() {
   std::lock_guard< std::mutex > lock(mutex);
   cached = Result{};
+  repaired.store(false);
   attempted = false;
   arms.clear();
 }
-} // namespace PortCannonRepair
+}

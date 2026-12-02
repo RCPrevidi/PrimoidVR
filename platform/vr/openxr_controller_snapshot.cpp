@@ -35,6 +35,18 @@ OpenXRInputSnapshot OpenXRGetInputSnapshot() noexcept {
     return Stored();
 }
 
+bool OpenXRGetHandAndHead(int hand, OpenXRControllerState* handOut, OpenXRPoseState* headOut) noexcept {
+    std::lock_guard lock(Mutex());
+    const OpenXRInputSnapshot& stored = Stored();
+    if (handOut != nullptr) {
+        *handOut = stored.controllers[hand];
+    }
+    if (headOut != nullptr) {
+        *headOut = stored.head_pose;
+    }
+    return stored.runtime_active;
+}
+
 void OpenXRSetRumble(float amplitude, RumbleChannel channel) noexcept {
     Rumble()[static_cast<size_t>(channel)].store(amplitude < 0.0f ? 0.0f : amplitude > 1.0f ? 1.0f : amplitude,
                                                  std::memory_order_relaxed);

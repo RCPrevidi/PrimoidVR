@@ -24,6 +24,8 @@
 #include "math.h"
 
 #ifdef TARGET_PC
+#include "port_log.h"
+#include "port_vr_helmet.h"
 #include "vr/vr_view.h"
 #endif
 
@@ -168,12 +170,20 @@ void CVisorFlare::Render(const CVector3f& inPos, const CStateManager& mgr) const
     }
     const bool drawDirect = mgr.GetThermalDrawFlag() == kTD_Hot;
     const float radians = angle;
+#ifdef TARGET_PC
+    const bool onGlass = PortVrHelmet::GlassFx() && PortVr::VrImmersive();
+    const float glassD = mgr.GetCameraManager()->GetCurrentCamera(mgr).GetNearClipDistance() + 0.01f;
+    const CTransform4f savedView = CGraphics::GetViewMatrix();
+    if (onGlass) {
+      CGraphics::SetViewPointMatrix(viewMatrix);
+      PortVr::VrBeginVisorDraw();
+    }
+#endif
     SetupRenderState(mgr);
+    const auto drawElements = [&]() {
     for (int i = 0; i < x4_flareDefs.size(); ++i) {
       const CFlareDef* item = &x4_flareDefs[i];
       CVector3f origin = CVector3f::Lerp(inPosCopy, invPos2, item->GetPosition());
-      CTransform4f modelMatrix = CTransform4f::LookAt(origin, camPos);
-      gpRender->SetModelMatrix(modelMatrix);
       float scale = 0.5f * x24_intensity * item->GetScale();
       if (x14_distanceScaled) {
         CVector3f dist = origin - camPos;
@@ -181,6 +191,18 @@ void CVisorFlare::Render(const CVector3f& inPos, const CStateManager& mgr) const
           scale *= dist.Magnitude();
         }
       }
+#ifdef TARGET_PC
+      if (onGlass) {
+        const CVector3f ray = origin - camPos;
+        const float length = ray.Magnitude();
+        if (length > 1e-4f) {
+          origin = camPos + ray * (glassD / length);
+          scale *= glassD / length;
+        }
+      }
+#endif
+      CTransform4f modelMatrix = CTransform4f::LookAt(origin, camPos);
+      gpRender->SetModelMatrix(modelMatrix);
       if (item->GetTexture().IsLoaded()) {
         TLockedToken< CTexture > tok(item->GetTexture());
         tok->Load(GX_TEXMAP0, CTexture::kCM_Repeat);
@@ -201,6 +223,24 @@ void CVisorFlare::Render(const CVector3f& inPos, const CStateManager& mgr) const
         }
       }
     }
+    };
+#ifdef TARGET_PC
+    if (onGlass) {
+      PortVrHelmet::DrawVisorCut(drawElements);
+      PortVr::VrEndVisorDraw();
+      CGraphics::SetViewPointMatrix(savedView);
+      static bool sLogged = false;
+      if (!sLogged) {
+        sLogged = true;
+        PortLog::Write("[vr] visor flare: on the helmet's glass (visor route, %.3f units out, %d elements)\n", glassD,
+                       int(x4_flareDefs.size()));
+      }
+    } else {
+      drawElements();
+    }
+#else
+    drawElements();
+#endif
     ResetTevSwapMode(mgr);
   }
 }

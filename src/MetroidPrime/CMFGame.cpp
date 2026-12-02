@@ -124,8 +124,6 @@ CIOWin::EMessageReturn CMFGame::OnMessage(const CArchitectureMessage& message,
           mFlowState = kGFS_CinematicSkip;
           mCineSkipTime = 0.f;
         } else {
-          // The opening cutscene deliberately has no skip object, so fast-forward
-          // it instead of waiting out the whole sequence.
           dt *= PortDebug::CutsceneSpeed();
         }
       }
@@ -145,7 +143,6 @@ CIOWin::EMessageReturn CMFGame::OnMessage(const CArchitectureMessage& message,
         break;
       }
     }
-    // Fall through.
     case kGFS_InGame:
 #ifdef TARGET_PC
       PortPhoto::Tick(*mStateManager, mFlowState == kGFS_InGame);
@@ -199,10 +196,6 @@ CIOWin::EMessageReturn CMFGame::OnMessage(const CArchitectureMessage& message,
     CStateManager& mgr = *mStateManager;
     const bool mouseActive = mFlowState == kGFS_InGame && mgr.GetPlayer()->MouseControlsAllowed(mgr);
     if (!mouseActive && PortDebug::MouseAim() && PortDebug::MouseGameplayActive()) {
-      // Pausing has already switched CSfxManager to the pause screen's channel,
-      // and a stop looks only in the current channel: the held charge loop (a
-      // game-channel sound) was never stopped and played on forever. Cancel
-      // against the game channel without SetChannel's silence/restore.
       const CSfxManager::ESfxChannels channel = CSfxManager::mCurrentChannel;
       CSfxManager::mCurrentChannel = CSfxManager::kSC_Game;
       mgr.Player()->PlayerGun()->CancelMouseInput(mgr);
@@ -225,9 +218,7 @@ CIOWin::EMessageReturn CMFGame::OnMessage(const CArchitectureMessage& message,
             mStateManager->GetCameraManager()->GetCurrentCamera(*mStateManager);
         const CCinematicCamera* const cineCam = TCastToConstPtr< CCinematicCamera >(camera);
 #ifdef TARGET_PC
-        // Photo mode takes Start (leave) and Z (rise) for itself.
         const bool photoMode = PortPhoto::Active();
-        // A skips a skippable cinematic too (it does nothing else while one plays).
         const bool skipPress = !photoMode && (input.PStart() || (cineCam && input.PA()));
 #else
         const bool photoMode = false;
@@ -271,7 +262,6 @@ CIOWin::EMessageReturn CMFGame::OnMessage(const CArchitectureMessage& message,
 
 void CMFGame::Draw() const {
 #ifdef TARGET_PC
-  // Do not let a request survive a non-game draw (or an early return) into another frame.
   CStateManager::sPortSceneHdrRequest = false;
   CCubeMaterial::sPortSceneHdr = false;
   CSamusHud::PortSetTintFolded(false);
@@ -283,8 +273,6 @@ void CMFGame::Draw() const {
   Touch();
 
 #ifdef TARGET_PC
-  // Pipelines the world draws are tagged with the camera's area (issue #187); a change of area
-  // asks a lazy pipeline cache to build the new area's recorded pipelines in the background.
   uint64_t pipelineContext = AURORA_PIPELINE_CONTEXT_FRONTEND;
   if (const CWorld* world = mStateManager->GetWorld();
       world != nullptr && mStateManager->GetNextAreaId() != kInvalidAreaId) {
@@ -321,7 +309,6 @@ void CMFGame::Draw() const {
     mStateManager->PreRender();
 #ifdef TARGET_PC
     {
-      // Remastered's character backlight hint of the camera's room, before the models draw.
       PortRoomEnv::UpdateBacklight(
           [](int32_t layer, void* context) {
             const CStateManager& mgr = *static_cast< const CStateManager* >(context);
@@ -331,20 +318,14 @@ void CMFGame::Draw() const {
     }
 #endif
 #ifdef TARGET_PC
-    // Remastered's bloom and colour grade, over the world and under the visor. Thermal and X-ray
-    // take the same UberPost with flags 3 (kb topic/visor-hdr-pipeline.md): colour grade and the
-    // colour-blind state are off in both, bloom is off in X-ray only.
     const auto postProcess = [this](bool mainPost, bool sceneHdr) {
       const CPlayerState::EPlayerVisor visor = mStateManager->GetPlayerState()->GetActiveVisor(*mStateManager);
       const bool normalVisor = visor != CPlayerState::kPV_Thermal && visor != CPlayerState::kPV_XRay;
       if (sceneHdr) {
-        // An HDR request is the captured policy for this world pass. Even if the active visor
-        // changes unexpectedly during drawing, always hand the HDR target back to the display EFB.
         float threshold = 0.f;
         float tints[5][3] = {};
         float tone[3][4] = {};
         const bool toned = PortRoomEnv::Tone(tone);
-        // X-ray's render context sets flag 0x400, which drops the bloom; thermal keeps it.
         const bool bloom = visor != CPlayerState::kPV_XRay && toned && PortRoomEnv::Bloom(threshold, tints);
         uint32_t gradeA = 0;
         uint32_t gradeB = 0;
@@ -357,9 +338,6 @@ void CMFGame::Draw() const {
               },
               mStateManager.GetPtr(), gradeA, gradeB, gradeWeight);
         }
-        // Remastered folds the HUD's damage Add filter into this composite (kept off the free
-        // camera, whose frame has no HUD). Only the main post carries it.
-        // Its radial filter (slot B) likewise, always: Remastered never draws that one on its own.
         float tint[4] = {};
         float radial[3][4];
         const bool hud = mainPost && !PortFreeCam::Active();
@@ -373,28 +351,19 @@ void CMFGame::Draw() const {
         if (mainPost) {
           CSamusHud::PortSetTintFolded(folded);
         }
-        // Remastered RenderAfterPostFX (0xf9fa6c): priority-2 camera filters
-        // (0xc6273c), including the underwater multiply, follow tone/grade, blended
-        // onto its sRGB output. The display EFB is unorm, so a leading fullscreen
-        // multiply is folded into the composite, which multiplies in linear light.
         float multiply[3];
         int foldedFilter = mStateManager->PortCameraFilterMultiply(multiply);
         if (foldedFilter >= 0) {
           GXPortPostCompositeMultiply(multiply);
         }
-        // The frame is measured at the opaque/sorted boundary (CStateManager::DrawWorld).
         if (!GXPortPostProcessScene(bloom, threshold, tints, tone, gradeA, gradeB, gradeWeight, 0.f)) {
           foldedFilter = -1;
         }
         CCubeMaterial::sPortSceneHdr = false;
-        // These GX filters replace the perspective with an ortho projection.
-        // Their old DrawWorld call was followed by ResetViewAfterDraw; retain
-        // that boundary before targeting/visor draws (including scan zoom).
         const CViewport filterViewport = CGraphics::GetViewport();
         const CTransform4f filterView = CGraphics::GetViewMatrix();
         mStateManager->PortDrawCameraFilters(foldedFilter);
         mStateManager->ResetViewAfterDraw(filterViewport, filterView);
-        // RenderVisorEffects follows the filters, in the main frame only.
         if (mainPost) {
           mStateManager->PortDrawVisorEffects();
         }
@@ -406,21 +375,14 @@ void CMFGame::Draw() const {
       const bool supportedVisor = CStateManager::PortIsSceneHdrVisorSupported(
           visor == CPlayerState::kPV_Combat, visor == CPlayerState::kPV_Scan,
           visor == CPlayerState::kPV_Thermal, visor == CPlayerState::kPV_XRay);
-      // A visor transition keeps the HDR scene: Remastered has no transition path, each frame
-      // renders exactly one visor (kb topic/visor-hdr-pipeline.md, "Visor transitions").
-      // Remastered draws only through the HDR scene; a room without tone data tones through the
-      // identity (BuildLinear(3.0)). Retail, with no room environment loaded, never requests it.
       const bool roomEnvActive = PortRoomEnv::Enabled() && PortMods::RoomEnvLoaded();
-      // Stereo eyes use the LDR path; keep HUD tint drawn there instead of folding
-      // it into a mono HDR composite the headset cannot replay.
-      const bool requestSceneHdr = !PortVr::VrImmersive() &&
+      static const bool sceneHdrAllowed = port::EnvFlag("MP_SCENE_HDR", true);
+      const bool requestSceneHdr = !PortVr::VrImmersive() && sceneHdrAllowed &&
                                    CStateManager::PortShouldUseSceneHdr(roomEnvActive, supportedVisor);
       CStateManager::sPortSceneHdrRequest = requestSceneHdr;
       mStateManager->DrawWorld();
       return requestSceneHdr;
     };
-    // Sharp scan window: the window's picture is the world drawn again through a zoomed
-    // camera, instead of the screen's centre stretched (the copy clears the EFB after it).
     float scanZoom = 1.f;
     int scanWidth = 0;
     int scanHeight = 0;
@@ -454,7 +416,6 @@ void CMFGame::Draw() const {
 
   mGuiManager->PreDraw(*mStateManager, IsCameraActiveFlow());
 #ifdef TARGET_PC
-  // The debug free camera looks at the world, not through the visor.
   if (!PortFreeCam::Active() || mFlowState != kGFS_InGame)
 #endif
   {
@@ -464,7 +425,6 @@ void CMFGame::Draw() const {
     mGuiManager->Draw(*mStateManager);
   }
 #ifdef TARGET_PC
-  // A zoomed copy the visor didn't draw this frame must not show on a later one.
   CPlayerVisor::PortDropScanZoom();
 #endif
 
@@ -538,8 +498,6 @@ CMFGameLoader::CMFGameLoader()
     }
   }
   CAssetId worldId = gpGameState->CurrentWorldAssetId();
-  // PC: not for a state load into the hangar, which would show the new game's
-  // "Unidentified distress beacon" text on every reload there.
   if (worldId == skDefaultWorld.GetId() &&
       gpGameState->GetCurrentWorldState().GetCurrentArea() == TAreaId(0) &&
       !PortSaveState::LoadPlacing()) {

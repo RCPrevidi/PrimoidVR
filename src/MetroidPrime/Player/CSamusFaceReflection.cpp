@@ -30,6 +30,7 @@
 
 #include "port_mods.h"
 #include "port_room_env.h"
+#include "port_vr_helmet.h"
 #endif
 
 static const char* const skFaceAssetIdName = "ACS_SamusFace";
@@ -77,14 +78,11 @@ void CSamusFaceReflection::Update(float dt, const CStateManager& mgr, CRandom16&
     const CMatrix3f matrix = fpCam->GetTransform().BuildMatrix3f();
 #ifdef TARGET_PC
     if (PortRoomEnv::Enabled() && PortMods::RoomEnvLoaded()) {
-      // Remastered (Update 0xe7be44) keeps the face facing the camera and swaps between
-      // three eye anims instead of turning the head.
       const CVector3f right = matrix.GetColumn(0);
       const CUnitVector3f up(matrix.GetColumn(2));
       const float lean =
           (xPortFaceUp.GetY() * -right.GetY() - right.GetX() * xPortFaceUp.GetX()) -
           right.GetZ() * xPortFaceUp.GetZ();
-      // 0.5f is CTweakGuiMP1+0x154 (no LDTA override).
       const float thresh = sinf(gpTweakPlayer->GetFreeLookSpeed() * 0.5f * dt);
       xPortFaceUp = up;
       static const char* const skEyeAnims[] = {"B_ready_face", "B_eyesleft_face",
@@ -100,7 +98,6 @@ void CSamusFaceReflection::Update(float dt, const CStateManager& mgr, CRandom16&
       x60_lookDir = matrix.GetColumn(1);
       return;
     }
-    // Back from Remastered: retail only ever plays the ctor's anim 0.
     if (x0_modelData.GetAnimationData()->GetCurrentAnimation() != 0) {
       x0_modelData.AnimationData()->SetAnimation(CAnimPlaybackParms(0, -1, 1.f, true), false);
     }
@@ -126,7 +123,6 @@ void CSamusFaceReflection::Update(float dt, const CStateManager& mgr, CRandom16&
 }
 
 #ifdef TARGET_PC
-// CVector3f::IsAngleBetweenLessThan 0x6b378: compares signed squares, so no square roots.
 static bool PortIsAngleBetweenLessThan(const CVector3f& a, const CVector3f& b, float ang) {
   if (ang > M_PIF) {
     return true;
@@ -138,8 +134,6 @@ static bool PortIsAngleBetweenLessThan(const CVector3f& a, const CVector3f& b, f
   return dSq > cSq * a.MagSquared() * b.MagSquared();
 }
 
-// CSamusFaceReflectionMP1::PreRender 0xe7c044: each FRMD explosion in front of the camera adds
-// its modulation colour, weighted by its mode's curve at the explosion's age.
 static bool PortFaceReflectColor(const CStateManager& mgr, const CFirstPersonCamera& fpCam,
                                  CColor& out) {
   const PortFaceReflection::State& state = mgr.PortFaceReflectionManager();
@@ -192,7 +186,7 @@ void CSamusFaceReflection::PreDraw(const CStateManager& mgr) {
   }
 #ifdef TARGET_PC
   xPortHidden = !fpCam || !PortFaceReflectColor(mgr, *fpCam, xPortColor);
-  if (!x70_hidden || !xPortHidden) {
+  if (!x70_hidden || !xPortHidden || PortVrHelmet::FaceTest()) {
     x0_modelData.AnimationData()->PreRender();
   }
 #else
@@ -202,8 +196,44 @@ void CSamusFaceReflection::PreDraw(const CStateManager& mgr) {
 #endif
 }
 
+#ifdef TARGET_PC
+void CSamusFaceReflection::PortDrawInHelmet(const CStateManager& mgr, const CTransform4f& place,
+                                            const CTransform4f& shape, bool test) const {
+  const CTransform4f xf = place * CTransform4f(x50_lookRot.BuildTransform(), CVector3f::Zero()) * shape;
+  const bool combat = mgr.GetPlayerState()->GetActiveVisor(mgr) == CPlayerState::kPV_Combat;
+  if (test) {
+    x0_modelData.Render(mgr, xf, nullptr,
+                        CModelFlags::Additive(CColor(0.6f, 0.6f, 0.6f, 1.f)).DepthCompareUpdate(true, true));
+    return;
+  }
+  if (!xPortHidden && combat) {
+    if (PortVrHelmet::FaceNearest()) {
+      x0_modelData.Render(mgr, xf, nullptr, CModelFlags::Additive(CColor::Black()).DepthCompareUpdate(true, true));
+      x0_modelData.Render(mgr, xf, nullptr, CModelFlags::Additive(xPortColor).DepthCompareUpdate(true, false));
+    } else {
+      x0_modelData.Render(mgr, xf, nullptr, CModelFlags::Additive(xPortColor).DepthCompareUpdate(true, true));
+    }
+  }
+  if (x70_hidden) {
+    return;
+  }
+  CActorLights* lights = x6c_ == 1 ? nullptr : x4c_lights.get();
+  if (x6c_ == 3) {
+    x0_modelData.Render(mgr, xf, lights, CModelFlags::Normal());
+  } else {
+    const float transFactor = combat ? mgr.GetPlayerState()->GetVisorTransitionFactor() : 0.f;
+    if (transFactor > 0.f) {
+      x0_modelData.Render(mgr, xf, nullptr, CModelFlags::Additive(CColor::Black()).DepthCompareUpdate(true, true));
+      x0_modelData.Render(mgr, xf, lights, CModelFlags::Additive(transFactor).DepthCompareUpdate(true, false));
+    }
+  }
+}
+#endif
+
 void CSamusFaceReflection::Draw(const CStateManager& mgr) const {
 #ifdef TARGET_PC
+  if (PortVrHelmet::DrewFace())
+    return;
   if (x70_hidden && xPortHidden)
     return;
 #else
@@ -236,8 +266,6 @@ void CSamusFaceReflection::Draw(const CStateManager& mgr) const {
                            skFaceModelViewAdjust;
 
     CGraphics::SetViewPointMatrix(fpCam->GetTransform());
-    // Port: the ortho spans the whole viewport; widen it with the viewport so
-    // the face keeps its shape in widescreen. 1 at 4:3.
     const CViewport& vp = CGraphics::GetViewport();
     const float wide = static_cast< float >(vp.mWidth) /
                        static_cast< float >(PortDebug::FourThreeWidth(vp.mWidth, vp.mHeight));
@@ -245,7 +273,6 @@ void CSamusFaceReflection::Draw(const CStateManager& mgr) const {
                         -orthoHeight, -10.f, 10.f);
 
 #ifdef TARGET_PC
-    // Remastered Draw 0xe7c318: combat visor only, one unlit additive pass that writes depth.
     if (!xPortHidden && mgr.GetPlayerState()->GetActiveVisor(mgr) == CPlayerState::kPV_Combat) {
       x0_modelData.Render(mgr, modelXf, nullptr,
                           CModelFlags::Additive(xPortColor).DepthCompareUpdate(true, true));

@@ -16,21 +16,27 @@
 #include <QProcess>
 #include <QSettings>
 
+#include <memory>
 #include <string>
 #include <string_view>
 
+class QComboBox;
 class QFileSystemWatcher;
 class QLabel;
 class QPushButton;
+class QToolButton;
 class QTabWidget;
 class QTimer;
 class QVBoxLayout;
 
 namespace PrimedGunLauncher {
 
+class LauncherMusic;
+
 class LauncherWindow final : public QMainWindow {
 public:
   LauncherWindow();
+  ~LauncherWindow() override;  // in the .cpp: LauncherMusic is only declared here
 
 protected:
   void closeEvent(QCloseEvent* event) override;
@@ -57,6 +63,27 @@ private:
   void ShowSetupNotes();
   void TransferOldSave();
 
+  // Primoid VR: the Switch files our mods are imported from (Prime Remastered, Metroid Dread, the
+  // console's keys), kept in primedgun_launcher.ini, and their imports run through the game's own command line.
+  enum class SwitchFile { Remastered, Dread, Keys };
+  QString StoredFile(SwitchFile which) const;
+  void PickSwitchFile(SwitchFile which);
+  QString ModsFolder() const;
+  QString DefaultKeysFile() const;
+  QString KeysFile() const;  // the chosen key file, else the default one when it exists, else empty
+  void UpdateGameFiles();
+  void StartImport(SwitchFile which);
+  void OnImportFinished(int exitCode, QProcess::ExitStatus status);
+
+  // Primoid VR: the music bar above the tabs (launcher_music.h): the track, mute, the sound device.
+  void BuildMusicBar(QVBoxLayout* layout);
+  void StartMusic();
+  void UpdateMuteButton();
+  // The music stops while the game runs: the Play button's process, or any metroid_prime_port.exe on the PC (checked
+  // every second by m_gameWatch; the launcher's own import run does not count).
+  bool GameRunningNow() const;
+  void UpdateMusicPause();
+
   void Play(bool optionsOnly = false);
   void OpenPortOptions();
   void Stop();
@@ -80,6 +107,29 @@ private:
   QPushButton* m_resetAllButton = nullptr;
   QPushButton* m_saveButton = nullptr;
   QLabel* m_footerStatus = nullptr;
+
+  QLabel* m_remasteredFile = nullptr;
+  QLabel* m_remasteredState = nullptr;
+  QLabel* m_dreadFile = nullptr;
+  QLabel* m_dreadState = nullptr;
+  QLabel* m_keysFile = nullptr;
+  QLabel* m_importStatus = nullptr;
+  QPushButton* m_remasteredPick = nullptr;
+  QPushButton* m_remasteredImport = nullptr;
+  QPushButton* m_dreadPick = nullptr;
+  QPushButton* m_dreadImport = nullptr;
+  QPushButton* m_keysPick = nullptr;
+  QProcess* m_import = nullptr;
+  QString m_importName;     // "Prime Remastered" / "Metroid Dread", for the messages
+  QString m_importLogPath;  // <user>/primedgun_import.log
+
+  std::unique_ptr<LauncherMusic> m_music;
+  QString m_musicFile;      // <launcher folder>/music/<first audio file>, empty when there is none
+  QLabel* m_musicTitle = nullptr;
+  QToolButton* m_muteButton = nullptr;
+  QComboBox* m_musicDevice = nullptr;
+  QTimer* m_gameWatch = nullptr;
+  bool m_musicPausedForGame = false;
 
   QProcess* m_game = nullptr;
   QTimer* m_forceStopTimer = nullptr;

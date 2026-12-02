@@ -1,4 +1,3 @@
-// The opt-in third-person gameplay camera; see port_third_person.h.
 #include "port_third_person.h"
 #if defined(MP_ENABLE_OPENXR)
 #include "vr/vr_view.h"
@@ -19,14 +18,12 @@
 namespace PortThirdPerson {
 namespace {
 
-constexpr float kReleaseTime = 0.15f; // seconds to ease back out after a wall lets go
+constexpr float kReleaseTime = 0.15f;
 
 bool sEnabled = false;
 bool sActive = false;
 Params sParams;
-Params sFramed; // sParams for the live view (Frame)
-// The distance behind the pivot the camera sits at: this tick's, and the tick's start, which
-// frames between ticks blend from (as PortFreeCam does).
+Params sFramed;
 float sLength = 0.f;
 float sPrevLength = 0.f;
 uint sPrevGeneration = 0;
@@ -43,8 +40,8 @@ CVector3f FromVec(const Vec3& v) { return CVector3f(v.x, v.y, v.z); }
 
 struct Geometry {
   CVector3f pivot;
-  CVector3f dir; // unit, pivot toward the wanted eye
-  float full;    // pivot to the wanted eye
+  CVector3f dir;
+  float full;
 };
 
 Geometry Compute(const CTransform4f& xf) {
@@ -78,14 +75,12 @@ float Blend() {
   return t;
 }
 
-// What the camera stops short of.
 const CMaterialFilter& WallFilter() {
   static const CMaterialFilter filter = CMaterialFilter::MakeIncludeExclude(
       CMaterialList(kMT_Solid), CMaterialList(kMT_ProjectilePassthrough));
   return filter;
 }
 
-// sFramed for the first-person camera's live FOV and aspect.
 void Frame(const CFirstPersonCamera& fp) {
   constexpr float kDegToRad = 3.14159265f / 180.f;
   sFramed = Framed(sParams, std::tan(0.5f * fp.GetRenderFov() * kDegToRad), fp.GetAspectRatio());
@@ -93,12 +88,10 @@ void Frame(const CFirstPersonCamera& fp) {
 
 bool StateAllows(const CStateManager& mgr) {
 #if defined(MP_ENABLE_OPENXR)
-  // The desktop orbit camera must not replace the tracked first-person view.
   if (PortVr::VrImmersive()) return false;
 #endif
   const CPlayer* player = mgr.GetPlayer();
   const CCameraManager* cams = mgr.GetCameraManager();
-  // Under the free camera only while it drives Samus (a fixed view of her body moving).
   if (!sEnabled || player == nullptr || cams == nullptr ||
       (PortFreeCam::Active() && !PortFreeCam::Drive())) {
     return false;
@@ -109,7 +102,7 @@ bool StateAllows(const CStateManager& mgr) {
          cams->GetCurrentCameraId() == fp->GetUniqueId() && !cams->IsInCinematicCamera();
 }
 
-} // namespace
+}
 
 bool Enabled() { return sEnabled; }
 void SetEnabled(bool on) {
@@ -137,9 +130,12 @@ void Update(CStateManager& mgr, float dt) {
   if (!allowed) {
     sActive = false;
     sAimValid = false;
-    // Off, the body goes; only paused (morph ball, a cinematic), it stays loaded so it stands
-    // there the tick she does, not a load later.
-    if (sEnabled) {
+    if (PortThirdPersonBody::StompLegWanted()) {
+      PortThirdPersonBody::UpdateStompLeg(mgr);
+      if (sEnabled) {
+        PortThirdPersonBody::Suspend();
+      }
+    } else if (sEnabled) {
       PortThirdPersonBody::Suspend();
     } else {
       PortThirdPersonBody::Release();
@@ -163,15 +159,13 @@ void Update(CStateManager& mgr, float dt) {
   } else {
     MarkTick();
     if (target < sLength) {
-      sLength = target; // a wall: straight in
+      sLength = target;
     } else {
       sLength += (target - sLength) * (1.f - std::exp(-std::max(dt, 0.f) / kReleaseTime));
     }
   }
   sPosition = g.pivot + g.dir * sLength;
 
-  // The centre of the view is what the player points at: a ray from the camera along its
-  // facing, stopped by the world or a solid actor like a shot (CPlayerGun::PortShotAimPoint).
   const CVector3f camFwd = xf.GetForward();
   if (camFwd.CanBeNormalized()) {
     const CVector3f dir = camFwd.AsNormalized();
@@ -215,8 +209,6 @@ CTransform4f TickView(const CTransform4f& game) {
 
 bool MorphCameraPosition(const CStateManager& mgr, const CTransform4f& fp, CVector3f& out) {
 #if defined(MP_ENABLE_OPENXR)
-  // Includes the unmorph failsafe path: desktop third-person must not steer
-  // an immersive transition, even if its saved preference is enabled.
   if (PortVr::VrImmersive()) {
     return false;
   }
@@ -258,4 +250,4 @@ CTransform4f View(const CTransform4f& game) {
   return xf;
 }
 
-} // namespace PortThirdPerson
+}

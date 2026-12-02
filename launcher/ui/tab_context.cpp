@@ -68,8 +68,13 @@ LauncherPaths ResolvePaths() {
   LauncherPaths paths;
   paths.exeFolder = QDir::cleanPath(QCoreApplication::applicationDirPath());
 #if defined(_WIN32)
-  paths.gameExe = paths.exeFolder + QStringLiteral("/metroid_prime_port.exe");
+  paths.gameExe = paths.exeFolder + QStringLiteral("/primoid_vr.exe");
+  const bool primoid = QFileInfo::exists(paths.gameExe);
+  if (!primoid) {
+    paths.gameExe = paths.exeFolder + QStringLiteral("/metroid_prime_port.exe");
+  }
 #else
+  const bool primoid = false;
   paths.gameExe = paths.exeFolder + QStringLiteral("/metroid_prime_port");
 #endif
   // The game's own answer (platform/include/port_paths.h), so both always
@@ -88,7 +93,7 @@ LauncherPaths ResolvePaths() {
   paths.userTextures = textures.isEmpty() ? user + QStringLiteral("/user_textures")
                                           : QDir::cleanPath(textures);
   paths.lastRunLog = user + QStringLiteral("/primedgun_last_run.log");
-  paths.gameLog = user + QStringLiteral("/metroid_prime_port.log");
+  paths.gameLog = user + (primoid ? QStringLiteral("/primoid_vr.log") : QStringLiteral("/metroid_prime_port.log"));
   paths.cannon.library = ToPath(user + QStringLiteral("/primedgun/cannon_textures"));
   paths.cannon.shippedLibrary = ToPath(paths.exeFolder + QStringLiteral("/primedgun/cannon_textures"));
   paths.cannon.userTextures = ToPath(paths.userTextures);
@@ -133,7 +138,7 @@ QLabel* TabContext::Section(const QString& text) const {
 void TabContext::Separator(QVBoxLayout* layout) const {
   auto* line = new QFrame;
   line->setFrameShape(QFrame::HLine);
-  line->setStyleSheet(QStringLiteral("color: #444955;"));
+  line->setStyleSheet(QStringLiteral("color: #7a1420;"));  // Style::kRedDim (the Dread look)
   layout->addWidget(line);
 }
 

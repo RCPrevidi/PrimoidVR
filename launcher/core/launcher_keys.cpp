@@ -44,6 +44,10 @@ constexpr KeyInfo kKeys[] = {
 #undef VR_BIND
 
     {"quick_resume_prompt_enabled", K::Bool, "1"},
+    // Primoid VR: all of the game's logging (PortLog + aurora + the log file), the Setup page's
+    // Logging box; applied while the game runs (debug_ui/window.cpp ApplyChangedSetting). Default on, as
+    // debug_ui.cpp sLogFile. Not reset by Reset All: that would quietly turn logging back on.
+    {"logging", K::Bool, "1", 0, 0, 0, true, false},
 
     // Port Config: headset
     {"vr_enabled", K::Bool, "1"},
@@ -143,6 +147,9 @@ constexpr KeyInfo kKeys[] = {
     // Cannon Textures: the launcher applies it by copying files, so Reset All
     // leaves it with the files it describes.
     {"vr_cannon_texture_slot", K::Int, "0", 0.0f, 5.0f, 1.0f, true, false},
+    // VR Body: the Dread suit model every suit wears (PortDreadSamus::SuitOverride, the game's spellings).
+    {"dread_suit_override", K::Choice, "auto", 0, 0, 0, true, true,
+     "auto,imported,power,varia,gravity,metroid,prime_remastered,fusion"},
     // Port Config: display (not PrimedGun settings, so Reset All leaves them)
     // The F1 Video page's Graphics API, read at the next start: every name the game
     // offers on Windows (PortGraphicsBackend::Choices, port_launcher_tests checks it).

@@ -43,62 +43,25 @@
 static const float skTransitionFilterTime = .95f;
 
 #ifdef TARGET_PC
-// Fast Morph transitions (CPlayer::IsFastMorphTransition) keep the player's
-// velocity (capped at walking speed when unmorphing on the ground) instead of
-// stopping. sFastMorphAirCarry is set by an unmorph in the air: the jump's
-// horizontal speed is not clamped to walking speed until the player lands or
-// morphs again.
 static bool sFastMorphAirCarry = false;
-// Remastered movement under direct aim (PortDebug::RemasteredMovement), set by
-// ComputeMovement: one force along the stick, and GetDampedClampedVelocityWR
-// slows and clamps the planar speed as a whole, with Remastered's air drag in
-// the air. Jumps follow Remastered's CPlayerMP1::JumpInput (0xcf0060; issue
-// #117): see RemasteredJump.
 static bool sPlanarMovement = false;
-// Set while airborne once an orbit was held (a scan dash or strafe jump): the
-// rest of that airtime moves as retail, whose rising jump keeps the dash's
-// speed (Remastered's drag took a dash from 20 to 13 u/s), so dash tricks
-// such as Space Jump early still carry. Cleared on landing.
 static bool sOrbitAirCarry = false;
-// Remastered movement jumps as Remastered: the jump timeouts are 0.25 s
-// (0.117 s for a double jump) instead of 0.235 (0.1), the press cancels the
-// vertical velocity, and the last push tick blends the jump force into
-// gravity by the fraction of the tick left on the timeout. The fraction makes
-// the push last the timeout at any tick rate, so JumpTimeoutsAtRate is not
-// needed. Both minimum times equal the allowed times, as in retail, so the
-// minimum timeout is 0 and a release does not end the push early.
 static const float kRemasteredJumpTime = 0.25f;
 static const float kRemasteredDoubleJumpTime = 0.117f;
 static bool RemasteredJump(const CPlayer& player, const CStateManager& mgr) {
   return player.MouseControlsAllowed(mgr) && PortDebug::RemasteredMovement();
 }
-// Direct aim without Remastered movement moves along the stick as retail moves
-// forward: ComputeMovement pushes along the stick and GetDampedClampedVelocityWR
-// takes the friction along and across it, as retail takes it along and across
-// the body. The unit stick direction in body axes (x right, y forward) is kept
-// once the stick is released, so a diagonal stops as a straight run does.
 static bool sStickFrame = false;
 static float sStickRight = 0.f;
 static float sStickForward = 1.f;
-// The Dodge action (issue #236): retail's sideways dash, also without a lock-on
-// target. Not locked on, a press on the ground while strafing starts a jump (kDodgeHop); the
-// next tick starts the dash as a tapped jump does in ComputeDash, and it moves
-// in a straight line along the body's right axis at that moment, at the dash's
-// speeds, until it lands or times out (kDodgeDash).
 enum EDodgePhase { kDodgeNone, kDodgeHop, kDodgeDash };
 static EDodgePhase sDodgePhase = kDodgeNone;
 static float sDodgeStrafe = 0.f;
 static CVector3f sDodgeRight = CVector3f(1.f, 0.f, 0.f);
 static CVector3f sDodgeForward = CVector3f(0.f, 1.f, 0.f);
-// Locked on, a Dodge press does what a jump tapped while strafing does: it
-// starts the jump, and ComputeDash starts retail's dash on the same tick.
 static bool sDodgeOrbitDash = false;
 #endif
 
-// walk_speed (PortDebug::WalkSpeed): on foot, the top speed, the acceleration and
-// the friction are scaled together, so the force law closes the same fraction of
-// the gap each tick and the speed it settles at (and every clamp) is k times
-// retail's, reached in the same time. At 100 the factor is exactly 1.
 static float WalkScale() {
 #ifdef TARGET_PC
   return static_cast< float >(PortDebug::WalkSpeed()) / 100.f;
@@ -127,7 +90,6 @@ static const float skDashStrafeDistances[] = {11.8f, 30.f, 22.6f, 10.f, 10.f, 10
 static const float skOrbitForwardDistances[] = {11.8f, 11.8f, 11.8f, 5.f, 6.f, 5.f, 5.f, 6.f};
 
 #ifdef TARGET_PC
-// Keeps the velocity's direction but holds it level and at most walking speed.
 void CPlayer::ClampFastMorphGroundVelocity(float dt) {
   CVector3f velocity = GetVelocityWR();
   velocity.SetZ(0.f);
@@ -139,8 +101,15 @@ void CPlayer::ClampFastMorphGroundVelocity(float dt) {
 }
 #endif
 
+#ifdef TARGET_PC
+bool PortVrClimbCarry();
+#endif
+
 CVector3f CPlayer::GetDampedClampedVelocityWR() const {
 #ifdef TARGET_PC
+  if (PortVrClimbCarry() && x258_movementState != NPlayer::kMS_OnGround) {
+    return GetVelocityWR();
+  }
   if (sFastMorphAirCarry) {
     if (x258_movementState != NPlayer::kMS_OnGround) {
       return GetVelocityWR();
@@ -150,7 +119,6 @@ CVector3f CPlayer::GetDampedClampedVelocityWR() const {
   if (sPlanarMovement && x304_orbitState == kOS_NoOrbit) {
     CVector3f planarVelocity = GetTransform().TransposeRotate(GetVelocityWR());
     const float speed = std::hypot(planarVelocity.GetX(), planarVelocity.GetY());
-    // Like an orbit, a grapple jump's flight is only clamped.
     const bool grappleJump =
         x258_movementState != NPlayer::kMS_OnGround && x3d8_grappleJumpTimeout > 0.f;
     const float maxSpeed = WalkMaxSpeed(GetSurfaceRestraint());
@@ -160,16 +128,12 @@ CVector3f CPlayer::GetDampedClampedVelocityWR() const {
       const float tickScale = PortDebug::TickPeriod() * 60.f;
       float newSpeed;
       if (GetSurfaceRestraint() == kSR_Air) {
-        // Remastered's air drag, 3.5|v|/mass a tick, compounded over the step.
         newSpeed = speed * CMath::PowF(CMath::Max(0.f, 1.f - 3.5f / GetMass()), tickScale);
       } else {
         newSpeed = CMath::Max(
             0.f, speed - WalkFriction(GetSurfaceRestraint()) *
                              tickScale);
       }
-      // Remastered clamps the planar speed as a whole (0xcee29c). A scan dash's
-      // sideways momentum still carries (issue #30): sOrbitAirCarry moves the
-      // rest of its airtime as retail.
       newSpeed = CMath::Min(newSpeed, maxSpeed);
       planarVelocity.SetX(planarVelocity.GetX() * (newSpeed / speed));
       planarVelocity.SetY(planarVelocity.GetY() * (newSpeed / speed));
@@ -182,7 +146,6 @@ CVector3f CPlayer::GetDampedClampedVelocityWR() const {
 #endif
   CVector3f localVelocity = GetTransform().TransposeRotate(GetVelocityWR());
 #ifdef TARGET_PC
-  // Into the stick's axes: y along the stick, x to its right.
   const bool stickFrame = sStickFrame && x304_orbitState == kOS_NoOrbit;
   if (stickFrame) {
     const float right = localVelocity.GetX();
@@ -194,9 +157,6 @@ CVector3f CPlayer::GetDampedClampedVelocityWR() const {
   if ((x258_movementState != NPlayer::kMS_ApplyJump ||
        (x258_movementState == NPlayer::kMS_ApplyJump && GetSurfaceRestraint() != kSR_Air)) &&
       x304_orbitState == kOS_NoOrbit) {
-    // The tweak friction is authored per 60 Hz tick. Scale it by the actual
-    // simulation step or higher rates decelerate proportionally faster (which
-    // is why walking, but not the friction-free jump, slowed down).
     const float friction = WalkFriction(GetSurfaceRestraint()) *
                            (PortDebug::TickPeriod() * 60.f);
     if (localVelocity.GetY() > 0.f) {
@@ -218,9 +178,6 @@ CVector3f CPlayer::GetDampedClampedVelocityWR() const {
     localVelocity.SetY(along * sStickForward - across * sStickRight);
   }
 #endif
-  // Only forward speed is capped, as retail, under mouse aim too: sideways
-  // momentum past walking speed (a scan dash whose lock broke mid-air) must
-  // carry (issue #30). Free strafing stays within the cap through its force law.
   const float maxSpeed = WalkMaxSpeed(GetSurfaceRestraint());
   localVelocity.SetY(CMath::Limit(localVelocity.GetY(), maxSpeed));
   if (x258_movementState == NPlayer::kMS_OnGround) {
@@ -350,8 +307,6 @@ void CPlayer::ComputeDash(const CFinalInput& input, float dt, CStateManager& mgr
     return;
   }
   CVector3f useOrbitToPlayer = orbitToPlayer;
-  // walk_speed scales the orbit strafe and forward speeds and the acceleration
-  // toward them; a sideways dash keeps retail's speeds and acceleration.
   float strafeVelocity = dt * (skStrafeDistances[GetSurfaceRestraint()] * WalkScale());
   if (ControlMapper::GetDigitalInput(ControlMapper::kC_JumpOrBoost, input)) {
     x388_dashButtonHoldTime += dt;
@@ -448,9 +403,6 @@ void CPlayer::ComputeDash(const CFinalInput& input, float dt, CStateManager& mgr
 
 void CPlayer::ComputeMovement(const CFinalInput& input, CStateManager& mgr, float dt) {
 #ifdef TARGET_PC
-  // A Dodge press is held for a short window (PortDebug::TakeDodgeRequest), so it
-  // is only taken once the strafe input and the ground allow it, as
-  // SidewaysDashAllowed asks of a dash.
   bool dodgePressed = false;
   sDodgeOrbitDash = false;
   const bool lockedOn = x304_orbitState == kOS_OrbitObject;
@@ -490,7 +442,6 @@ void CPlayer::ComputeMovement(const CFinalInput& input, CStateManager& mgr, floa
       if (stop) {
         sDodgePhase = kDodgeNone;
       } else {
-        // ComputeDash's start, a tick into the jump as a tapped jump is.
         sDodgePhase = kDodgeDash;
         x37c_sidewaysDashing = true;
         x380_strafeInputAtDash = sDodgeStrafe;
@@ -511,7 +462,6 @@ void CPlayer::ComputeMovement(const CFinalInput& input, CStateManager& mgr, floa
         FinishSidewaysDash();
         CSfxManager::RemoveEmitter(x778_dashSfx);
         sDodgePhase = kDodgeNone;
-        // The rest of the airtime carries the dash's speed, as after an orbit.
         if (x258_movementState != NPlayer::kMS_OnGround) {
           sOrbitAirCarry = true;
         }
@@ -535,14 +485,8 @@ void CPlayer::ComputeMovement(const CFinalInput& input, CStateManager& mgr, floa
     if (IsMorphBallTransitioning()) {
       strafeInput = 0.f;
     } else if (!sPlanarMovement) {
-      // Full at 0.8 as forward is, so a diagonal tops out where straight does.
-      // Remastered leaves strafe unscaled (ComputeMovement 0xcefb48).
       strafeInput = CMath::Clamp(-1.f, strafeInput / 0.8f, 1.f);
     }
-    // The GameCube stick gate (PADClamp) clips a diagonal to 40/72 per axis, a
-    // radius of 0.786, short of full: undo it, as on a round stick (Remastered's
-    // Switch pad), so every direction reaches the top speed. Only ever grows the
-    // input, which is clamped to 1 below.
     const float rawX = std::fabs(sPlanarMovement ? strafeInput : strafeInput * 0.8f);
     const float rawY = std::fabs(forwardInput * 0.8f);
     const float rawLength = std::hypot(rawX, rawY);
@@ -560,12 +504,6 @@ void CPlayer::ComputeMovement(const CFinalInput& input, CStateManager& mgr, floa
     SetAngularVelocityOR(CAxisAngle::Identity());
   }
 #ifdef TARGET_PC
-  // PortVr: PrimedGun's directional movement (vr/vr_directional_move.h). The
-  // headset's move stick walks and strafes Samus toward where its controller
-  // points, at PrimedGun's speed and accelerations, in place of the stick's
-  // walk; the look stick still turns her and the jump is the game's. The ramp
-  // starts from the speed she carries out of the last tick, where PrimedGun
-  // read it at the end of the frame, before this tick's friction.
   PortVr::VrMove vrMove;
   if (PortVrPlayerSteers(mgr)) {
     const CVector3f velocity = GetVelocityWR();
@@ -583,9 +521,6 @@ void CPlayer::ComputeMovement(const CFinalInput& input, CStateManager& mgr, floa
   }
 #endif
 #ifdef TARGET_PC
-  // A fast morph carries its velocity through without friction (gravity still
-  // applies through JumpInput). A fast unmorph is instant. A Dodge sets its own
-  // velocity, as an orbit dash does without the free-movement friction.
   if (sDodgePhase != kDodgeDash && (!IsMorphBallTransitioning() || !IsFastMorphTransition()))
 #endif
   SetVelocityWR(GetDampedClampedVelocityWR());
@@ -608,7 +543,6 @@ void CPlayer::ComputeMovement(const CFinalInput& input, CStateManager& mgr, floa
        x304_orbitState != kOS_Grapple)) {
     if (close_enough(turnInput, 0.f)) {
       const float friction = gpTweakPlayer->GetPlayerRotationFriction(GetSurfaceRestraint());
-      // Per-tick decay factor; raise it to the step (in 60 Hz ticks) to match.
       const float damped =
           CMath::PowF(friction, PortDebug::TickPeriod() * 60.f);
       SetAngularVelocityOR(
@@ -642,8 +576,6 @@ void CPlayer::ComputeMovement(const CFinalInput& input, CStateManager& mgr, floa
     turnInput = turnFraction * gpTweakPlayer->GetMaxRotationalAcceleration(GetSurfaceRestraint());
   }
 #ifdef TARGET_PC
-  // Off 60 Hz the force law is corrected to the 60 Hz one (PortMouse::ForceLawAtRate),
-  // where GetDampedClampedVelocityWR subtracts the friction (and so shifts the top speed).
   const float tickScale = PortDebug::TickPeriod() * 60.f;
   const bool frictionApplied =
       (x258_movementState != NPlayer::kMS_ApplyJump || GetSurfaceRestraint() != kSR_Air) &&
@@ -686,11 +618,6 @@ void CPlayer::ComputeMovement(const CFinalInput& input, CStateManager& mgr, floa
   float strafeForce = 0.f;
 #ifdef TARGET_PC
   if (mouseMovement) {
-    // Direct aim: the retail forward law once, along the stick, with the stick's
-    // magnitude as the input and the velocity along the stick as the speed
-    // (Remastered's Compute2DMovementForce). Without Remastered movement the
-    // friction is taken in the stick's axes too, so any direction moves exactly
-    // as retail moves straight ahead.
     strafeForce = forwardForce = 0.f;
     const float magnitude = std::hypot(strafeInput, forwardInput);
     if (magnitude > 1e-5f) {
@@ -705,8 +632,6 @@ void CPlayer::ComputeMovement(const CFinalInput& input, CStateManager& mgr, floa
           magnitude, along, maxSpeed,
           WalkFriction(GetSurfaceRestraint()), GetMass(), dt,
           acceleration, tickScale, sPlanarMovement || frictionApplied);
-      // Retail has no sideways force, so moving the way a dash carries the
-      // player must not brake its momentum back to walking speed (issue #30).
       if (along > maxSpeed && planarForce < 0.f) {
         planarForce = 0.f;
       }
@@ -720,8 +645,6 @@ void CPlayer::ComputeMovement(const CFinalInput& input, CStateManager& mgr, floa
   }
 #ifdef TARGET_PC
   if (sDodgePhase == kDodgeDash) {
-    // ComputeDash's speeds and acceleration along the captured axes: the walk
-    // strafe speed on its first tick, then the dash speed blended down to it.
     const ESurfaceRestraints restraint = GetSurfaceRestraint();
     float strafeSpeed = skStrafeDistances[restraint] * WalkScale() * sDodgeStrafe;
     if (x384_dashTimer > 0.f) {
@@ -759,7 +682,6 @@ void CPlayer::ComputeMovement(const CFinalInput& input, CStateManager& mgr, floa
 #endif
   if (x304_orbitState == kOS_NoOrbit || x3dd_lookButtonHeld) {
 #ifdef TARGET_PC
-    // PortVr: directional movement sets the velocity below instead.
     if (vrMove.owns) {
       strafeForce = 0.f;
       forwardForce = 0.f;
@@ -814,8 +736,6 @@ void CPlayer::ComputeMovement(const CFinalInput& input, CStateManager& mgr, floa
     }
   }
 #ifdef TARGET_PC
-  // PortVr: directional movement's horizontal velocity, in her frame; the
-  // vertical (gravity, the jump's force applied above) stays the game's.
   if (vrMove.moving) {
     const CVector3f planar = GetTransform().Rotate(CVector3f(vrMove.right, vrMove.forward, 0.f));
     SetVelocityWR(CVector3f(planar.GetX(), planar.GetY(), GetVelocityWR().GetZ()));
@@ -1013,12 +933,6 @@ float CPlayer::JumpInput(const CFinalInput& input, CStateManager& mgr) {
 }
 
 #ifdef TARGET_PC
-// The jump force runs on the press tick and on every later tick until this
-// timeout, counted down once per tick, reaches zero; once the button is released
-// it runs only while the timeout is still at or above the minimum timeout. At
-// 60 Hz the 0.235 s jump therefore pushes for 15 ticks (0.25 s); at 120 Hz it
-// would round to 29 ticks (0.242 s) and jump ~7% lower. Set both timeouts so the
-// push lasts the retail 60 Hz durations at the current tick rate.
 static void JumpTimeoutsAtRate(float& timeout, float& minTimeout) {
   const float period = PortDebug::TickPeriod();
   if (period * 60.f == 1.f) {
@@ -1072,9 +986,6 @@ void CPlayer::SetMoveState(NPlayer::EPlayerMovementState state, CStateManager& m
       } else {
         JumpTimeoutsAtRate(x288_startingJumpTimeout, x290_minJumpTimeout);
       }
-      // Remastered SetMoveState (0xcf0788) drops the ground collider on a ground
-      // jump, so the jump moves with the off-ground mover from its first tick
-      // instead of being snapped back to the floor (issue #117).
       if (RemasteredJump(*this, mgr)) {
         RemoveMaterial(kMT_GroundCollider, mgr);
       }
@@ -1129,7 +1040,6 @@ void CPlayer::SetMoveState(NPlayer::EPlayerMovementState state, CStateManager& m
     if (x258_movementState != NPlayer::kMS_ApplyJump) {
       x258_movementState = NPlayer::kMS_ApplyJump;
 #ifdef TARGET_PC
-      // Remastered SetMoveState (0xcf0788) drops it here too.
       if (RemasteredJump(*this, mgr)) {
         RemoveMaterial(kMT_GroundCollider, mgr);
       }
@@ -1341,11 +1251,6 @@ float CPlayer::GetBallMaxVelocity() const {
 }
 
 #ifdef TARGET_PC
-// The top speed the retail force law settles at depends on the tick: f*m*vmax/(A*dt)
-// grows as dt shrinks, and from about 100 Hz on it goes negative, so the footsteps
-// (which divide the speed by it) went silent and the camera bob stopped (issue #248).
-// Off 60 Hz the movement keeps the 60 Hz equilibrium (PortMouse::ForceLawAtRate) and
-// the friction is scaled to real time, so at any rate both top speeds are the 60 Hz ones.
 static float TopSpeedTick(float dt) {
   return PortDebug::TickPeriod() * 60.f != 1.f ? 1.f / 60.f : dt;
 }
@@ -1443,7 +1348,6 @@ void CPlayer::BombJump(const CVector3f& position, CStateManager& mgr) {
       SetVelocityWR(newVelocity);
       x768_morphball->SetDamageTimer(0.1f);
 #ifdef TARGET_PC
-      // The boost-anywhere cheat keeps a Boost Ball charge through the jump.
       if (!PortDebug::BoostAnywhere()) {
         x768_morphball->CancelBoosting();
       }
@@ -1895,13 +1799,9 @@ void CPlayer::TransitionToMorphBallState(float dt, CStateManager& mgr) {
 #ifdef TARGET_PC
   PortVr::VrBeginBallCamera(mgr.GetCameraManager()->GetCurrentCameraTransform(mgr));
   if (PortVr::VrImmersive() && !mgr.GetCameraManager()->IsInCinematicCamera()) {
-    // The animation and ball camera start from the same captured HMD heading.
-    // Capture above before turning the body: stereo still supplies head yaw.
     const CVector3f facing = PortVr::VrBallCameraEntryDirection();
     if (facing.CanBeNormalized()) {
       SetTransform(CTransform4f::LookAt(GetTranslation(), GetTranslation() + facing, CVector3f::Up()));
-      // Her first visible transition frame is already facing the headset;
-      // actor interpolation must not ease from the old, hidden body heading.
       PortSnapshotRenderTransform();
     }
   }
@@ -1922,7 +1822,6 @@ void CPlayer::TransitionToMorphBallState(float dt, CStateManager& mgr) {
   if (IsFastMorphTransition()) {
     ClearForcesAndTorques();
     SetAngularVelocityWR(CAxisAngle::Identity());
-    // The flash retail starts halfway through covers the whole fast morph.
     x768_morphball->ResetMorphBallTransitionFlash();
   } else
 #endif
@@ -2055,8 +1954,6 @@ void CPlayer::TransitionFromMorphBallState(float dt, CStateManager& mgr) {
     }
   }
 #ifdef TARGET_PC
-  // Face the stand-up model toward the headset rather than retail's movement
-  // or nearby-object hints. The unmorph render camera keeps its separate base.
   if (PortVr::VrImmersive()) {
     SetTransform(PortVr::VrUnmorphFacingTransform(GetTransform()));
     PortSnapshotRenderTransform();
@@ -2072,11 +1969,8 @@ void CPlayer::TransitionFromMorphBallState(float dt, CStateManager& mgr) {
 #ifdef TARGET_PC
   if (IsFastMorphTransition()) {
     if (x258_movementState == NPlayer::kMS_OnGround) {
-      // As in Metroid Prime 4: standing up on the ground drops to walking speed.
       ClampFastMorphGroundVelocity(dt);
     } else {
-      // In the air the whole arc carries over. A falling ball is FallingMorphed,
-      // which has ground friction; the standing player falls in ApplyJump.
       if (x258_movementState == NPlayer::kMS_FallingMorphed) {
         SetMoveState(NPlayer::kMS_ApplyJump, mgr);
       }
@@ -2089,8 +1983,6 @@ void CPlayer::TransitionFromMorphBallState(float dt, CStateManager& mgr) {
   x57c_ = 0;
   x580_ = 0;
 #ifdef TARGET_PC
-  // A fast unmorph cuts straight to first person behind the transition flash,
-  // rather than flying the camera into a sped-up stand-up animation.
   const bool immediate =
       IsFastMorphTransition() ||
       !mgr.CameraManager()->BallCamera()->TransitionFromMorphBallState(mgr);
@@ -2101,8 +1993,6 @@ void CPlayer::TransitionFromMorphBallState(float dt, CStateManager& mgr) {
     x824_transitionFilterTimer = .95f;
 #ifdef TARGET_PC
     if (IsFastMorphTransition() && HasAnimation()) {
-      // Play the skipped stand-up animation (retail's 1 s unmorph) out at once
-      // for its sound events.
       UpdateAnimation(1.f, mgr, true);
     }
 #endif
@@ -2130,12 +2020,9 @@ void CPlayer::EnterMorphBallState(CStateManager& mgr) {
 void CPlayer::LeaveMorphBallState(CStateManager& mgr) {
 #ifdef TARGET_PC
   if (PortVr::VrImmersive() && x2f8_morphBallState == kMS_Unmorphing) {
-    // The stand-up model is now hidden. Restore the camera basis before
-    // first-person tracking adds the HMD rotation, preserving the exit view.
     SetTransform(PortVr::VrUnmorphCameraBase(GetTransform()));
     PortSnapshotRenderTransform();
   }
-  // Only the end of a Fast Morph unmorph keeps velocity, not a scripted one.
   const bool keepVelocity =
       x2f8_morphBallState == kMS_Unmorphing && IsFastMorphTransition();
 #endif
@@ -2256,9 +2143,6 @@ void CPlayer::UpdateMorphBallTransition(float dt, CStateManager& mgr) {
     break;
   }
 #ifdef TARGET_PC
-  // A fast morph runs the (hidden) animation at the transition's pace, so its
-  // sound events still play, and the kept velocity moves the player rather
-  // than the animation's root motion.
   const bool fastMorph = IsFastMorphTransition();
   const CAdvancementDeltas deltas =
       UpdateAnimation(fastMorph ? dt / x578_morphDuration : dt, mgr, true);

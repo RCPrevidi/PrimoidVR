@@ -463,7 +463,7 @@ _Unwind_Reason_Code CountFrame(_Unwind_Context*, void* argument) {
 void Install() {
 #if defined(_WIN32)
   if (const std::string& folder = PortPaths::UserFolder(); !folder.empty()) {
-    sDumpPathUtf8 = folder + "metroid_prime_port.dmp";
+    sDumpPathUtf8 = folder + PortLogFile::BaseName() + ".dmp";
     const int size = MultiByteToWideChar(CP_UTF8, 0, sDumpPathUtf8.c_str(), -1, nullptr, 0);
     if (size > 0) {
       sDumpPath.resize(static_cast< size_t >(size));

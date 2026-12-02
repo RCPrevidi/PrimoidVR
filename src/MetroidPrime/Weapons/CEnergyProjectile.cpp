@@ -20,6 +20,9 @@
 #include "MetroidPrime/Weapons/CIceImpact.hpp"
 #include "Weapons/CCollisionResponseData.hpp"
 #include "Weapons/CWeaponDescription.hpp"
+#ifdef TARGET_PC
+float PortWallRicochetChance(bool concussive);
+#endif
 
 #ifdef TARGET_PC
 #define PORT_REMASTERED_PROJECTILE(p) ((p).PortIsRemastered())
@@ -62,8 +65,6 @@ CEnergyProjectile::CEnergyProjectile(
 
 void CEnergyProjectile::StopProjectile(CStateManager& mgr) {
 #ifdef TARGET_PC
-  // Remastered's StopProjectile (0x1011d78) leaves the light alone: it is the APSM generator's
-  // CParticleLight, which keeps lighting (emission off or not) until the generator is deleted.
   if (!PORT_REMASTERED_PROJECTILE(Projectile())) {
     DeleteProjectileLight(mgr);
     xPortNestedLights.Delete(mgr, GetUniqueId());
@@ -92,8 +93,6 @@ const bool CEnergyProjectile::Explode(const CVector3f& pos, const CVector3f& nor
   const EVulnerability vulnerability =
       dVuln.GetVulnerability(GetCurrentDamageInfo().GetWeaponMode(), CDamageVulnerability::kRD_No);
 #ifdef TARGET_PC
-  // Remastered's Explode (0x1011e6c) stops a projectile with no ricochets left before any
-  // deflection test.
   const bool portRemastered = PORT_REMASTERED_PROJECTILE(Projectile());
   const bool portRicochetsSpent = portRemastered && xPortRicochets < 1;
 #else
@@ -139,16 +138,29 @@ const bool CEnergyProjectile::Explode(const CVector3f& pos, const CVector3f& nor
     deflect = type == kWCR_Unknown15 || type == kWCR_EnemyShielded ||
               (type >= kWCR_Unknown69 && type <= kWCR_AtomicAlphaReflect);
   }
+#ifdef TARGET_PC
+  const bool portForced = xPortForceDeflect;
+  xPortForceDeflect = false;
+  if (portForced) {
+    deflect = true;
+    if (portRemastered && xPortRicochets < 1) {
+      xPortRicochets = 1;
+    }
+  }
+#endif
   SetTranslation(offsetPos);
   EWeaponCollisionResponseTypes soundType = type;
+#ifdef TARGET_PC
+  if (portForced) {
+    soundType = kWCR_EnemyShielded;
+  }
+#endif
   if (deflect) {
     done = false;
     SetHomingTargetId(kInvalidUniqueId);
     x3d0_25_ = false;
 #ifdef TARGET_PC
     if (portRemastered) {
-      // A bounce spends a ricochet and plays the deflect sound of a plain hit (sound only;
-      // the collision particle and decal keep the real type).
       --xPortRicochets;
       if (type == kWCR_Unknown14) {
         soundType = kWCR_Unknown15;
@@ -178,14 +190,22 @@ const bool CEnergyProjectile::Explode(const CVector3f& pos, const CVector3f& nor
     if (!underwaterPower) {
       const rstl::optional_object< TLockedToken< CDecalDescription > > decal =
           projectile.GetDecalForCollision(type);
+#ifdef TARGET_PC
+      if (decal.valid() && !xPortMeleeImpact) {
+#else
       if (decal.valid()) {
+#endif
         CDecalManager::AddDecal(*decal, particleXf,
                                HasAttrib(kPA_Ice) ? CDecalManager::kTH_Cold : CDecalManager::kTH_Hot,
                                mgr);
       }
       CVector3f scale(1.f, 1.f, 1.f);
       bool cameraClose = false;
+#ifdef TARGET_PC
+      if (mgr.GetPlayer()->GetCameraState() == CPlayer::kCS_FirstPerson && !xPortFullImpact) {
+#else
       if (mgr.GetPlayer()->GetCameraState() == CPlayer::kCS_FirstPerson) {
+#endif
         const CVector3f delta = particleXf.GetTranslation() -
                                 mgr.GetCameraManager()->GetCurrentCamera(mgr).GetTranslation();
         const float distance = delta.Magnitude();
@@ -195,8 +215,10 @@ const bool CEnergyProjectile::Explode(const CVector3f& pos, const CVector3f& nor
         }
         cameraClose = distance < 4.f;
       }
-      // Remastered's Explode (0x1011e6c) has no slow-frame test.
       if (!cameraClose && !PORT_REMASTERED_PROJECTILE(projectile) &&
+#ifdef TARGET_PC
+          !xPortFullImpact &&
+#endif
           gpMain->GetAverageTickTime() + gpMain->GetAverageDrawTime() > 0.8f) {
         cameraClose = true;
       }
@@ -208,10 +230,12 @@ const bool CEnergyProjectile::Explode(const CVector3f& pos, const CVector3f& nor
         flags |= 2;
       }
 #ifdef TARGET_PC
-      // Remastered ORs in the WPSM FC60 flag (desc +0xe1 bit 17) as explosion flag 0x10.
       if (portRemastered && projectile.GetWeaponDescription()->xPortFC60) {
         flags |= 0x10;
       }
+#endif
+#ifdef TARGET_PC
+      scale = scale * xPortImpactScale;
 #endif
       CEntity* explosion =
           rs_new CExplosion(*particle, mgr.AllocateUniqueId(), true,
@@ -307,8 +331,6 @@ void CEnergyProjectile::Render(const CStateManager& mgr) const {
     }
   }
 #ifdef TARGET_PC
-  // Remastered: X-ray draws the particles with normal blending and area fog, then falls
-  // through to the base render (CEnergyProjectileMP1::Render 0x1012a1c).
   if (visor == CPlayerState::kPV_XRay && GetProjectile().PortIsRemastered()) {
     GetProjectile().RenderParticles();
     CGameProjectile::Render(mgr);
@@ -355,8 +377,6 @@ void CEnergyProjectile::Think(float dt, CStateManager& mgr) {
             CDamageVulnerability::NormalVulnerability(), kInvalidUniqueId);
   }
 #ifdef TARGET_PC
-  // Remastered: a stopped projectile's light dies with the APSM generator (retail already
-  // deleted it in StopProjectile).
   const bool portRemastered = PORT_REMASTERED_PROJECTILE(projectile);
   if (!x2e4_24_active && !projectile.GetAttachedPS1()) {
     DeleteProjectileLight(mgr);
@@ -390,8 +410,6 @@ void CEnergyProjectile::Think(float dt, CStateManager& mgr) {
              mgr.GetPlayerState()->GetActiveVisor(mgr) == CPlayerState::kPV_Combat &&
              (HasAttrib(kPA_Charged) || HasAttrib(kPA_ComboShot)) &&
              1.f - CCast::ToReal32(projectile.GameTime()) > 0.f) {
-    // Remastered keeps a charged/combo shot alive while its space warp runs
-    // (CEnergyProjectileMP1::Think 0x1012b68).
 #endif
   } else if (projectile.IsSystemDeletable() || x3d0_24_dead) {
     mgr.DeleteObjectRequest(GetUniqueId());
@@ -405,13 +423,32 @@ void CEnergyProjectile::ResolveCollisionWithActor(const CRayCastResult& res, CAc
       act.GetCollisionResponseType(res.GetPoint(), GetTransform().GetForward().AsNormalized(),
                                    GetCurrentDamageInfo().GetWeaponMode(), GetAttribField());
   act.Touch(*this, mgr);
-  if (!Explode(res.GetPoint(), res.GetPlane().GetNormal(), type, mgr, *act.GetDamageVulnerability(),
-               act.GetUniqueId())) {
+#ifdef TARGET_PC
+  const bool portDeflectType = type == kWCR_Unknown15 || type == kWCR_EnemyShielded ||
+                               (type >= kWCR_Unknown69 && type <= kWCR_AtomicAlphaReflect);
+  const EWeaponCollisionResponseTypes shownType =
+      xPortMeleeImpact && !portDeflectType ? kWCR_Default : type;
+#else
+  const EWeaponCollisionResponseTypes shownType = type;
+#endif
+#ifdef TARGET_PC
+  if (shownType != type) {
+    PlayImpactSound(res.GetPoint(), type);
+  }
+#endif
+  if (!Explode(res.GetPoint(), res.GetPlane().GetNormal(), shownType, mgr,
+               *act.GetDamageVulnerability(), act.GetUniqueId())) {
     mgr.DeliverScriptMsg(&act, GetUniqueId(), kSM_Touched);
     act.SendScriptMsgs(kSS_ReflectedDamage, mgr, kSM_None);
   } else {
     CGameProjectile::ResolveCollisionWithActor(res, act, mgr);
     ApplyDamageToActors(mgr, GetCurrentDamageInfo());
+#ifdef TARGET_PC
+    if (xPortTwoHandFactor > 1.f || xPortMeleeImpact) {
+      mgr.ApplyDamageToWorld(GetOwnerId(), *this, res.GetPoint(), GetCurrentDamageInfo(),
+                             GetFilter());
+    }
+#endif
   }
   if (CEnergyProjectile* projectile = TCastToPtr< CEnergyProjectile >(act)) {
     projectile->SetHitProjectileOwner(GetOwnerId());
@@ -425,6 +462,15 @@ void CEnergyProjectile::ResolveCollisionWithWorld(const CRayCastResult& res, CSt
       CCollisionResponseData::GetWorldCollisionResponseType(CMaterialList::BitPosition(
           (kCheckMaterial.GetValue() & res.GetMaterial().GetValue()) & 0xffffffff));
   if ((GetAttribField() & (kPA_Wave | kPA_ComboShot)) != (kPA_Wave | kPA_ComboShot)) {
+#ifdef TARGET_PC
+    if (!xPortWallRolled) {
+      xPortWallRolled = true;
+      const float chance = PortWallRicochetChance(PortIsConcussive());
+      if (chance > 0.f && mgr.Random()->Float() < chance) {
+        xPortForceDeflect = true;
+      }
+    }
+#endif
     if (Explode(res.GetPoint(), res.GetPlane().GetNormal(), type, mgr,
                 CDamageVulnerability::NormalVulnerability(), kInvalidUniqueId)) {
       mgr.ApplyDamageToWorld(GetOwnerId(), *this, res.GetPoint(), GetCurrentDamageInfo(),
@@ -512,6 +558,14 @@ void CEnergyProjectile::PlayImpactSound(const CVector3f& pos, EWeaponCollisionRe
     }
   }
 }
+
+#ifdef TARGET_PC
+bool CEnergyProjectile::PortIsConcussive() const {
+  const EWeaponType type = GetType();
+  return x3d0_27_camShakeDirty || type == kWT_Missile || type == kWT_Bomb || type == kWT_PowerBomb ||
+         HasAttrib(kPA_ComboShot);
+}
+#endif
 
 void CEnergyProjectile::SetCameraShake(const CCameraShakeData& data) {
   x2fc_camShake = data;

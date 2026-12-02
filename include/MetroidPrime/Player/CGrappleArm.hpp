@@ -88,6 +88,15 @@ public:
   const bool BeamActive() const { return x3b2_25_beamActive; }
 #ifdef TARGET_PC
   const CVector3f& PortGrapplePointPos() const { return x310_grapplePointPos; }
+  bool PortLocator(const char* name, CTransform4f& xf) const;
+  void PortSetWristClip(bool on, float cutBack) {
+    xPortWristClip = on;
+    xPortWristCutBack = cutBack;
+  }
+  bool PortPalm(CVector3f& origin, CVector3f& normal) const;
+  bool PortPalmLocal(CVector3f& local) const;
+  void PortLassoBeam(CStateManager& mgr, bool on, const CVector3f& from, const CVector3f& to,
+                     float extend, bool hit, float dt);
 #endif
   void SetBeamActive(const bool active) { x3b2_25_beamActive = active; }
   const bool IsArmMoving() const { return x3b2_27_armMoving; }
@@ -163,17 +172,19 @@ private:
   bool x3b2_28_isGrappling : 1;
   bool x3b2_29_suitLoading : 1;
 #ifdef TARGET_PC
-  // Port: the beam's gun and air ends at the last two ticks, so frames drawn
-  // between ticks can place the segment particles where the swoosh is drawn.
+  bool PortPalmBones(CTransform4f* out, int count) const;
   CVector3f xPortBeamGunPos;
   CVector3f xPortBeamAirPos;
   mutable PortTickPair< CVector3f > xPortBeamGunEnd;
   mutable PortTickPair< CVector3f > xPortBeamAirEnd;
-  // Port: the beam leaves the third-person body's hand (PortThirdPersonBody::GrappleHand), so
-  // the muzzle flash is placed in the world there, not on the first-person arm.
   bool xPortHandBeam = false;
+  bool xPortWristClip = false;
+  float xPortWristCutBack = 0.f;
+  bool xPortLasso = false;
+  mutable uchar xPortPalmSeg[4] = {0xFF, 0xFF, 0xFF, 0xFF};
+  mutable bool xPortPalmSegSet = false;
 #endif
 };
 CHECK_SIZEOF(CGrappleArm, 0x3b4)
 
-#endif // _CGRAPPLEARM
+#endif

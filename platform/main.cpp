@@ -1,9 +1,3 @@
-// Port entry point. Aurora owns the real process entry (aurora_main) and the
-// window/GPU/input/audio backend; this file initializes it, mounts the user's
-// disc, and hands control to the game.
-//
-// Disc path resolution: first non-flag argument, then $MP_DISC.
-
 #include <aurora/aurora.h>
 #include <aurora/dvd.h>
 #include <aurora/gfx.h>
@@ -85,14 +79,11 @@
 extern "C" int metroid_main(int argc, char** argv);
 extern "C" void AIPortShutdown(void);
 
-// PortVr: the OpenXR host layer (platform/vr).
 #include "vr/openxr_integration.h"
 #include "vr/vr_settings.h"
 
 namespace {
 #if defined(__ANDROID__)
-// Aurora logs to stderr, which Android discards. Send it to logcat instead so
-// the Vulkan/audio/disc diagnostics are actually reachable on a device.
 void AndroidLogCallback(AuroraLogLevel level, const char* module, const char* message,
                         unsigned int len) {
     int priority = ANDROID_LOG_INFO;
@@ -120,10 +111,10 @@ void AndroidLogCallback(AuroraLogLevel level, const char* module, const char* me
     PortLogFile::Write("aurora", line);
 }
 #else
-// Aurora's default logger is fmt::println, which throws when stderr's write
-// fails (the log copier gone, EPIPE) from inside a noexcept function: the game
-// aborted at shutdown. Same format; a failed write just drops the line.
 void StderrLogCallback(AuroraLogLevel level, const char* module, const char* message, unsigned int len) {
+    if (!PortLog::Enabled()) {
+        return;
+    }
     const char* name = "unknown";
     switch (level) {
     case LOG_DEBUG:
@@ -167,10 +158,6 @@ bool IsDiscImage(const std::filesystem::path& path) {
     return false;
 }
 
-// How well a file next to the executable fits as the disc: plain images (.iso,
-// .gcm, NKit's .nkit.iso) start with the disc header, so the wrong game or
-// region can be skipped before it fails to boot; the compressed formats keep
-// it elsewhere and are taken on trust, after any plain image that matched.
 bool IsSupportedId(const char* id6, unsigned diskNumber, unsigned version) {
     return PortDiscReplace::IsSupportedId(id6, diskNumber, version);
 }
@@ -185,8 +172,6 @@ DiscMatch MatchDiscImage(const std::filesystem::path& path) {
     if (ext != ".iso" && ext != ".gcm") {
         return DiscMatch::Maybe;
     }
-    // Through SDL with a UTF-8 name: std::fopen on Windows takes the ANSI code
-    // page, which cannot name every folder a user might unpack the game into.
     SDL_IOStream* file = SDL_IOFromFile(PortPaths::detail::ToUtf8(path).c_str(), "rb");
     if (file == nullptr) {
         return DiscMatch::No;
@@ -194,17 +179,11 @@ DiscMatch MatchDiscImage(const std::filesystem::path& path) {
     Uint8 header[8] = {};
     const size_t got = SDL_ReadIO(file, header, sizeof(header));
     SDL_CloseIO(file);
-    // Game id, maker, disc number, revision.
     return got == sizeof(header) && IsSupportedId(reinterpret_cast<const char*>(header), header[6], header[7])
                ? DiscMatch::Yes
                : DiscMatch::No;
 }
 
-// Looks for a disc image next to the executable (and in its immediate
-// subdirectories) so a copied build is self-contained and starts without
-// asking. For an AppImage that is the folder the .AppImage file is in. On iOS,
-// whose app bundle is signed and read-only, it is the Documents folder the
-// Files app shows, so an image copied there starts without asking.
 std::string FindDiscNextToExecutable() {
 #if defined(__ANDROID__)
     const char* rawBase = SDL_GetBasePath();
@@ -218,12 +197,6 @@ std::string FindDiscNextToExecutable() {
         return {};
     }
     namespace fs = std::filesystem;
-    // The iterator and the per-entry checks keep separate error codes: an entry
-    // whose status cannot be read (a symlink into a directory without access)
-    // fails its own check and is skipped, where a shared code would end the
-    // whole search before a good image further on.
-    // Path conversions can still throw (a name the narrow encoding cannot hold),
-    // and this runs before anything that could report it, so nothing escapes.
     try {
         std::error_code ec;
         const fs::path baseDir = PortPaths::detail::FromUtf8(base);
@@ -234,8 +207,6 @@ std::string FindDiscNextToExecutable() {
                 dirs.push_back(it->path());
             }
         }
-        // Directory order is the file system's; sorted, the same image wins on
-        // every launch when there are several.
         std::sort(dirs.begin() + 1, dirs.end());
         std::string maybe;
         for (const fs::path& dir : dirs) {
@@ -266,7 +237,6 @@ std::string FindDiscNextToExecutable() {
     return {};
 }
 
-// MP_DISC, or nullptr when it is unset or empty.
 const char* DiscFromEnvironment() {
     const char* env = port::EnvString("MP_DISC");
     return env != nullptr && env[0] != '\0' ? env : nullptr;
@@ -284,9 +254,6 @@ const char* ResolveDiscPath(int argc, char** argv) {
     if (const char* saved = PortDebug::DiscPath(); saved != nullptr) {
 #if defined(__ANDROID__)
         if (std::strncmp(saved, "content://", 10) == 0) {
-            // A URI from before the copy existed. Prefer the local copy, which
-            // needs no permission grant; fall back to the URI if it is not there
-            // yet, since the grant may still be live.
             const std::string local = PortPaths::UserFolder() + "disc.iso";
             std::error_code ec;
             static const std::string sLocal =
@@ -296,9 +263,6 @@ const char* ResolveDiscPath(int argc, char** argv) {
             }
             return saved;
         }
-        // The copy made from a picked file sits in the data folder, which may
-        // have moved since (port_data_folder.h): prefer the copy in the folder
-        // in use, so deleting the old one loses nothing.
         if (const char* name = std::strrchr(saved, '/'); name != nullptr && std::strcmp(name, "/disc.iso") == 0) {
             const std::string moved = PortPaths::UserFolder() + "disc.iso";
             std::error_code ec;
@@ -310,8 +274,6 @@ const char* ResolveDiscPath(int argc, char** argv) {
             }
         }
 #endif
-        // The error_code overload: the throwing one would end the program on a
-        // remembered path that is merely unreadable, instead of moving on.
         std::error_code ec;
         if (std::filesystem::exists(saved, ec)) {
             return saved;
@@ -325,10 +287,6 @@ const char* ResolveDiscPath(int argc, char** argv) {
     return sFound.c_str();
 }
 
-// aurora_dvd_open reports failure for three different reasons - the file would
-// not open, the disc parser rejected it, or the data partition was missing -
-// and says which of them nowhere. Splitting them here turns an unexplained
-// exit into a specific, actionable line.
 void ReportDiscOpenFailure(const char* path) {
     PortLog::Write( "metroid_prime_port: failed to open disc image: %s\n", path);
     SDL_ClearError();
@@ -352,8 +310,6 @@ void ReportDiscOpenFailure(const char* path) {
                     header[2], header[3], header[4], header[5], header[6], header[7]);
 }
 
-// Whether the disc was named on the command line or by MP_DISC, as opposed to
-// remembered, found or picked: a wrong one there is the caller's to fix.
 bool ResolveDiscFromArgs(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (argv[i][0] != '-' && argv[i][0] != '\0') {
@@ -363,7 +319,6 @@ bool ResolveDiscFromArgs(int argc, char** argv) {
     return DiscFromEnvironment() != nullptr;
 }
 
-// The disc id's game name and maker as one six-character id.
 std::array<char, 6> DiscId6(const DVDDiskID& id) {
     std::array<char, 6> id6{};
     std::memcpy(id6.data(), id.gameName, 4);
@@ -375,9 +330,6 @@ bool IsSupportedDisc(const DVDDiskID* id) {
     return id != nullptr && IsSupportedId(DiscId6(*id).data(), id->diskNumber, id->gameVersion);
 }
 
-// aurora_dvd_open, then for Metroid Prime Trilogy its Metroid Prime: the MP1
-// directory as the root (the paks the game opens) and rs5mp1_p.dol as the DOL
-// (the embedded font and tables), so the rest reads it like a GameCube disc.
 bool OpenDiscImage(const char* path) {
     if (!aurora_dvd_open(path)) {
         return false;
@@ -390,22 +342,15 @@ bool OpenDiscImage(const char* path) {
     return true;
 }
 
-// A compressed image (RVZ, WIA, GCZ) cut short by an interrupted download or
-// copy still opens, since the header is at the front, and the game only finds
-// out a few frames in, when a read fails (issue #8). Containers store the disc
-// in order, so a cut loses the files that end last first: reading the last
-// byte of those catches it at the disc check. (Reading every file's last byte
-// took 4 s for an LZMA RVZ on a desktop.)
-// Returns the first file that can't be read, or an empty string.
 std::string FindUnreadableDiscFile() {
     constexpr size_t kFilesToCheck = 8;
     const Uint64 start = SDL_GetTicks();
     const s32 count = aurora_dvd_base_entry_count();
-    std::vector<std::pair<int64_t, s32>> ends; // (end offset, entry), the last ones first
+    std::vector<std::pair<int64_t, s32>> ends;
     for (s32 entry = 1; entry < count; ++entry) {
         const int64_t offset = aurora_dvd_base_offset(entry);
         if (offset < 0) {
-            continue; // a directory
+            continue;
         }
         void* file = aurora_dvd_base_open(entry);
         const int64_t size = file != nullptr ? aurora_dvd_base_seek(file, 0, SEEK_END) : -1;
@@ -438,8 +383,6 @@ const char* SupportedDiscText() {
     return kSupportedDisc;
 }
 
-// What the user picked instead, in words: the usual mistakes are another
-// region or a later revision of the same game.
 std::string DescribeDisc(const char* id6, unsigned version) {
     return PortDiscReplace::DescribeDisc(id6, version);
 }
@@ -451,11 +394,6 @@ std::string DescribeUnsupportedDisc(const DVDDiskID* id) {
     return DescribeDisc(DiscId6(*id).data(), id->gameVersion);
 }
 
-// Shows a disc message and asks whether to pick a disc image (true) or close
-// the game. With offerPick false the box only has Close. Skipped when nothing
-// can show it (headless, or the scripted runs that set MP_NO_DISC_DIALOG), as
-// the disc dialog is; the answer is then offerPick, which is what happened
-// before the box had a choice.
 bool AskPickDisc(const char* title, const std::string& message, const char* pickLabel, bool offerPick) {
     if (port::EnvFlag("MP_NO_DISC_DIALOG")) {
         return offerPick;
@@ -467,8 +405,6 @@ bool AskPickDisc(const char* title, const std::string& message, const char* pick
     if (window == nullptr) {
         return offerPick;
     }
-    // Escape (and Back on Android) closes: the box is in the way of nothing else,
-    // so leaving it is leaving the game.
     enum { kClose, kPick };
     const SDL_MessageBoxButtonData buttons[] = {
         {SDL_MESSAGEBOX_BUTTON_RETURNKEY_DEFAULT, kPick, pickLabel},
@@ -490,17 +426,11 @@ bool AskPickDisc(const char* title, const std::string& message, const char* pick
     return offerPick && answer == kPick;
 }
 
-// Says on screen why the disc was refused (without it a refused disc looked
-// like a crash on start) and asks whether to pick another or close the game.
 bool ShowDiscError(const std::string& problem, const std::string& path, bool askNext) {
-    // Short lines: some message boxes do not wrap (SDL's X11 one).
     const std::string message = problem + "\n\n" + path + "\n\n" + SupportedDiscText();
     return AskPickDisc("Metroid Prime: wrong disc image", message, "Pick another disc", askNext);
 }
 
-// Drops a refused disc so the next launch does not open it again. On Android
-// the copy made from a picked file goes too: ResolveDiscPath prefers it over
-// the remembered setting, and it is 1.4 GB of the wrong game.
 void ForgetDisc(const std::string& path) {
     bool forget = false;
     if (const char* remembered = PortDebug::DiscPath(); remembered != nullptr && path == remembered) {
@@ -522,10 +452,6 @@ void ForgetDisc(const std::string& path) {
     }
 }
 
-// A read of the image that fails mid-game (damage the mount check missed)
-// ends the session, and the same image would end every later one. So the
-// failure is noted in a file naming the image, and the next launch refuses
-// that image and asks for another.
 std::string DiscReadFailedMarker() {
     return PortPaths::UserFolder().empty() ? std::string() : PortPaths::UserFolder() + "disc-read-failed";
 }
@@ -544,8 +470,6 @@ void NoteDiscReadFailure() {
     }
 }
 
-// Whether the last session failed to read this image. Clears the note, and
-// has the overlay say why the last session ended whichever image it was.
 bool DiscReadFailedLastTime(const std::string& path) {
     const std::string marker = DiscReadFailedMarker();
     if (marker.empty()) {
@@ -564,26 +488,11 @@ bool DiscReadFailedLastTime(const std::string& path) {
 }
 
 #if defined(__ANDROID__)
-// Android's picker hands back a content:// URI, not a path. Opening one is
-// possible (SDL routes SDL_IOFromFile through ContentResolver) but it depends
-// on a permission grant that the system can revoke at any time - and on some
-// builds the open fails even on the launch that picked the file. Copying the
-// image into app storage once makes the remembered setting a plain file, which
-// is readable with no grant at all and survives anything short of an uninstall.
-//
-// Returns the local copy's path, or an empty string if the copy failed.
 std::string CopyDiscFromContentUri(const std::string& uri) {
-    // Shared with the in-game "Replace disc image" (port_disc_replace.cpp). A
-    // refusal leaves the URI to be checked once mounted, as before.
     std::string target;
     return PortDiscReplace::CopyToUserFolder(uri, &target, nullptr, nullptr, nullptr).empty() ? target : std::string();
 }
 
-// A disc picked after Android destroyed the activity behind the picker: the
-// pick arrives at the next launch, which MetroidPrimeActivity.onActivityResult
-// leaves in pending_disc_uri for us. Without this the next launch asked again,
-// and on a phone that destroys the activity each time the picker covers it the
-// game never started (#203). Remembers the pick like AskForDiscImage does.
 void TakeDiscPickedLastLaunch() {
     const char* dir = SDL_GetAndroidInternalStoragePath();
     if (dir == nullptr) {
@@ -611,13 +520,8 @@ void TakeDiscPickedLastLaunch() {
     PortDebug::SaveSettingsNow();
     PortLog::Write("metroid_prime_port: disc image set to %s\n", chosen.c_str());
 }
-#endif  // __ANDROID__
+#endif
 
-// Asks for the disc image with the platform's file dialog and remembers the
-// choice. SDL delivers the result on another thread, so this pumps events until
-// it arrives; the callback also fires with an empty list if the dialog fails.
-// *cancelled is set when the user closed the dialog without a pick (Back on
-// Android), as against a dialog that failed, timed out or was quit.
 std::string AskForDiscImage(bool* cancelled = nullptr) {
     static std::atomic< bool > answered{false};
     static std::atomic< bool > dismissed{false};
@@ -625,23 +529,14 @@ std::string AskForDiscImage(bool* cancelled = nullptr) {
     if (cancelled != nullptr) {
         *cancelled = false;
     }
-    // Static because the callback cannot capture, but reset on every call: the
-    // stale-disc retry asks a second time, and without this it would return the
-    // first answer at once without showing a dialog. A first call only returns
-    // early (timeout, quit, no window) on the way to exiting, so no callback
-    // from it can still be pending here.
     answered.store(false);
     dismissed.store(false);
     chosen.clear();
-    // Static: SDL reads the filters until the dialog closes, which can be after
-    // a timed-out wait has returned.
     static const SDL_DialogFileFilter filters[] = {
         {"Metroid Prime disc image (iso, gcm, rvz, wbfs, ciso, nkit)", "iso;gcm;rvz;wbfs;ciso;nkit"},
         {"All files", "*"},
     };
     if (port::EnvFlag("MP_NO_DISC_DIALOG")) {
-        // For scripted runs with a window, such as the packaged startup check
-        // on a build runner, where the dialog would sit open until it times out.
         PortLog::Write( "metroid_prime_port: not asking for a disc image (MP_NO_DISC_DIALOG)\n");
         return {};
     }
@@ -650,14 +545,10 @@ std::string AskForDiscImage(bool* cancelled = nullptr) {
     SDL_Window* window = windows != nullptr && windowCount > 0 ? windows[0] : nullptr;
     SDL_free(windows);
     if (window == nullptr) {
-        // Headless, as on a build runner: nothing to show a dialog on, so say
-        // no disc was given rather than waiting for an answer that cannot come.
         PortLog::Write( "metroid_prime_port: no window to ask for a disc image on\n");
         return {};
     }
     PortLog::Write( "metroid_prime_port: no disc image found; asking for one\n");
-    // A titled dialog: an untitled file picker on first launch does not say
-    // what it wants. (Android's picker shows no title.)
     const SDL_PropertiesID props = SDL_CreateProperties();
     SDL_SetPointerProperty(props, SDL_PROP_FILE_DIALOG_FILTERS_POINTER, const_cast<SDL_DialogFileFilter*>(filters));
     SDL_SetNumberProperty(props, SDL_PROP_FILE_DIALOG_NFILTERS_NUMBER, 2);
@@ -668,19 +559,15 @@ std::string AskForDiscImage(bool* cancelled = nullptr) {
         if (files != nullptr && files[0] != nullptr) {
             chosen = files[0];
         }
-        // An empty list is a cancel; a null one is SDL's error.
         dismissed.store(files != nullptr && files[0] == nullptr);
         answered.store(true);
     };
 #if defined(SDL_PLATFORM_IOS)
-    // SDL has no file dialog on iOS.
     PortIos::ShowDiscPicker(window, onAnswer, nullptr);
 #else
     SDL_ShowFileDialogWithProperties(SDL_FILEDIALOG_OPENFILE, onAnswer, nullptr, props);
 #endif
     SDL_DestroyProperties(props);
-    // Wait for the answer, but not forever: a dialog that never calls back
-    // would otherwise hang a scripted or headless run.
     const Uint64 deadline = SDL_GetTicks() + 5 * 60 * 1000;
     while (!answered.load()) {
         SDL_Event event;
@@ -694,17 +581,11 @@ std::string AskForDiscImage(bool* cancelled = nullptr) {
             PortLog::Write( "metroid_prime_port: disc selection timed out\n");
             return {};
         }
-        // Android's picker covers the app and destroys its surface. Nothing
-        // draws a frame here, so drop the swapchain now or it stays attached to
-        // the dead window, which can lose the device (the likely cause of a
-        // crash reported on the first launch, the one that asks for the disc).
         aurora_release_lost_surface();
         SDL_Delay(10);
     }
     if (!chosen.empty()) {
 #if defined(__ANDROID__)
-        // The picker returns a content:// URI. Copy it to a real file so that the
-        // remembered setting needs no grant on the next launch.
         if (std::strncmp(chosen.c_str(), "content://", 10) == 0) {
             const std::string local = CopyDiscFromContentUri(chosen);
             if (!local.empty()) {
@@ -713,8 +594,6 @@ std::string AskForDiscImage(bool* cancelled = nullptr) {
         }
 #endif
         PortDebug::SetDiscPath(chosen.c_str());
-        // Persist immediately: the settings are otherwise only written from the
-        // overlay's draw path, which never runs if the game cannot frame.
         PortDebug::SaveSettingsNow();
         PortLog::Write( "metroid_prime_port: disc image set to %s\n", chosen.c_str());
     } else if (dismissed.load()) {
@@ -726,9 +605,6 @@ std::string AskForDiscImage(bool* cancelled = nullptr) {
     return chosen;
 }
 
-// Asks for the disc image until one is picked or the user chooses to close.
-// A picker closed without a pick used to end the game at once, which on Android
-// (Back in the picker) looked like a crash.
 std::string PickDisc() {
     for (;;) {
         bool cancelled = false;
@@ -748,7 +624,6 @@ std::string PickDisc() {
     }
 }
 
-// Default texture-replacement folder next to the executable.
 const char* DefaultTexturesPath() {
     static const std::string sPath = [] {
 #if defined(__ANDROID__)
@@ -771,20 +646,9 @@ const char* DefaultTexturesPath() {
     return sPath.empty() ? nullptr : sPath.c_str();
 }
 
-// The API to ask Aurora for. It is tried first, with Aurora's own order (D3D12,
-// Vulkan, D3D11 on Windows; Vulkan, OpenGL ES on Linux) as the fallback, so a driver
-// that can't start it still plays.
 AuroraBackend DesiredGraphicsBackend() {
 #if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
-    // The `graphics_backend` setting (F1 > Video > Compatibility, issue #135), read at
-    // window creation, so a change needs a restart. Auto keeps asking for nothing in
-    // particular. MP_GRAPHICS_BACKEND=<one of Choices()' names> overrides the setting
-    // for one run; an unknown value warns and leaves the saved selection in charge.
-    // port_graphics_backend.h owns the mapping and the same resolution the Video page
-    // shows, so a request cannot be described one way and started another.
 #if !defined(_WIN32)
-    // OpenGL ES is not one of that setting's choices on Linux: it keeps its own toggle
-    // for GPUs whose Vulkan driver draws wrong (issue #7), and wins over the choice.
     if (port::EnvFlag("MP_OPENGLES", PortDebug::OpenGles())) {
         return BACKEND_OPENGLES;
     }
@@ -792,7 +656,6 @@ AuroraBackend DesiredGraphicsBackend() {
     const char* const env = PortGraphicsBackend::EnvRequest();
     const PortGraphicsBackend::Request request = PortGraphicsBackend::Resolve(PortDebug::GraphicsBackend(), env);
     if (request.rejected) {
-        // The names this build offers, so the warning can't suggest one it can't start.
         std::string names;
         for (const PortDebug::EGraphicsBackend choice : PortGraphicsBackend::Choices()) {
             names += (names.empty() ? "" : ", ");
@@ -803,12 +666,10 @@ AuroraBackend DesiredGraphicsBackend() {
     }
     return PortGraphicsBackend::ToAurora(request.backend);
 #else
-    // Elsewhere the API is Dawn's to choose: MP_OPENGLES=0/1 overrides the `opengles`
-    // setting for one run (Android's OpenGL ES, issue #7).
     return port::EnvFlag("MP_OPENGLES", PortDebug::OpenGles()) ? BACKEND_OPENGLES : BACKEND_AUTO;
 #endif
 }
-} // namespace
+}
 
 int main(int argc, char** argv) {
     const bool optionsOnly = argc == 2 && std::strcmp(argv[1], "--options") == 0;
@@ -822,16 +683,11 @@ int main(int argc, char** argv) {
         return PortDebug::SettingsSelfTest();
     }
     if (argc == 2 && std::strcmp(argv[1], "--version") == 0) {
-        // PrimedGun: the fork's version first, then upstream's. The port_version test
-        // (CMakeLists.txt) matches "PrimedGun <version> (Metroid Prime native port" in
-        // this line, so an empty PrimedGun version fails it.
-        std::printf("PrimedGun %s (Metroid Prime native port %s), build %s\n", MP_PRIMEDGUN_VERSION,
+        std::printf("Primoid VR 1.0 (PrimedGun %s, native port %s), build %s\n", MP_PRIMEDGUN_VERSION,
                     MP_BUILD_VERSION, MP_BUILD_REVISION);
         return 0;
     }
 #if defined(__ANDROID__)
-    // An app gets no environment of its own, so debug runs pass MP_* variables as
-    // `adb shell setprop debug.mport.env 'K=V K=V'` (and .env2: a value holds 91 bytes).
     for (const char* prop : {"debug.mport.env", "debug.mport.env2"}) {
         char value[PROP_VALUE_MAX] = {};
         __system_property_get(prop, value);
@@ -847,15 +703,9 @@ int main(int argc, char** argv) {
         }
     }
 #else
-    // --import [name [argument]]: run a mod importer (port_importers.h) from
-    // the terminal, without starting the game.
     if (argc >= 2 && std::strcmp(argv[1], "--import") == 0) {
         return PortImporters::RunFromCommandLine(argc, argv);
     }
-    // --import-remastered <image.nsp> [key file]: build the remastered-models
-    // mod from the user's own copy, without starting the game. The disc comes
-    // from MP_DISC or the path the game remembers.
-    // --import-remastered-movies does only the menu movies, into that mod.
     const bool importMovies = argc >= 2 && std::strcmp(argv[1], "--import-remastered-movies") == 0;
     if (importMovies || (argc >= 2 && std::strcmp(argv[1], "--import-remastered") == 0)) {
         if (argc < 3) {
@@ -878,10 +728,6 @@ int main(int argc, char** argv) {
         aurora_dvd_close();
         return result;
     }
-    // --import-dread-samus <image.nsp|xci> [key file]: Samus's bodies from the user's own Metroid
-    // Dread into <mods>/dread-samus (port_dread_samus.h), without starting the game. The disc comes
-    // from MP_DISC or the path the game remembers. With MP_DREAD_ROMFS=<extracted RomFS> the image
-    // argument is ignored (pass "-").
     if (argc >= 2 && std::strcmp(argv[1], "--import-dread-samus") == 0) {
         if (argc < 3) {
             std::fprintf(stderr, "usage: %s %s <image.nsp|xci> [key file]\n", argv[0], argv[1]);
@@ -903,9 +749,6 @@ int main(int argc, char** argv) {
         aurora_dvd_close();
         return result;
     }
-    // --import-echoes-suits <image>: the Varia, Dark and Light Suit bodies from the user's own
-    // Metroid Prime 2: Echoes GameCube disc, or a Metroid Prime Trilogy disc (its MP2 folder), into
-    // <mods>/echoes-suits (port_echoes_suits.h), without starting the game. The Prime disc comes from MP_DISC or the path the game remembers.
     if (argc >= 2 && std::strcmp(argv[1], "--import-echoes-suits") == 0) {
         if (argc != 3) {
             std::fprintf(stderr, "usage: %s %s <Echoes disc image>\n", argv[0], argv[1]);
@@ -927,8 +770,6 @@ int main(int argc, char** argv) {
         aurora_dvd_close();
         return result;
     }
-    // --import-pal-languages <image>: add a PAL disc's languages to a USA game
-    // (port_pal_languages.h), without starting it.
     if (argc >= 2 && std::strcmp(argv[1], "--import-pal-languages") == 0) {
         if (argc != 3) {
             std::fprintf(stderr, "usage: %s %s <PAL disc image>\n", argv[0], argv[1]);
@@ -936,8 +777,6 @@ int main(int argc, char** argv) {
         }
         return PortPalLanguages::RunFromCommandLine(argv[2]);
     }
-    // --import-flaahgra-music <image>: add the full Flaahgra theme from a PAL/JP
-    // GameCube or Trilogy image to the mods folder (port_flaahgra_music.h).
     if (argc >= 2 && std::strcmp(argv[1], "--import-flaahgra-music") == 0) {
         if (argc != 3) {
             std::fprintf(stderr, "usage: %s %s <PAL/JP GameCube or Trilogy image>\n", argv[0], argv[1]);
@@ -946,15 +785,14 @@ int main(int argc, char** argv) {
         return PortFlaahgraMusic::RunFromCommandLine(argv[2]);
     }
 #endif
-    // The file log starts first so it holds everything after it, build id included.
     {
         const bool logFile = port::EnvFlag("MP_LOG_FILE", PortDebug::LogFile());
         if (logFile && !PortLogFile::Start()) {
             PortLog::Write("port: cannot write the log to %s\n", PortLogFile::Path().c_str());
         }
+        PortLog::SetEnabled(logFile || port::EnvFlag("MP_LOG"));
     }
     PortCrash::Install();
-    // PrimedGun: the same versions as --version.
     PortLog::Write("metroid_prime_port: PrimedGun %s (native port %s), build %s\n", MP_PRIMEDGUN_VERSION,
                    MP_BUILD_VERSION, MP_BUILD_REVISION);
     for (const std::string& line : PortPaths::MigrationLog()) {
@@ -962,11 +800,7 @@ int main(int argc, char** argv) {
     }
     PortRandomizer::EnsureLoaded();
     PortAp::EnsureLoaded();
-    // A 16:9 window when widescreen is requested; the game's render mode is
-    // widened to match. Values are the default window size only.
     const bool widescreen = PortDebug::AspectMode() != PortDebug::kAspect_4_3;
-    // MP_DUMP_TEXTURES=1 writes every source texture to
-    // <cachePath>/texture_dumps as DDS, so replacement packs can be authored.
     const bool dumpTextures = port::EnvFlag("MP_DUMP_TEXTURES");
     std::string resourcesPath;
 #if defined(__ANDROID__)
@@ -975,34 +809,16 @@ int main(int argc, char** argv) {
         SDL_free(pref);
     }
 #endif
-    // MP_MEM1_MB raises the MEM1 arena above its 24 MB default, which grows the
-    // CGameAllocator heap, so a very heavy mod model stops running it out of room.
-    // Unset, 0 or anything below the default keeps 24 MB; capped at 1 GB so the
-    // byte count stays in AuroraConfig's u32. It costs host memory, not GPU memory.
-    //
-    // A mod with room geometry draws several times what the game's own rooms do, so
-    // with one installed the arena starts at kRoomGeoMem1MB and a frame's buffers at
-    // kRoomGeoFrameBuffers times their size. MP_FRAME_BUFFERS=<n> sets that scale itself.
     const unsigned long kRoomGeoMem1MB = 256;
 #if defined(__ANDROID__) || defined(SDL_PLATFORM_IOS)
-    // Every scale step costs about 13 MB in each of the six copies of a frame's
-    // buffers; at 12x a tablet's game ran at 1.3 GB and Android killed it for
-    // memory. 6x still holds the heaviest room measured (20 MiB of vertices) 1.5x.
     const unsigned long kRoomGeoFrameBuffers = 6;
 #else
     const unsigned long kRoomGeoFrameBuffers = 12;
 #endif
-    // Install last session's finished import before sizing the arena and frame
-    // buffers from its geometry. No disc or renderer is needed for the move.
     if (PortRemastered::ApplyPendingImport()) {
         PortLog::Write("metroid_prime_port: installed the imported Remastered models\n");
     }
     const bool roomGeometry = PortMods::HasRoomGeometry();
-    // The arena and the frame limits are set aside without room geometry too, so an import
-    // made or turned on later loads without a restart. Neither costs memory until used: the
-    // arena's pages are touched as the heap fills, and the frame buffers start small and grow.
-    // Android takes its device buffers at the full limit up front (aurora, issue #165), so
-    // when no enabled mod has room geometry it holds the limits back until one loads (port_mods).
     const bool reserveRoomGeometry = true;
     uint32_t mem1Size = MEM1_DEFAULT_SIZE;
     {
@@ -1015,18 +831,12 @@ int main(int argc, char** argv) {
                            envMb >= 0 ? "MP_MEM1_MB" : "room geometry reserve");
         }
     }
-    // With room_geo_resident (or MP_ROOM_GEO_RESIDENT=1), a room geometry mod's models stay on
-    // the GPU from when they load, in kResidentMiB set aside for them, and a frame only sends
-    // what is not kept: the frame's buffers need kResidentFrameBuffers times their size, a
-    // margin for anything that falls back to being sent. MP_ROOM_GEO_RESIDENT_MB sets the room.
 #if defined(__ANDROID__)
     const unsigned long kResidentMiB = 128;
 #else
     const unsigned long kResidentMiB = 256;
 #endif
     const unsigned long kResidentFrameBuffers = 2;
-    // Only for a mod that loads now: the region would otherwise keep the frame buffers taken
-    // whole on Android. One turned on later is sent each frame until the next launch.
     const bool enabledRoomGeometry = roomGeometry && PortMods::HasEnabledRoomGeometry();
     bool resident = enabledRoomGeometry && PortDebug::RoomGeoResidentAtStartup();
     resident = enabledRoomGeometry && port::EnvFlag("MP_ROOM_GEO_RESIDENT", resident);
@@ -1041,8 +851,6 @@ int main(int argc, char** argv) {
     if (envFrameBuffers >= 0) {
         frameBufferScale = static_cast<uint32_t>(std::clamp(static_cast<unsigned long>(envFrameBuffers), 1UL, 16UL));
     }
-    // 0 follows frameBufferScale and, in resident mode, grows after an overflow (aurora,
-    // up to 6x); MP_STORAGE_BUFFERS pins it.
     uint32_t frameStorageScale = 0;
     const int envStorageBuffers = port::EnvInt("MP_STORAGE_BUFFERS", -1);
     if (envStorageBuffers >= 0) {
@@ -1054,17 +862,10 @@ int main(int argc, char** argv) {
                        envFrameBuffers >= 0 || envStorageBuffers >= 0 ? "MP_FRAME_BUFFERS/MP_STORAGE_BUFFERS"
                                                                       : "room geometry reserve");
     }
-    // The startup compile of the cached and seeded pipelines costs ~950 MiB of process memory
-    // (issue #162): Android, and any device short on RAM, builds them on first use instead. An 8 GB
-    // tablet held ~900 MiB of driver pipeline state from them and swapped all session.
     bool pipelineLazy = false;
     {
         char why[96] = "";
         pipelineLazy = PortMemoryLog::LowRamDevice(why, sizeof(why));
-        // PrimedGun: not on the Quest. A Vulkan multiview eye pass encoded while its pipelines
-        // are still building (draws skipped) faults the Quest 3's GPU (Adreno 740: "CP opcode
-        // error", VK_ERROR_DEVICE_LOST) in the first immersive frames; built at startup, as
-        // before, they are ready by then. A low-RAM device still builds them on first use.
 #if defined(__ANDROID__) && !defined(MP_ENABLE_OPENXR)
         if (!pipelineLazy) {
             pipelineLazy = true;
@@ -1081,14 +882,6 @@ int main(int argc, char** argv) {
                            reason);
         }
     }
-    // Built pipelines stay until memory runs short (issue #187), areas left long ago included, so
-    // walking back is free. Lazy mode trims on the system's memory warnings (port_memory_log.cpp) and
-    // on a headroom check every 5 s (MemAvailable; Windows: also commit and the GPU budget): under 1024 MiB available it releases what a minute of
-    // frames didn't draw, under 512 MiB all but what the last frames drew (GLOBAL pipelines stay).
-    // An 8 GB phone or tablet runs the game with 2-4 GB available; Android's own low-memory
-    // threshold (logged with each memory warning) is a few hundred MiB, so 1024 trims well before
-    // the system starts killing apps and 512 just above it. Overrides: MP_PIPELINE_TRIM_MIB and
-    // MP_PIPELINE_TRIM_SEVERE_MIB (0 turns a level off), MP_PIPELINE_EVICT (a fixed idle sweep).
     uint32_t pipelineEvictFrames = 0;
     if (pipelineLazy) {
         const int trimMib = port::EnvInt("MP_PIPELINE_TRIM_MIB", 1024);
@@ -1101,10 +894,6 @@ int main(int argc, char** argv) {
                            trimMib, severeMib);
         }
     }
-    // Texture replacements (issue #266: an 8 GB PC with an HD pack ran out entering a room): under
-    // 1024 MiB of headroom (RAM, commit or the GPU budget, whichever is least) Aurora frees idle
-    // replacements and loads new ones smaller, under 512 MiB more of both. Overrides:
-    // MP_TEXTURE_PRESSURE_MIB and MP_TEXTURE_PRESSURE_SEVERE_MIB (0 turns a level off).
     {
         const int textureMib = port::EnvInt("MP_TEXTURE_PRESSURE_MIB", 1024);
         const int textureSevereMib = port::EnvInt("MP_TEXTURE_PRESSURE_SEVERE_MIB", 512);
@@ -1120,19 +909,12 @@ int main(int argc, char** argv) {
         pipelineEvictFrames = static_cast<uint32_t>(std::strtoul(env, nullptr, 10));
         PortLog::Write("port: pipeline eviction %u frames (MP_PIPELINE_EVICT)\n", pipelineEvictFrames);
     }
-    // PBR pipelines are only drawn with a mod's converted materials (issue #162): without an
-    // enabled mod their cached rows are not compiled at startup. MP_PIPELINE_PBR=0|1 overrides.
     const bool pipelineSkipPbr = !port::EnvFlag("MP_PIPELINE_PBR", PortMods::AnyModEnabled());
-    // Settings, mods, save states and the shader caches sit in user/ beside the
-    // executable when that folder can be written to (port_paths.h).
     const std::string& userFolder = PortPaths::UserFolder();
     const char* cacheEnv = port::EnvString("MP_CACHE_PATH");
 #if defined(__ANDROID__)
-    // The shader caches stay in app storage when the data moves to shared
-    // storage: they are disposable, and SQLite is slow on the shared mount.
     const std::string defaultCache = PortPaths::detail::PrivateFolder();
 #elif defined(SDL_PLATFORM_IOS)
-    // Kept out of Documents: the Files app needn't list disposable caches.
     const std::string defaultCache = PortPaths::detail::WithSeparator(PortPaths::detail::PrefFolder());
 #else
     const std::string& defaultCache = userFolder;
@@ -1145,8 +927,6 @@ int main(int argc, char** argv) {
                    PortPaths::IsPortable() ? " (portable)" : "");
 #endif
 #if defined(__ANDROID__)
-    // Device identifiers for GPU-driver triage (issues #7, #8): the log alone
-    // should say which SoC and driver build drew the world.
     {
         std::string deviceInfo;
         for (const char* prop : {"ro.product.manufacturer", "ro.product.model", "ro.product.device",
@@ -1173,13 +953,8 @@ int main(int argc, char** argv) {
 #endif
     PortMemoryLog::LogStartup();
     const std::span<const uint8_t> embeddedSeed = PortEmbedded::Find("initial_pipeline_cache.db");
-    // PortVr: PrimedGun's own seed (tools/primedgun_seed.py), merged after upstream's: the configs
-    // the fork's draws ask for and the headset's eye pipelines. Embedded on desktop; the Quest
-    // activity unpacks it into the resources folder.
     const std::span<const uint8_t> embeddedPrimedGunSeed = PortEmbedded::Find("primedgun_pipeline_cache.db");
 #if !defined(__ANDROID__)
-    // The window icon, for a bare binary that no desktop entry describes.
-    // Android takes its icon from the APK.
     static uint8_t windowIcon[] = {
 #include "port_window_icon.inc"
     };
@@ -1189,8 +964,6 @@ int main(int argc, char** argv) {
         .userPath = userFolder.empty() ? nullptr : userFolder.c_str(),
         .cachePath = cacheFolder.empty() ? nullptr : cacheFolder.c_str(),
         .resourcesPath = resourcesPath.empty() ? nullptr : resourcesPath.c_str(),
-        // Which API to ask Aurora for: aurora tries it first and falls back to its
-        // own order (see DesiredGraphicsBackend).
         .desiredBackend = DesiredGraphicsBackend(),
         .msaa = static_cast<uint32_t>(PortDebug::Msaa()),
         .maxTextureAnisotropy = static_cast<uint16_t>(PortDebug::Anisotropy()),
@@ -1200,12 +973,8 @@ int main(int argc, char** argv) {
         .pauseOnFocusLost = false,
         .allowTextureDumps = dumpTextures,
         .allowCpuAdapter = false,
-        // Let SDL place the window. The default 0,0 is the client area's corner on
-        // Windows, which puts the title bar above the top of the screen.
         .windowPosX = -1,
         .windowPosY = -1,
-        // 720p by default (the F1 overlay's sidebar needs the height); Aurora
-        // shrinks it to fit a smaller desktop.
         .windowWidth = static_cast<uint32_t>(widescreen ? 1280 : 960),
         .windowHeight = 720,
 #if !defined(__ANDROID__)
@@ -1218,45 +987,34 @@ int main(int argc, char** argv) {
         .iconHeight = 0,
 #endif
 #if defined(__ANDROID__)
-        // Android sets its log callback below.
         .logCallback = nullptr,
+        .logLevel = LOG_DEBUG,
 #else
         .logCallback = StderrLogCallback,
+        .logLevel = PortLog::Enabled() ? LOG_DEBUG : LOG_FATAL,
 #endif
-        .logLevel = LOG_DEBUG,
         .imGuiInitCallback = nullptr,
         .mem1Size = mem1Size,
         .mem2Size = ARAM_DEFAULT_SIZE,
         .frameBufferScale = frameBufferScale,
         .frameStorageScale = frameStorageScale,
         .residentGeometryMiB = residentMiB,
-        // An embedded seed wins over a stale initial_pipeline_cache.db beside the executable.
         .pipelineCacheSeedData = embeddedSeed.data(),
         .pipelineCacheSeedSize = embeddedSeed.size(),
-        // MP_PIPELINE_SEED=0: start from an empty cache (tools/pipeline_seed.py tour records with it).
         .pipelineCacheNoSeed = !port::EnvFlag("MP_PIPELINE_SEED", true),
         .pipelineCacheExtraSeedData = embeddedPrimedGunSeed.data(),
         .pipelineCacheExtraSeedSize = embeddedPrimedGunSeed.size(),
         .pipelineCacheExtraSeedName = "primedgun_pipeline_cache.db",
-        // Set below once OpenXR says whether the headset will run.
         .pipelineCacheExtraSeedStereo = false,
-        // Low-RAM Android builds pipelines on first use (issue #162); MP_PIPELINE_LAZY=0|1 overrides.
         .pipelineCacheLazy = pipelineLazy,
-        // Idle pipelines are released after ~2 min at 60 fps when pipelines are built on first use;
-        // MP_PIPELINE_EVICT=0|<frames> overrides (issue #162).
         .pipelineEvictFrames = pipelineEvictFrames,
         .pipelineCacheSkipPbr = pipelineSkipPbr,
         .pipelineCacheSkipPbrReason = "no mod enabled",
-        // Set below when a custom Vulkan driver (port_gpu_driver.h) is loaded.
         .vulkanLibraryDir = nullptr,
-        // Set below from the Driver workarounds settings.
         .dawnEnableToggles = nullptr,
         .dawnDisableToggles = nullptr,
-        // Explicit MP_FRAME_BUFFERS / MP_STORAGE_BUFFERS keep the staging buffers at full size.
         .frameBuffersPinned = envFrameBuffers >= 0 || envStorageBuffers >= 0,
         .frameBuffersDeferred = !enabledRoomGeometry,
-        // Aurora's Null backend draws nothing: the game would play its sound behind
-        // a black window (issue #33). Scripted runs, which can't answer a box, keep it.
         .noGraphicsMessage = port::EnvFlag("MP_NO_DISC_DIALOG")
                                  ? nullptr
                                  : "No graphics device could be started, so the game can't show a picture.\n\n"
@@ -1266,47 +1024,19 @@ int main(int argc, char** argv) {
     };
 
 #if defined(_WIN32)
-    // SDL's Windows joystick thread held the joystick lock while the game
-    // thread sat in SDL_GetGamepadPlayerIndex (PADRead) during an elevator's
-    // world load, and the game froze for good with a GameCube adapter and a
-    // headset's controllers attached. Polling the joysticks from the game
-    // thread's event pump instead never contends with it.
     SDL_SetHint(SDL_HINT_JOYSTICK_THREAD, "0");
 #endif
 
 #if defined(__ANDROID__)
-    // SDL3 drops touch-derived mouse events by default, and ImGui's SDL3
-    // backend only understands mouse events. The touch overlay in Java claims
-    // gameplay touches, so whatever reaches SDL here is meant for ImGui.
     SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "1");
     config.logCallback = AndroidLogCallback;
 #endif
-    // SDL3 reaches for its Wayland backend whenever a Wayland display is
-    // reachable, and does so even without WAYLAND_DISPLAY — it falls back to the
-    // default socket in XDG_RUNTIME_DIR. Under GNOME that backend never returns
-    // from SDL_ShowWindow: it dispatches pending events, libdecor's client-side
-    // decoration configure re-enters GTK layout from inside that dispatch, and the
-    // process spins at 100% before the first frame is ever presented. Nothing in
-    // the port can fix that, so whenever an X display is available ask for the X11
-    // backend instead. SDL_VIDEODRIVER still wins, which is also how anyone who
-    // wants Wayland opts back in. macOS has neither backend (its SDL build has
-    // no x11 driver, and XQuartz sets DISPLAY), so it is left to SDL's default.
-    //
-    // Launched by Steam, X11 matters for a second reason: Steam Input picks the
-    // active controller layout from the focused window, and it only tracks X11
-    // windows. A Wayland window is never seen taking focus, so Steam keeps its
-    // Desktop layout and the game's own layout (back buttons, gyro) never applies.
-    // Distributions that set SDL_VIDEODRIVER=wayland,x11 system-wide (Garuda's
-    // /etc/environment does) would otherwise land there, so under Steam a list
-    // that allows x11 is narrowed to x11. A list without x11
-    // (SDL_VIDEODRIVER=wayland) is still honoured.
 #if !defined(_WIN32) && !defined(__ANDROID__) && !defined(__APPLE__)
     {
         const char* requested = SDL_GetHint(SDL_HINT_VIDEO_DRIVER);
         const char* x11 = std::getenv("DISPLAY");
         const auto present = [](const char* v) { return v != nullptr && v[0] != '\0'; };
         const bool unnamed = !present(requested);
-        // SDL matches driver names case-insensitively, so X11 counts too.
         const auto named = [](std::string_view name, std::string_view driver) {
             return name.size() == driver.size() && SDL_strncasecmp(name.data(), driver.data(), driver.size()) == 0;
         };
@@ -1322,14 +1052,11 @@ int main(int argc, char** argv) {
             }
             return false;
         };
-        // An offscreen or dummy run has no window for Steam Input to focus, so it is left alone.
         const bool windowless = !unnamed && (named(requested, "offscreen") || named(requested, "dummy"));
         const bool underSteam =
             !windowless && (present(std::getenv("SteamAppId")) || present(std::getenv("SteamGameId")));
         if (!unnamed && underSteam && present(x11) && !named(requested, "x11") && listsX11(requested)) {
-            // Copied first: setting the hint may free the string `requested` points at.
             const std::string was = requested;
-            // The environment variable outranks a normal-priority hint, hence OVERRIDE.
             SDL_SetHintWithPriority(SDL_HINT_VIDEO_DRIVER, "x11", SDL_HINT_OVERRIDE);
             PortLog::Write("port: launched by Steam, so using SDL's x11 video driver instead of "
                            "SDL_VIDEODRIVER=%s; Steam Input only applies the game's controller layout "
@@ -1347,9 +1074,6 @@ int main(int argc, char** argv) {
                          "override.\n",
                          x11);
         } else if (unnamed) {
-            // Nothing to fall back to: SDL will use Wayland, and on GNOME that is
-            // the hang above. Say so before the silence, since there is no way to
-            // tell from inside the hang.
             std::fputs("port: no DISPLAY set, so SDL will use its wayland backend, which hangs on "
                        "window creation under GNOME (libdecor). Run under an X display, or set "
                        "SDL_VIDEODRIVER yourself.\n",
@@ -1357,33 +1081,20 @@ int main(int argc, char** argv) {
         }
     }
 #endif
-    // PortVr: the OpenXR instance and the adapter it wants come before Aurora
-    // picks a device, so the eyes are copied on the compositor's own GPU.
     PortVr::ApplyVrEnvironmentOverrides();
     PortVr::PushVrSettingsToAurora();
     const PortVr::OpenXRStartupResult vrStartup = optionsOnly
         ? PortVr::OpenXRStartupResult::Disabled : PortVr::OpenXRPrepareAurora(config);
-    // A flat start compiles no eye pipelines from PrimedGun's seed. MP_PIPELINE_SEED_EYES=1 takes
-    // them anyway, to check on a desktop that every row of a new seed compiles.
     config.pipelineCacheExtraSeedStereo =
         vrStartup == PortVr::OpenXRStartupResult::Prepared || port::EnvFlag("MP_PIPELINE_SEED_EYES", false);
     if (vrStartup == PortVr::OpenXRStartupResult::Unavailable) {
         PortLog::Write("port: OpenXR unavailable: %s\n", PortVr::OpenXRLastError().c_str());
-        // PortVr: a Quest has no desktop to fall back to.
         if (PortVr::GetVrSettings().required || PortVr::OpenXRHeadsetIsOnlyDisplay()) {
             PortVr::OpenXRRequestAppQuit("The headset could not start: " + PortVr::OpenXRLastError());
-            // PortVr: every early exit from here on ends OpenXR itself. Left to the static
-            // OpenXRIntegration's destructor, xrDestroyInstance runs after the statically
-            // linked loader's own statics are gone and crashes in its logger (a crash dump
-            // at exit when the game closed without a disc).
             PortVr::OpenXRShutdownBeforeAurora();
             return 1;
         }
     }
-    // A driver can crash outright while Dawn starts on OpenGL ES or OpenGL (Mesa does),
-    // and the setting would then crash every launch with no way back to the F1 menu. The
-    // marker outlives such a crash, so the next start turns the setting off and uses the
-    // automatic choice. Both markers share this: same folder, same lifecycle.
     const std::filesystem::path markerDir = std::filesystem::path(userFolder.empty() ? "." : userFolder);
     const std::filesystem::path glesMarker = markerDir / "opengles_starting";
     const std::filesystem::path glMarker = markerDir / "opengl_starting";
@@ -1405,9 +1116,6 @@ int main(int argc, char** argv) {
             std::ofstream(marker) << "1\n";
         }
     }
-    // A custom Vulkan driver (Turnip) can crash while it starts, just like GL above; the
-    // same kind of marker sends the next start back to the system driver.
-    // MP_GPU_DRIVER=<id> (empty = system) overrides the setting for one run.
     const std::filesystem::path driverMarker =
         std::filesystem::path(userFolder.empty() ? "." : userFolder) / "gpu_driver_starting";
     static std::string vulkanLibraryDir;
@@ -1415,14 +1123,6 @@ int main(int argc, char** argv) {
     {
         const std::string driver = envDriver != nullptr ? envDriver : PortDebug::GpuDriver();
         std::error_code ec;
-        // PortVr: with the headset, the OpenXR runtime creates Dawn's Vulkan instance and
-        // device (openxr_vulkan_direct.cpp) and gives it eye swapchain images shared with
-        // its compositor, which has only been tried on the system driver; a saved driver
-        // setting is left for a flat start. No OpenXR build has custom drivers, though:
-        // CMakeLists.txt defines MP_CUSTOM_GPU_DRIVERS only for upstream's arm64 phone
-        // build, so in PrimedGun's PC and Quest builds PortGpuDriver::Supported() is false
-        // and neither the setting nor MP_GPU_DRIVER loads a driver. This guard (which
-        // MP_GPU_DRIVER skips) only matters to a build that would have both.
         const bool headsetKeepsSystemDriver =
             vrStartup == PortVr::OpenXRStartupResult::Prepared && envDriver == nullptr;
         if (!driver.empty() && headsetKeepsSystemDriver && PortGpuDriver::Supported()) {
@@ -1444,7 +1144,6 @@ int main(int argc, char** argv) {
                 config.vulkanLibraryDir = vulkanLibraryDir.empty() ? nullptr : vulkanLibraryDir.c_str();
             }
         } else {
-            // Left by a crash before the user switched back to System: don't hold it against the next driver.
             std::filesystem::remove(driverMarker, ec);
         }
     }
@@ -1454,20 +1153,16 @@ int main(int argc, char** argv) {
     PortDebug::BeginDriverWorkarounds(userFolder, dawnEnableToggles, dawnDisableToggles);
     config.dawnEnableToggles = dawnEnableToggles.c_str();
     config.dawnDisableToggles = dawnDisableToggles.c_str();
-    // Before aurora_initialize loads the pipeline cache: its rows take the running per-pixel
-    // lighting, so the seed's lit pipelines build at boot instead of on each room's first draw.
     aurora_set_per_pixel_lighting(PortDebug::PerPixelLighting());
     const AuroraInfo auroraInfo = aurora_initialize(argc, argv, &config);
-    // The settings file, JSON and the logs read and write numbers with the C
-    // library, in the "C" format. A toolkit loaded with the window (a GTK
-    // decoration plugin, an input method) may call setlocale(LC_ALL, ""), which
-    // under a comma-decimal locale would make "1.5" read as 1 and print as "1,5".
+    if (auroraInfo.window != nullptr) {
+        SDL_SetWindowTitle(auroraInfo.window, "Primoid VR");
+    }
     std::setlocale(LC_NUMERIC, "C");
     if (config.desiredBackend == BACKEND_OPENGLES || config.desiredBackend == BACKEND_OPENGL) {
         std::error_code ec;
         std::filesystem::remove(config.desiredBackend == BACKEND_OPENGLES ? glesMarker : glMarker, ec);
     }
-    // Aurora went back to the system driver when Vulkan failed with the custom one.
     if (aurora_vulkan_library_failed() && !PortGpuDriver::Active().empty()) {
         PortLog::Write("port: Vulkan failed with GPU driver %s; using the system driver\n",
                        PortGpuDriver::Active().c_str());
@@ -1476,12 +1171,10 @@ int main(int argc, char** argv) {
         }
         PortGpuDriver::SetLoadError("Vulkan failed to start with it; switched back to the system driver");
     }
-    // The driver started: only a crash before this point reverts it.
     {
         std::error_code ec;
         std::filesystem::remove(driverMarker, ec);
     }
-    // From what the device gave, which can be less than was asked for.
     if (aurora_get_frame_storage_scale() != (frameStorageScale != 0 ? frameStorageScale : frameBufferScale)) {
         PortLog::Write("port: frame storage at %ux, all this device allows\n", aurora_get_frame_storage_scale());
     }
@@ -1493,30 +1186,19 @@ int main(int argc, char** argv) {
         const uint32_t got = aurora_get_resident_geometry_mib();
         PortRoomGeo::SetResident(got != 0);
         PortLog::Write("port: room geometry kept on the GPU in %u MiB\n", got);
+        if (got != 0 && PortVr::GetVrSettings().deindex_vertices) {
+            PortVr::PushVrSettingsToAurora();
+            PortLog::Write("port: indexed vertices stay on the GPU while room geometry is kept there "
+                           "(deindex_vertices is set but would send it every frame)\n");
+        }
     }
-    // Apply the persisted render scale. Vsync is applied on the first drawn
-    // frame (once the swapchain surface exists) so it uses real capabilities.
     VISetFrameBufferScale(PortDebug::RenderScale());
-    // Fit the internal EFB to the game's render-mode aspect rather than the
-    // window aspect, so fixed 4:3/16:9 modes are never stretched when the window
-    // shape differs; the present letterboxes instead.
     AuroraSetViewportPolicy(AURORA_VIEWPORT_FIT);
 
-    // Optional HD texture replacements, in Aurora's naming convention
-    // (tex1_<w>x<h>_<texhash>[_<tluthash>]_<format>.dds/.png); a per-device
-    // subfolder is selected from the connected controller. Aurora also accepts
-    // Dolphin format names such as CMPR and RGBA8.
-    // MP_TEXTURES wins. Otherwise a build that carries the prompt icons
-    // (MP_EMBED_RESOURCES) passes no folder, so PortPrompts uses the copy inside the
-    // executable and a stale `textures` folder left in an old install is ignored;
-    // any other build reads the folder next to the executable.
     const char* textures = port::EnvString("MP_TEXTURES");
     if (textures == nullptr || textures[0] == '\0') {
         textures = PortEmbedded::Under("textures/").empty() ? DefaultTexturesPath() : nullptr;
     }
-    // The user's own pack, over the built-in folder. Kept in the user folder, under
-    // a name updates never replace (the built-in folder is read-only in an AppImage or
-    // Flatpak, and re-copied on every Android launch).
     std::string userTextures;
     if (const char* env = port::EnvString("MP_USER_TEXTURES"); env != nullptr && env[0] != '\0') {
         userTextures = env;
@@ -1524,10 +1206,8 @@ int main(int argc, char** argv) {
         userTextures = PortPaths::UserFolder() + "user_textures";
     }
     PortTextures::Initialize(textures, userTextures.c_str());
-    // Binding-aware prompt icons, served from <textures>/bindings.
     PortPrompts::Initialize(textures);
 
-    // Standalone desktop F1 settings: no disc, game state, or headset session.
     if (optionsOnly) {
         SDL_SetWindowTitle(auroraInfo.window, "PrimedGun Port Options");
         SDL_ShowWindow(auroraInfo.window);
@@ -1555,11 +1235,8 @@ int main(int argc, char** argv) {
         return 0;
     }
 
-    // Disc image: an explicit argument or MP_DISC, else the path saved on a
-    // previous launch, else a copy beside the executable, else ask for one.
     PortDebug::LoadDiscPath();
 #if defined(__ANDROID__)
-    // Remembered as the disc path, so the lookup below finds it.
     TakeDiscPickedLastLaunch();
 #endif
     std::string discImage;
@@ -1579,11 +1256,6 @@ int main(int argc, char** argv) {
     }
     const char* discPath = discImage.c_str();
 
-    // A disc that will not open, or is not the one game this runs, is said on
-    // screen and forgotten, then asked for again. Exiting instead left the
-    // remembered path in place, so every later launch opened the same wrong
-    // image and closed without a word (on Android, with no terminal, the app
-    // just opened and shut).
     const bool discFromArgs = ResolveDiscFromArgs(argc, argv);
     for (;;) {
         std::string problem;
@@ -1632,19 +1304,12 @@ int main(int argc, char** argv) {
     const PortDisc::Version discVersion = PortDisc::Current();
     PortLog::Write("metroid_prime_port: disc is %s%s\n", PortDisc::Name(discVersion),
                    PortDisc::HasPalData(discVersion) ? " (experimental support)" : "");
-    // Saves are the disc's region's (a PAL save's worlds are laid out
-    // differently): its game code and Dolphin's card for that region. Trilogy's
-    // are PAL-sized but its own, so neither disc loads the other's.
     PortGci::SetGameCode(discVersion == PortDisc::Version::Trilogy      ? "R3ME"
                          : discVersion == PortDisc::Version::TrilogyPal ? "R3MP"
                          : discVersion == PortDisc::Version::Pal        ? "GM8P"
                                                                         : "GM8E");
     s_mountedDisc = discImage;
     aurora_dvd_set_read_error_callback(NoteDiscReadFailure);
-    // PortVr: a memory card the Quest launcher handed over goes into the card
-    // before the game mounts it, in the folder DolphinCMemoryCardSys picks. The
-    // game code set above makes CardRegion() the disc's region, so a PAL disc's
-    // saves go to EUR/Card A, the card its game mounts.
     {
 #if defined(__ANDROID__)
         const std::string cardBase = PortPaths::UserFolder();
@@ -1662,8 +1327,6 @@ int main(int argc, char** argv) {
     PortRemastered::RemoveLegacyImport();
     PortStorageReport::StartLogging();
     PortMods::Initialize();
-    // Video-relevant settings in one line, so GPU-driver triage (issues #7,
-    // #8) needs nothing but the log.
     {
         bool remastered = false;
         const PortMods::Status& status = PortMods::CurrentStatus();
@@ -1686,8 +1349,6 @@ int main(int argc, char** argv) {
         if (PortDebug::RenderScale() > 0.f) {
             std::snprintf(scale, sizeof(scale), "%.2fx", static_cast<double>(PortDebug::RenderScale()));
         }
-        // The stored setting, and when Aurora presents without it anyway (debug_ui.cpp
-        // EffectiveVsync): under MP_TURBO, and (PortVr:) while the headset runs.
         const char* vsync = !PortDebug::VsyncEnabled() ? "off"
                             : PortDebug::Turbo()       ? "on (off under MP_TURBO)"
                             : vrStartup == PortVr::OpenXRStartupResult::Prepared ? "on (off while the headset runs)"
@@ -1702,18 +1363,10 @@ int main(int argc, char** argv) {
                        remastered ? "on" : "off");
         PortDebug::LogSettings();
     }
-    // The index that gives solid actors their disc model's collision box reads
-    // the base disc, so it belongs to the disc's lifecycle rather than to a
-    // mods reload: drop anything an earlier disc left open.
     PortActorCollisionBounds::Reset();
 
-    // Prime the window/event state so the game's first aurora_begin_frame can
-    // succeed (the game submits GX during early init, before its main loop).
     aurora_update();
 
-    // PortVr: the session, the eye swapchains and the pacing thread, while
-    // Aurora's frame worker is still idle. A failure falls back to the desktop
-    // unless the settings require the headset.
     if (vrStartup == PortVr::OpenXRStartupResult::Prepared) {
         if (PortVr::OpenXRStartAfterAurora(auroraInfo.backend)) {
             PortLog::Write("port: OpenXR session started\n");
@@ -1735,15 +1388,10 @@ int main(int argc, char** argv) {
     } catch (const std::exception& error) {
         PortLog::Write( "metroid_prime_port: %s\n", error.what());
     }
-    // Port: Android never runs exit handlers (SDL_main returns into Java and the
-    // process is later killed), so the atexit save would not happen there.
     PortDebug::SaveSettingsNow();
 
-    // PortVr: stop publishing stereo work and destroy the session before
-    // Aurora's device goes.
     PortVr::OpenXRShutdownBeforeAurora();
     AIPortShutdown();
-    // An import still running reads the disc.
     PortRemastered::StopImport();
     PortDiscVerify::Shutdown();
     PortDiscReplace::Shutdown();

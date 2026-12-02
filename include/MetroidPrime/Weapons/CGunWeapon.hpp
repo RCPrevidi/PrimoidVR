@@ -36,20 +36,15 @@ struct SWeaponInfo;
 
 #ifdef TARGET_PC
 namespace NPortChargeFxDetail {
-// Retail effects take the locator's translation only. A converted effect's vectors are already in
-// the port's space (the importer turns Remastered's X left, Y up, Z forward particle space into it,
-// CVEPortBasis), so it takes the full sampled locator: the Power charge disc's EMTR, Remastered
-// (0,0,.15) and port (0,.15,0), lands .30 forward at scale 2, as on native's LBEAM.
 template < typename Generator >
 void SetLocalLocator(Generator& generator, const CTransform4f& locator) {
   if (!generator.PortIsRemastered()) {
     generator.SetGlobalTranslation(locator.GetTranslation());
   } else {
-    // The sampled locator itself, no copy.
     generator.SetGlobalOrientAndTrans(locator);
   }
 }
-} // namespace NPortChargeFxDetail
+}
 #endif
 
 enum EFrozenFxType {
@@ -97,7 +92,6 @@ public:
     kSFT_CancelCharge,
   };
 
-  // Virtual Methods
   virtual void Reset(CStateManager& mgr);
   virtual void PlayAnim(const NWeaponTypes::EGunAnimType type, bool loop);
   virtual void PreRenderGunFx(const CStateManager& mgr, const CTransform4f& xf) {}
@@ -109,23 +103,16 @@ public:
                     CStateManager& mgr, const TUniqueId homingTarget, const float chargeFactor1,
                     const float chargeFactor2);
 #ifdef TARGET_PC
-  // Port (stack_beams): only the projectile(s) a Fire would spawn, no animation, shake,
-  // charge state or sound. Skips when this beam's shot data is not loaded.
   virtual void PortFireStackedProjectile(const bool underwater, const float dt,
                                          const CPlayerState::EChargeStage chargeState,
                                          const CTransform4f& xf, CStateManager& mgr,
                                          const TUniqueId homingTarget, const float chargeFactor1,
                                          const float chargeFactor2);
-  // Locks this beam's projectile descriptions independently of Load/Unload (idempotent).
   void PortLockStackTokens();
   void PortUnlockStackTokens();
   bool PortStackTokensLocked() const { return mPortStackWeapons.size() != 0; }
-  // True when the Muzzle PART is Remastered: normal shots then start mPortMuzzleFlash
-  // (CGunWeaponMP1::Fire 0xca2d3c / StartMuzzleFlash 0xca31c4) and muzzle generator 0
-  // is neither updated nor drawn.
   bool PortRemasteredMuzzle() const;
   void PortStartMuzzleFlash();
-  // CGunWeaponMP1::UpdateMuzzleFlash 0xca1e74.
   void PortUpdateMuzzleFlash(float dt, const CVector3f& scale, const CTransform4f& xf);
 #endif
   virtual void EnableFx(const bool enable) {}
@@ -170,11 +157,43 @@ public:
   void PortDrawHologramTransition(const CStateManager& mgr, const CTransform4f& xf,
                                   const CVector3f& normal, const CVector3f& point,
                                   const CModelFlags& flags, const CActorLights* lights) const;
-  // Performance mode's gun-first pass: the solid gun and suit arm, opaque, for their depth.
   void PortDrawDepth(const bool drawSuitArm, const CStateManager& mgr,
                      const CTransform4f& xf) const;
   CTransform4f PortDreadCannonXf(const CTransform4f& xf) const;
+  CTransform4f PortDreadCannonDrawXf(const CTransform4f& xf) const;
+  CTransform4f PortDreadCannonMeshXf(const CTransform4f& xf) const;
+  static void PortSetCannonAlign(const CTransform4f& align);
+  unsigned PortLoadState() const;
+  CAABox PortDrawnCannonBounds() const;
   CVector3f PortDreadMuzzleShift() const;
+  bool PortDreadCannonFrame(const CTransform4f& xf, CTransform4f& out) const;
+  static void PortSetBodyCut(bool on, const CVector3f& normal, float d);
+  static void PortSetBodyCannonHidden(bool hidden);
+  void PortSetTwoHandFactor(float factor) { mPortTwoHandFactor = factor; }
+  float PortTwoHandFactor() const { return mPortTwoHandFactor; }
+  void PortSpawnChargedShot(const CTransform4f& xf, CStateManager& mgr, TUniqueId target,
+                            float chargeFactor, bool underwater, float dt) {
+    SpawnProjectile(x144_weapons[CPlayerState::kCS_Charged], underwater, dt,
+                    CPlayerState::kCS_Charged, xf, mgr, target, chargeFactor, chargeFactor);
+  }
+  void PortSpawnChargedShotScaled(const CTransform4f& xf, CStateManager& mgr, TUniqueId target,
+                                  float chargeFactor, bool underwater, float dt, float size,
+                                  float damage) {
+    mPortShotOverride = true;
+    mPortShotSize = size;
+    mPortShotDamage = damage;
+    PortSpawnChargedShot(xf, mgr, target, chargeFactor, underwater, dt);
+    mPortShotOverride = false;
+  }
+  void PortSpawnMaceShot(const CTransform4f& xf, CStateManager& mgr, TUniqueId target,
+                         float chargeFactor, bool underwater, float dt, float size, float damage,
+                         float knockback) {
+    mPortShotMelee = true;
+    mPortShotKnock = knockback;
+    PortSpawnChargedShotScaled(xf, mgr, target, chargeFactor, underwater, dt, size, damage);
+    mPortShotMelee = false;
+    mPortShotKnock = 0.f;
+  }
 #endif
   void ReturnToDefault(CStateManager& mgr);
   bool ComboFireOver() const;
@@ -192,7 +211,6 @@ public:
   static const char* GetMuzzleLocator() { return skMuzzleLocator; }
 
 protected:
-  // x0 is vtable
   CVector3f x4_scale;
   rstl::optional_object< CModelData > x10_solidModelData;
   rstl::optional_object< CModelData > x60_holoModelData;
@@ -219,13 +237,11 @@ protected:
   EFrozenFxType x204_frozenEffect;
   uint x208_muzzleEffectIdx;
   uint x20c_shaderIdx;
-  // 0x1: load request, 0x2: muzzle fx, 0x4: projectile data, 0x8: anims, 0x10: everything else
   int x210_loadFlags;
   CAssetId x214_ancsId;
   bool x218_24 : 1;
   bool x218_25_enableCharge : 1;
   bool x218_26_loaded : 1;
-  // Initialize in selected beam's pose, rather than power beam's pose
   bool x218_27_subtypeBasePose : 1;
   bool x218_28_suitArmLocked : 1;
   bool x218_29_drawHologram : 1;
@@ -258,27 +274,32 @@ protected:
 
   static void PointGenerator(void*, const CVector3f*, const CVector3f*, int);
 
-  // The projectile part of Fire, for the shot's `weapon` description.
   void SpawnProjectile(const TToken< CWeaponDescription >& weapon, bool underwater, float dt,
                        CPlayerState::EChargeStage chargeState, const CTransform4f& xf,
                        CStateManager& mgr, TUniqueId homingTarget, float chargeFactor1,
                        float chargeFactor2);
 #ifdef TARGET_PC
-  // The stacked copy of x144_weapons[chargeState], null unless locked and loaded.
   const TToken< CWeaponDescription >* PortStackedWeapon(int chargeState);
 
-  // Locked copies of x144_weapons; empty while stacking is off.
   rstl::reserved_vector< TCachedToken< CWeaponDescription >, 2 > mPortStackWeapons;
 
-  // Remastered's normal-shot muzzle module (CGunWeaponMP1 +0x588, from the Muzzle PART),
-  // used in place of muzzle generator 0 when that PART is Remastered.
   CPortEffectSet mPortMuzzleFlash;
 
-  // xb0_suitArmModelData holds the Dread cannon (port_dread_samus_mod.h): it is drawn in place
-  // of the gun model, which it carries along with the arm.
   bool mPortDreadCannon = false;
+  float mPortTwoHandFactor = 1.f;
+  bool mPortShotOverride = false;
+  float mPortShotRumble = 0.f;
+  bool mPortShotMelee = false;
+  float mPortShotKnock = 0.f;
+
+public:
+  void PortSetShotRumble(float gain) { mPortShotRumble = gain; }
+
+protected:
+  float mPortShotSize = 1.f;
+  float mPortShotDamage = 1.f;
 #endif
 };
 CHECK_SIZEOF(CGunWeapon, 0x21c)
 
-#endif // _CGUNWEAPON
+#endif

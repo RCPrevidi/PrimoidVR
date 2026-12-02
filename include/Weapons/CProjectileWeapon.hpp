@@ -66,11 +66,10 @@ public:
   const CElementGen* GetAttachedPS1() const { return xfc_APSMGen; }
   double GameTime() const { return xd0_curTime; }
 #ifdef TARGET_PC
-  // True when any of the projectile's particle systems came from the Remastered mod.
   bool PortIsRemastered() const;
-  // The beam whose picked colour (port_beam_colours.h) tints the shot, model and particles.
   void PortSetBeamTint(int beam);
   int PortBeamTint() const { return mPortBeamTint; }
+  bool PortReflect(const CVector3f& normal);
 #endif
 
   rstl::optional_object< CAABox > GetBounds() const;
@@ -125,4 +124,4 @@ private:
 CHECK_SIZEOF(CProjectileWeapon,
              (VERSION >= VERSION_GM8P_00 && VERSION != VERSION_GM8E_02 ? 0x140 : 0x128))
 
-#endif // _CPROJECTILEWEAPON_HPP
+#endif

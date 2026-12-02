@@ -36,12 +36,8 @@ namespace {
 
 constexpr float kPi = 3.14159265358979f;
 constexpr float kDegreesToRadians = kPi / 180.0f;
-// PrimedGun: the cannon pose keeps 24 % of the previous tick, and snaps when
-// the controller jumped more than two units (a tracking glitch or a recenter).
 constexpr float kCannonSmoothKeep = 0.24f;
 constexpr float kCannonSnapDistance = 2.0f;
-// PrimedGun BASE_MODEL_FORWARD_BACK_OFFSET: the model sits this far back along
-// the aim, in metres, before the user's model offset.
 constexpr float kModelForwardBackOffset = -0.080f;
 
 struct CannonState {
@@ -66,9 +62,6 @@ bool ImmersiveNow() noexcept {
     return PrimeVRPolicyGetSnapshot().presentation == VRPresentationMode::Immersive;
 }
 
-// OpenXR (x right, y up, -z forward) to Prime (x right, y forward, z up): a
-// vector (x, y, z) becomes (x, -z, y). The map is a proper rotation, so a
-// rotation quaternion's vector part converts the same way.
 CVector3f PrimeFromXr(const std::array<float, 3>& v) noexcept { return CVector3f(v[0], -v[2], v[1]); }
 
 CQuaternion PrimeFromXr(const std::array<float, 4>& q) noexcept { return CQuaternion(q[3], q[0], -q[2], q[1]); }
@@ -79,7 +72,6 @@ CQuaternion AxisQuaternion(float x, float y, float z, float radians) noexcept {
     return CQuaternion(std::cos(half), x * s, y * s, z * s);
 }
 
-// The camera's yaw about world up as a rotation: the body facing.
 CQuaternion BodyYaw(const CTransform4f& cameraXf) noexcept {
     CVector3f forward = cameraXf.GetForward();
     forward[kDZ] = 0.f;
@@ -87,7 +79,6 @@ CQuaternion BodyYaw(const CTransform4f& cameraXf) noexcept {
         return CQuaternion::NoRotation();
     }
     forward.Normalize();
-    // Prime's forward is (-sin yaw, cos yaw, 0) for a yaw about +z.
     return AxisQuaternion(0.f, 0.f, 1.f, std::atan2(-forward.GetX(), forward.GetY()));
 }
 
@@ -120,13 +111,13 @@ CQuaternion Nlerp(const CQuaternion& from, CQuaternion to, float t) noexcept {
         .BuildNormalized();
 }
 
-} // namespace
+}
 
 bool VrImmersive() noexcept { return ImmersiveNow(); }
 
 namespace {
-bool s_visorDraw = false; // game thread, between VrBeginVisorDraw and VrEndVisorDraw
-} // namespace
+bool s_visorDraw = false;
+}
 
 void VrBeginVisorDraw() noexcept {
     if (s_visorDraw || !ImmersiveNow()) {
@@ -151,7 +142,6 @@ bool VrEyeTangents(float& tanHalfWidth, float& tanHalfHeight) noexcept {
     if (!ImmersiveNow() || !OpenXRLatestFrameRequest(request)) {
         return false;
     }
-    // eye_fov: left, right, up, down angles; kept short of 90 degrees.
     const auto tangent = [](float angle) {
         const float maxAngle = 85.f * kDegreesToRadians;
         return std::tan(std::min(std::fabs(angle), maxAngle));
@@ -197,7 +187,6 @@ void VrRoomScaleUpdate(CStateManager& mgr, CPlayer& player, float dt) noexcept {
     if (!enabled) {
         return;
     }
-    // Physical walking is horizontal; height/crouching stays in head tracking.
     CVector3f remaining = BodyYaw(mgr.GetCameraManager()->GetSimulationCameraTransform(mgr))
                               .Transform(PrimeFromXr(step) * request.units_per_meter);
     if (!remaining.CanBeNormalized()) {
@@ -205,8 +194,6 @@ void VrRoomScaleUpdate(CStateManager& mgr, CPlayer& player, float dt) noexcept {
     }
     if (player.GetPlayerMovementState() == NPlayer::kMS_OnGround &&
         player.GetMaterialList().HasMaterial(kMT_GroundCollider) && !player.IsStandardCollider()) {
-        // Reuse the same quarter/full-height step attempts, ceiling checks,
-        // step-down, floor messages and platform contacts as stick walking.
         RoomScale::MoveGroundedDisplacement(player, remaining, dt, [&] {
             if (gkUseNewPlayerMovement) {
                 CGroundMovement::MoveGroundCollider_New(mgr, player, dt, nullptr);
@@ -226,8 +213,6 @@ void VrRoomScaleUpdate(CStateManager& mgr, CPlayer& player, float dt) noexcept {
     CGameCollision::BuildAreaCollisionCache(mgr, cache);
     TEntityList nearList;
     mgr.BuildColliderList(nearList, player, cache.GetCacheBounds());
-    // Sweep the full player bounds, then slide along the blocking surface.
-    // Do not alter stick velocity, gravity, jump state or player orientation.
     for (int slide = 0; slide < 3 && remaining.CanBeNormalized(); ++slide) {
         const float length = remaining.Magnitude();
         const CVector3f direction = remaining / length;
@@ -276,9 +261,6 @@ bool VrHeadGaze(const CTransform4f& cameraXf, CVector3f& origin, CVector3f& dire
     if (!OpenXRLatestFrameRequest(request) || !request.head_valid) {
         return false;
     }
-    // The eyes see the game camera's space through lean^-1 * head
-    // (openxr_integration.cpp ViewFromBase), lean being a pitch about the
-    // right axis, which Prime and OpenXR share.
     const float leanBack = GetVrSettings().lean_back_degrees * kDegreesToRadians;
     const CQuaternion leanInverse = AxisQuaternion(1.f, 0.f, 0.f, -leanBack);
     const CQuaternion head = (leanInverse * PrimeFromXr(request.head_orientation)).BuildNormalized();
@@ -318,14 +300,10 @@ static CMatrix3f HeadViewRotation(const CTransform4f& cameraXf, bool pausedMap) 
     if (!OpenXRLatestFrameRequest(request) || !request.head_valid) {
         return body;
     }
-    // As VrHeadGaze: the eyes see the game camera's space through lean^-1 * head.
     const float leanBack = GetVrSettings().lean_back_degrees * kDegreesToRadians;
     const CQuaternion leanInverse = AxisQuaternion(1.f, 0.f, 0.f, -leanBack);
     const CQuaternion head = (leanInverse * PrimeFromXr(request.head_orientation)).BuildNormalized();
     const CTransform4f view = cameraXf.GetRotation() * head.BuildTransform4f();
-    // Upright: the head's facing without its roll. The right axis stays level,
-    // so up is as close to the world's up as the facing allows; looking
-    // straight up or down, where level is undefined, the head's own right.
     const CVector3f forward = view.GetForward();
     CVector3f right = CVector3f::Cross(forward, CVector3f(0.f, 0.f, 1.f));
     if (right.Magnitude() < 1.e-3f) {
@@ -359,8 +337,6 @@ bool VrCullingFrustum(const CTransform4f& cameraXf, float nearZ, CFrustumPlanes&
         return false;
     }
     const PortVrSettings settings = GetVrSettings();
-    // Disabling headset culling must not restore the vanilla forward-only
-    // frustum: water and its fog also consume this CPU visibility volume.
     if (!settings.frustum_culling_enabled) {
         frustum = CFrustumPlanes();
         return true;
@@ -371,7 +347,6 @@ bool VrCullingFrustum(const CTransform4f& cameraXf, float nearZ, CFrustumPlanes&
     if (VrHeadGaze(cameraXf, headOrigin, headDirection)) {
         facing.SetTranslation(headOrigin);
     } else {
-        // Unknown tracking must retain geometry, not cull against the body.
         frustum = CFrustumPlanes();
         return true;
     }
@@ -409,8 +384,6 @@ CTransform4f VrBallCameraBaseTransform(const CTransform4f& camera, float weight)
 
 void VrBeginUnmorphCamera(const CTransform4f& camera, const CVector3f& eyePosition) noexcept {
     s_unmorphBase = camera.GetRotation();
-    // The visible stand-up animation faces the HMD, while the render base
-    // stays unchanged: stereo replay still adds the tracked head rotation.
     CVector3f facing = VrHeadViewRotation(camera).GetColumn(kDY);
     facing.SetZ(0.f);
     if (!facing.CanBeNormalized()) {
@@ -471,8 +444,6 @@ bool VrSurfaceCullingVolume(const CTransform4f& cameraXf,
         };
         const CVector3f origin = cameraXf.GetTranslation() +
             cameraXf.Rotate(leanInverse.Transform(PrimeFromXr(fromBase)) * request.units_per_meter);
-        // Keep 7.5 degrees and 10 cm beyond each located eye. The renderer also
-        // retains anything inside its existing draw frustum, including probes.
         if (!volume.eyes[eye].Build(vector(origin), vector(facing.GetRight()), vector(facing.GetForward()),
                                    vector(facing.GetUp()), request.eye_fov[eye],
                                    7.5f * kDegreesToRadians, 0.10f * request.units_per_meter)) {
@@ -499,10 +470,9 @@ bool VrHideSpaceWarp() noexcept { return OpenXRIsRunning() && !GetVrSettings().s
 bool VrScanWindowNoZoom() noexcept { return ImmersiveNow() && !GetVrSettings().scan_zoom; }
 
 namespace {
-// Game thread only, like vr_pad.cpp's in-game menu note.
 bool s_messageBoxOpen = false;
 bool s_messageBoxCinematic = false;
-} // namespace
+}
 
 void VrNoteMessageBox(bool open, bool cinematic) noexcept {
     s_messageBoxOpen = open;
@@ -516,14 +486,12 @@ bool VrMessageBoxCinematic() noexcept { return s_messageBoxCinematic; }
 bool VrFloatingHud() noexcept { return GetVrSettings().floating_hud; }
 
 namespace {
-bool s_gameMenuOpen = false; // game thread only, like the message box note
-// The 3D map: its centre 1.2 m ahead, the map camera's view 0.45 m above and
-// below it (about the angle the TV's map fills), nothing nearer than 0.3 m.
+bool s_gameMenuOpen = false;
 constexpr float kMapHologramDistanceMeters = 1.2f;
 constexpr float kMapHologramHalfHeightMeters = 0.45f;
 constexpr float kMapHologramClearanceMeters = 0.5f;
 constexpr float kMapHologramNearMeters = 0.3f;
-} // namespace
+}
 
 void VrNoteGameMenu(bool open) noexcept { s_gameMenuOpen = open; }
 
@@ -535,10 +503,9 @@ bool VrGameMenuInView() noexcept {
 }
 
 namespace {
-unsigned s_pauseScreenRoute = 0; // game thread (CInGameGuiManager::Draw)
-// A pause model stands this far in front of the pause menu's screen.
+unsigned s_pauseScreenRoute = 0;
 constexpr float kPauseModelAheadMeters = 0.15f;
-} // namespace
+}
 
 void VrHeadLockedScales(float& xy, float& depth) noexcept {
     const PortVrSettings& settings = GetVrSettings();
@@ -591,14 +558,9 @@ VrPauseModel3D::VrPauseModel3D() noexcept {
     if (s_pauseScreenRoute == 0) {
         return;
     }
-    // The model's own camera: its vertical focal term and how far ahead the
-    // model's origin (where the dolls stand) lies.
     const CGraphics::CProjectionState& projection = CGraphics::GetProjectionState();
     const float height = std::fabs(projection.GetTop() - projection.GetBottom());
     const float depth = (CGraphics::GetViewMatrix().GetQuickInverse() * CVector3f::Zero()).GetY();
-    // The pause menu's screen: the mono picture fills it, so a point of the
-    // model's camera space at the origin's depth lands at
-    // (x, y) * halfHeight * focalY / depth on it.
     float halfWidth = 0.f;
     float halfHeight = 0.f;
     float distance = 0.f;
@@ -609,14 +571,9 @@ VrPauseModel3D::VrPauseModel3D() noexcept {
     }
     const float focalY = 2.f * projection.GetNear() / height;
     const float unitsPerMeter = GetVrSettings().world_scale;
-    // A little in front of the screen, at the same angular size: scale and
-    // distance shrink together.
     const float ahead = std::max(0.5f * distance, distance - kPauseModelAheadMeters * unitsPerMeter);
     const float scale = halfHeight * focalY / depth * (ahead / distance);
-    // GX camera space looks down -z: the origin, at -depth, goes to -ahead.
     const float offsetZ = scale * depth - ahead;
-    // Its own depth over whatever the screen's panels wrote: the reset quad
-    // must cover each whole eye, so on WORLD.
     AuroraSetStereoDrawRoute(AURORA_STEREO_ROUTE_WORLD);
     VrResetEyeDepth();
     AuroraSetStereoDrawRoute(s_pauseScreenRoute == AURORA_STEREO_ROUTE_FLOATING_HUD ? AURORA_STEREO_ROUTE_FLOATING_3D
@@ -645,8 +602,6 @@ bool VrMessageBoxInView() noexcept {
     if (!s_messageBoxOpen || !OpenXRIsRunning()) {
         return false;
     }
-    // The mode main.cpp publishes for this box, asked before the frame is drawn
-    // (the current presentation is still the previous frame's).
     const VRGameMode mode = s_messageBoxCinematic ? VRGameMode::Cinematic : VRGameMode::Message;
     return PrimeVRPolicyPresentationFor(mode) == VRPresentationMode::Immersive;
 }
@@ -659,8 +614,6 @@ int VrBeamWheelHoverBeam() noexcept {
     if (!pad.active || !pad.gameplay || !pad.weapon_panel) {
         return -1;
     }
-    // The wheel counts PrimedGun's way (Power, Wave, Ice, Plasma); the game's
-    // EBeamId puts Ice before Wave.
     if (pad.weapon_selected < 0 || pad.weapon_selected > 3) {
         return -1;
     }
@@ -669,7 +622,8 @@ int VrBeamWheelHoverBeam() noexcept {
 
 CTransform4f VrTrackingToWorldTransform(const CPlayer& player, const CTransform4f& cameraXf) noexcept {
     const auto settings = GetVrSettings();
-    const auto snapshot = OpenXRGetInputSnapshot();
+    OpenXRPoseState head;
+    OpenXRGetHandAndHead(0, nullptr, &head);
     OpenXRFrameRequest request{};
     const bool haveRequest = OpenXRLatestFrameRequest(request);
     const float scale = haveRequest && request.units_per_meter > 0.f ? request.units_per_meter : settings.world_scale;
@@ -679,7 +633,7 @@ CTransform4f VrTrackingToWorldTransform(const CPlayer& player, const CTransform4
         if (s_roomScale.valid && request.tracking_origin_generation == s_roomScale.generation) {
             base[0] += s_roomScale.consumed[0]; base[2] += s_roomScale.consumed[2];
         }
-    } else if (snapshot.head_pose.valid) base = snapshot.head_pose.position;
+    } else if (head.valid) base = head.position;
     const auto body = BodyYaw(cameraXf);
     const auto origin = player.GetEyePosition() - body.Transform(PrimeFromXr(base) * scale);
     const auto x = body.Transform(CVector3f(scale, 0.f, 0.f));
@@ -697,17 +651,16 @@ bool TrackedCannonPose(const CPlayer& player, const CTransform4f& cameraXf,
     if (!settings.patch_cannon_rotation || !ImmersiveNow()) {
         return false;
     }
-    const OpenXRInputSnapshot snapshot = OpenXRGetInputSnapshot();
-    const OpenXRControllerState& hand = snapshot.controllers[settings.use_right_hand ? 1 : 0];
-    if (!snapshot.runtime_active || !hand.connected || !hand.aim_pose.valid) {
+    OpenXRControllerState hand;
+    OpenXRPoseState head;
+    const bool runtimeActive = OpenXRGetHandAndHead(settings.use_right_hand ? 1 : 0, &hand, &head);
+    if (!runtimeActive || !hand.connected || !hand.aim_pose.valid) {
         return false;
     }
 
     OpenXRFrameRequest request{};
     const bool haveRequest = OpenXRLatestFrameRequest(request);
     scale = haveRequest && request.units_per_meter > 0.f ? request.units_per_meter : settings.world_scale;
-    // The controller relative to the tracking base the eyes are placed from;
-    // without a base, relative to the head.
     std::array<float, 3> base{};
     if (haveRequest && request.base_valid) {
         base = request.base_position;
@@ -715,15 +668,14 @@ bool TrackedCannonPose(const CPlayer& player, const CTransform4f& cameraXf,
             base[0] += s_roomScale.consumed[0];
             base[2] += s_roomScale.consumed[2];
         }
-    } else if (snapshot.head_pose.valid) {
-        base = snapshot.head_pose.position;
+    } else if (head.valid) {
+        base = head.position;
     }
     const std::array<float, 3> relativeXr{
         hand.aim_pose.position[0] - base[0],
         hand.aim_pose.position[1] - base[1],
         hand.aim_pose.position[2] - base[2],
     };
-    // PrimedGun's position offsets: x right, y up, z back (OpenXR axes), in metres.
     const CVector3f relative =
         PrimeFromXr(relativeXr) * scale +
         CVector3f(settings.offset_x * scale, -settings.offset_z * scale, settings.offset_y * scale);
@@ -731,15 +683,13 @@ bool TrackedCannonPose(const CPlayer& player, const CTransform4f& cameraXf,
     const CQuaternion body = BodyYaw(cameraXf);
     worldPosition = player.GetEyePosition() + body.Transform(relative);
 
-    // PrimedGun's rotation offsets are local yaw (about up), pitch (about
-    // right) and roll (about the aim), applied in that order to the controller.
     const CQuaternion offsets = AxisQuaternion(0.f, 0.f, 1.f, settings.rot_offset_y * kDegreesToRadians) *
                                 AxisQuaternion(1.f, 0.f, 0.f, settings.rot_offset_x * kDegreesToRadians) *
                                 AxisQuaternion(0.f, 1.f, 0.f, -settings.rot_offset_z * kDegreesToRadians);
     worldRotation = (body * PrimeFromXr(hand.aim_pose.orientation) * offsets).BuildNormalized();
     return true;
 }
-} // namespace
+}
 
 bool VrCannonAim(const CPlayer& player, const CTransform4f& cameraXf,
                  CVector3f& origin, CVector3f& direction) noexcept {
@@ -750,6 +700,171 @@ bool VrCannonAim(const CPlayer& player, const CTransform4f& cameraXf,
     }
     direction = rotation.Transform(CVector3f(0.f, 1.f, 0.f));
     return true;
+}
+
+bool VrOffHandGrip(const CPlayer& player, const CTransform4f& cameraXf, CTransform4f& gripXf,
+                   bool& trigger, float& unitsPerMeter, CTransform4f* aimXf) noexcept {
+    if (!ImmersiveNow()) {
+        return false;
+    }
+    const PortVrSettings settings = GetVrSettings();
+    OpenXRControllerState hand;
+    OpenXRPoseState head;
+    const bool runtimeActive = OpenXRGetHandAndHead(settings.use_right_hand ? 0 : 1, &hand, &head);
+    if (!runtimeActive || !hand.connected || !hand.grip_pose.valid) {
+        return false;
+    }
+    OpenXRFrameRequest request{};
+    const bool haveRequest = OpenXRLatestFrameRequest(request);
+    unitsPerMeter = haveRequest && request.units_per_meter > 0.f ? request.units_per_meter : settings.world_scale;
+    std::array<float, 3> base{};
+    if (haveRequest && request.base_valid) {
+        base = request.base_position;
+        if (s_roomScale.valid && request.tracking_origin_generation == s_roomScale.generation) {
+            base[0] += s_roomScale.consumed[0];
+            base[2] += s_roomScale.consumed[2];
+        }
+    } else if (head.valid) {
+        base = head.position;
+    }
+    const std::array<float, 3> relativeXr{
+        hand.grip_pose.position[0] - base[0],
+        hand.grip_pose.position[1] - base[1],
+        hand.grip_pose.position[2] - base[2],
+    };
+    const CQuaternion body = BodyYaw(cameraXf);
+    gripXf = (body * PrimeFromXr(hand.grip_pose.orientation)).BuildNormalized().BuildTransform4f();
+    gripXf.SetTranslation(player.GetEyePosition() + body.Transform(PrimeFromXr(relativeXr) * unitsPerMeter));
+    if (aimXf != nullptr) {
+        *aimXf = gripXf;
+        if (hand.aim_pose.valid) {
+            const std::array<float, 3> aimRelativeXr{
+                hand.aim_pose.position[0] - base[0],
+                hand.aim_pose.position[1] - base[1],
+                hand.aim_pose.position[2] - base[2],
+            };
+            *aimXf = (body * PrimeFromXr(hand.aim_pose.orientation)).BuildNormalized().BuildTransform4f();
+            aimXf->SetTranslation(player.GetEyePosition() +
+                                  body.Transform(PrimeFromXr(aimRelativeXr) * unitsPerMeter));
+        }
+    }
+    trigger = hand.trigger_click || hand.trigger_value > 0.5f;
+    return true;
+}
+
+namespace {
+bool s_offGripClaimed = false;
+}
+
+void VrSetOffGripClaimed(bool claimed) noexcept { s_offGripClaimed = claimed; }
+
+bool VrOffGripClaimed() noexcept { return s_offGripClaimed; }
+
+namespace {
+bool s_autofireBound = false;
+bool s_autofireHeld = false;
+bool s_grabHeld = false;
+}
+
+void VrSetFireInputs(bool autofireBound, bool autofireHeld, bool grabHeld) noexcept {
+    s_autofireBound = autofireBound;
+    s_autofireHeld = autofireHeld;
+    s_grabHeld = grabHeld;
+}
+
+bool VrAutofireBound() noexcept { return s_autofireBound && ImmersiveNow(); }
+
+bool VrAutofireHeld() noexcept { return s_autofireHeld && ImmersiveNow(); }
+
+bool VrGrabHeld() noexcept { return s_grabHeld && ImmersiveNow(); }
+
+namespace {
+float s_shootAxisPress = 0.f;
+float s_shootAxis = 0.f;
+}
+
+void VrSetShootAxisMode(float press) noexcept { s_shootAxisPress = press; }
+
+float VrShootAxisPress() noexcept { return ImmersiveNow() ? s_shootAxisPress : 0.f; }
+
+void VrSetShootAxis(float value) noexcept { s_shootAxis = value; }
+
+float VrShootAxis() noexcept { return ImmersiveNow() ? s_shootAxis : -1.f; }
+
+namespace {
+bool s_dashHeld = false;
+float s_dashX = 0.f;
+float s_dashY = 0.f;
+bool s_dashWait = false;
+bool s_stompWait = false;
+bool s_kickWait = false;
+bool s_metroidWait = false;
+bool PressAfterRelease(bool held, bool& wait) noexcept {
+    if (wait && !held) {
+        wait = false;
+    }
+    return held && !wait;
+}
+}
+
+void VrSetDashInput(bool held, float moveX, float moveY) noexcept {
+    s_dashHeld = PressAfterRelease(held, s_dashWait);
+    s_dashX = moveX;
+    s_dashY = moveY;
+}
+
+bool VrDashHeld() noexcept { return s_dashHeld && ImmersiveNow(); }
+
+namespace {
+bool s_dashEnabled = true;
+}
+
+void VrSetDashEnabled(bool enabled) noexcept { s_dashEnabled = enabled; }
+bool VrDashEnabled() noexcept { return s_dashEnabled; }
+
+void VrDashStick(float& moveX, float& moveY) noexcept {
+    moveX = s_dashX;
+    moveY = s_dashY;
+}
+
+namespace {
+bool s_stompEnabled = false;
+bool s_stompHeld = false;
+}
+
+void VrSetStompEnabled(bool enabled) noexcept { s_stompEnabled = enabled; }
+bool VrStompEnabled() noexcept { return s_stompEnabled && ImmersiveNow(); }
+namespace {
+bool s_kickHeld = false;
+bool s_offHandAnchored = false;
+}
+void VrSetKickInput(bool held) noexcept { s_kickHeld = PressAfterRelease(held, s_kickWait); }
+bool VrKickHeld() noexcept { return s_kickHeld && ImmersiveNow(); }
+namespace {
+int s_metroidBinding = 5;
+bool s_metroidHeld = false;
+}
+void VrSetMetroidBinding(int binding) noexcept { s_metroidBinding = binding; }
+int VrMetroidBinding() noexcept { return s_metroidBinding; }
+void VrSetMetroidInput(bool held) noexcept { s_metroidHeld = PressAfterRelease(held, s_metroidWait); }
+bool VrMetroidHeld() noexcept { return s_metroidHeld && ImmersiveNow(); }
+void VrSetOffHandAnchored(bool anchored) noexcept { s_offHandAnchored = anchored; }
+bool VrOffHandAnchored() noexcept { return s_offHandAnchored && ImmersiveNow(); }
+void VrSetStompInput(bool held) noexcept { s_stompHeld = PressAfterRelease(held, s_stompWait); }
+bool VrStompHeld() noexcept { return s_stompHeld && ImmersiveNow(); }
+void VrClearGameplayInputs() noexcept {
+    s_autofireHeld = false;
+    s_grabHeld = false;
+    s_dashWait = s_dashWait || s_dashHeld;
+    s_stompWait = s_stompWait || s_stompHeld;
+    s_kickWait = s_kickWait || s_kickHeld;
+    s_metroidWait = s_metroidWait || s_metroidHeld;
+    s_dashHeld = false;
+    s_dashX = 0.f;
+    s_dashY = 0.f;
+    s_stompHeld = false;
+    s_kickHeld = false;
+    s_metroidHeld = false;
 }
 
 bool VrCannonTransform(const CStateManager& mgr, const CPlayer& player, const CTransform4f& cameraXf,
@@ -789,9 +904,6 @@ bool VrCannonTransform(const CStateManager& mgr, const CPlayer& player, const CT
 bool VrCannonTracked() noexcept { return s_cannon.tracked; }
 
 namespace {
-// The gamepad's aim (VrPadAimTurn): where the cannon points in the camera's
-// frame (x right, y forward, z up), moved toward the wanted direction once per
-// tick, and the ray it gave last, for the crosshair.
 struct PadAimState {
     bool stamped = false;
     unsigned int stamp = 0;
@@ -801,12 +913,8 @@ struct PadAimState {
     CVector3f direction = CVector3f(0.f, 1.f, 0.f);
 };
 PadAimState s_padAim;
-// At most 9 degrees a tick (540 a second at 60 ticks): a lock a quarter turn
-// away is reached in a sixth of a second, about as long as the TV camera took,
-// and R's free aim, slower than that, is followed without lag.
 constexpr float kPadAimMaxStep = 9.f * kDegreesToRadians;
 
-// `from` turned toward `to` (both unit vectors) by at most `maxAngle`.
 CVector3f TurnToward(const CVector3f& from, const CVector3f& to, float maxAngle) noexcept {
     const float cosine = std::clamp(CVector3f::Dot(from, to), -1.f, 1.f);
     const float angle = std::acos(cosine);
@@ -815,7 +923,6 @@ CVector3f TurnToward(const CVector3f& from, const CVector3f& to, float maxAngle)
     }
     CVector3f across = to - from * cosine;
     if (!across.CanBeNormalized()) {
-        // Opposite: turn through the vertical plane.
         across = CVector3f(0.f, 0.f, 1.f) - from * from.GetZ();
         if (!across.CanBeNormalized()) {
             return to;
@@ -824,7 +931,7 @@ CVector3f TurnToward(const CVector3f& from, const CVector3f& to, float maxAngle)
     across.Normalize();
     return from * std::cos(maxAngle) + across * std::sin(maxAngle);
 }
-} // namespace
+}
 
 bool VrPadAimTurn(const CStateManager& mgr, const CPlayer& player, const CTransform4f& cameraXf,
                   CTransform4f& turn) noexcept {
@@ -836,10 +943,6 @@ bool VrPadAimTurn(const CStateManager& mgr, const CPlayer& player, const CTransf
     const CVector3f pivot = cameraXf.GetTranslation();
     const CTransform4f cameraRotation = cameraXf.GetRotation();
 
-    // Where the TV camera would look, in the camera's frame: an L lock's orbit
-    // point first (CFirstPersonCamera's orbit cases override free look), else
-    // R's free look (its pitch and yaw as CFirstPersonCamera builds them), else
-    // straight ahead.
     CVector3f wanted(0.f, 1.f, 0.f);
     if (player.GetMorphballTransitionState() == CPlayer::kMS_Unmorphed) {
         const CPlayer::EPlayerOrbitState orbit = player.GetOrbitState();
@@ -855,7 +958,6 @@ bool VrPadAimTurn(const CStateManager& mgr, const CPlayer& player, const CTransf
         }
     }
 
-    // The gun is placed several times in some ticks; it turns once per tick.
     const unsigned int stamp = mgr.GetUpdateFrameIndex();
     if (!s_padAim.stamped || stamp != s_padAim.stamp) {
         s_padAim.stamped = true;
@@ -867,9 +969,6 @@ bool VrPadAimTurn(const CStateManager& mgr, const CPlayer& player, const CTransf
         return false;
     }
 
-    // The camera's frame turned to face the aim, upright as the TV camera was,
-    // about the camera's position: what was placed from the camera keeps its
-    // place and tilt in the turned frame.
     const CVector3f aim = cameraRotation.Rotate(s_padAim.local).AsNormalized();
     turn = CTransform4f::LookAt(CVector3f::Zero(), aim) * cameraRotation.GetQuickInverse();
     turn.SetTranslation(pivot - turn.Rotate(pivot));
@@ -895,8 +994,12 @@ CTransform4f VrWeaponModelTransform(const CTransform4f& pose) noexcept {
 
 void VrResetCannonSmoothing() noexcept { s_cannon.smoothValid = false; }
 
+static CVector3f s_cannonCollisionPush = CVector3f::Zero();
+void VrSetCannonCollisionPush(const CVector3f& push) noexcept { s_cannonCollisionPush = push; }
+CVector3f VrCannonCollisionPush() noexcept { return s_cannonCollisionPush; }
+
 CVector3f VrCannonModelOffsetWorld() noexcept {
-    return s_cannon.tracked ? s_cannon.modelOffsetWorld : CVector3f::Zero();
+    return s_cannon.tracked ? s_cannon.modelOffsetWorld + s_cannonCollisionPush : CVector3f::Zero();
 }
 
-} // namespace PortVr
+}

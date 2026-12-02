@@ -1,405 +1,153 @@
-# PrimedGun 2.0
+# Primoid VR 1.0
 
-**Created by Nobbie and iChris4.**
+**By Nishirasu. Built on [PrimedGun 2.0](https://github.com/iChris4/MetroidPrimePortVR) by Nobbie and iChris4.**
 
-> This independent project is not affiliated with or endorsed by PrimeDecomp.
-> Please report port issues here rather than to the decompilation project.
+Primoid VR is a fork of PrimedGun 2.0.0-beta.8, the native PC VR port of Metroid Prime (GameCube), built from the
+[PrimeDecomp](https://github.com/PrimeDecomp/prime) decompilation. PrimedGun gives the game room-scale OpenXR VR with a
+tracked arm cannon. Primoid VR adds a first-person body, a left hand that grabs, climbs and throws, melee and movement
+skills, a 3D helmet with its own HUD, and a set of rendering fixes for the Remastered models in VR.
 
-PrimedGun 2.0 brings **Metroid Prime** to native VR on Windows PC, standalone
-Meta Quest and Apple Vision Pro. It builds on the controls and VR experience of
-[the original PrimedGun](https://github.com/Nobbie248/PrimedGun), with a native
-game engine based on [PrimeDecomp](https://github.com/PrimeDecomp/prime),
-Odran's MetroidPrimePort, and Aurora rendering.
+> This independent fan project is not affiliated with or endorsed by Nintendo, Retro Studios, PrimeDecomp or the
+> PrimedGun authors. Please report Primoid VR problems here, not to those projects.
 
-This fork targets Windows PC VR, standalone Meta Quest and Apple Vision Pro
-(branch `VisionPro`, see [docs/VISIONOS.md](docs/VISIONOS.md)).
+**No game content is included.** You need your own copy of the game: the port reads it from your own disc image.
+The optional Remastered models and the first-person body are imported on your PC from your own Metroid Prime
+Remastered and Metroid Dread files. Nothing from those games is in this repository or in any release built from it.
 
-**No game content is included.** You need your own copy of the game: the port
-reads it from a disc image and never ships any of its assets. This repository
-ships no disc image, and neither does any package or release built from it.
+The original PrimedGun README is kept as [README.PrimedGun.md](README.PrimedGun.md) (building, saves, disc images,
+randomizer, credits).
 
-## Features
+## Playing it (Windows, PC VR)
 
-- Native OpenXR VR on PC (Direct3D 12, or Vulkan for SteamVR headsets such as PSVR2) and standalone Meta Quest (tested on Quest 3).
-- Apple Vision Pro (visionOS 26+, Metal) with PlayStation VR2 Sense controllers or a gamepad; see [docs/VISIONOS.md](docs/VISIONOS.md).
-- Room-scale movement with a modern VR control scheme, snap or smooth turning.
-- 6DOF arm cannon tracking for aiming, grapple, lock-on and left-handed play.
-- One-click height calibration and adjustable cannon position and rotation.
-- Beam wheel and visor gestures configurations.
-- 3D map, pause screens and message boxes in the headset.
-- In-headset settings for controls, calibration, graphics, and more.
-- Randomizer, and Archipelago multiworld support.
+1. Download the release zip, extract the whole folder, and start **`Primoid VR.cmd`** (it opens the launcher,
+   `PrimedGun.exe`, with the settings folder next to it).
+2. **Setup** tab: pick your Metroid Prime disc image (USA 1.00 / 1.01 / 1.02; PAL experimental). For the Remastered
+   models and the body, also pick your Metroid Prime Remastered and Metroid Dread files and your own `prod.keys`,
+   then press the import buttons. The imports are written to `user\mods` and stay on your PC.
+3. Start your OpenXR runtime (developed on Meta Quest 3 through Virtual Desktop; SteamVR works too), then **Play**.
+4. The **Tutorials** tab shows every move with its controls. **Layout** lists the bindings, **Nish's VR settings**
+   lists every tuning key.
 
-## Setup Notes
+Tested on a Ryzen 7 5800X3D + RTX 3090 with a Quest 3 over Virtual Desktop.
 
-1. Launch **PrimedGun** and use **Select Game** to choose your own Metroid Prime
-   disc image. USA 1.00/1.01/1.02 (`GM8E01`, revisions 0-2) is supported; PAL (`GM8P01`) is
-   experimental.
-2. On PC, start your OpenXR runtime and enable **VR** in **Port Config**. On
-   Quest, select the game in the launcher panel, then press **Play** to enter VR.
-3. Check the **Layout** tab for controller bindings and the **Controller** tab
-   for input options.
-4. Once in game, click the right stick to calibrate your height. Click the left
-   stick to open or close the in-headset settings menu.
-5. Use **Calibration** to adjust the arm cannon and **Cannon Textures** to select
-   its appearance.
-6. Use **Save Settings** after changing launcher options. **Play** also saves
-   pending changes. On Quest, change launcher settings before starting the game.
+## Skills you unlock
 
-To bring over existing progress, use **Transfer PrimedGun Memory Card / Settings**.
-On PC, select the old installation or user folder. On Quest, select a memory
-card, `PrimedGun.ini`, or an exported user-data ZIP. Select your game first so
-the correct regional memory card is used. Dolphin save states cannot be
-transferred; save normally in the game before moving your progress.
+The new skills are locked at the start, like the rest of Samus's kit: each one opens when you pick up a Chozo item.
+The Metroid DNA (the drain and the Metroid transformation) is yours from the start.
 
-Roomscale is optional. With it disabled, use stick movement and keep near your
-calibrated position. Physical walking with roomscale enabled applies during
-first-person gameplay.
-
-## Supported discs and saves
-
-### Disc images
-
-The launcher accepts these formats for your own **Metroid Prime GameCube** disc:
-
-| Format | File types |
+| Pick up | It opens |
 |---|---|
-| Standard disc image | `.iso`, `.gcm` |
-| NKit ISO | `.nkit.iso` (or `.nkit`) |
-| Dolphin RVZ | `.rvz` |
-| CISO | `.ciso` |
-| WBFS | `.wbfs` |
+| Morph Ball Boost | **Dash** and orbit dash, and the homing dash of the kick |
+| Grapple Beam | **Left-hand grapple**: catch an enemy and drag it to you |
+| Morph Ball Bomb | The **bomb blast on a stomp** |
+| Wave Beam | The **charged Wave Beam blast on a kick** |
+| Space Jump Boots | The **wall kick chain**: grab a wall, kick off it, double jump forward, grab again, up a wall without end |
+| Charge Beam | The **melee mace**: swing a full charge through enemies |
+| From the start | **Metroid DNA**: drain enemies with the left hand, fill the DNA bar, turn into Metroid Samus |
 
-Supported game versions are **USA 1.00, 1.01 and 1.02** (`GM8E01`, revisions 0–2).
-**PAL revision 0** (`GM8P01`) is experimental. Extract downloaded archives before
-selecting an image; ZIP/7z files are not disc images.
+`skill_locks=0` in `user\vr_hand_tune.txt` opens every skill at once (for testing or a new-game-plus feel). Without
+the item, the move itself stays where it makes sense: a stomp still stomps (no bomb), a kick still kicks (no Wave
+blast), the dash chord is a normal jump.
 
-The native disc reader also supports **GCZ** (`.gcz`) and **WIA** (`.wia`), but
-these extensions are not currently accepted by the PrimedGun launcher. Use a
-supported launcher format such as ISO or RVZ when selecting a game there.
-Wii Trilogy disc images and Metroid Prime Remastered images are not playable
-replacement discs for the GameCube game; optional asset imports are separate.
+## What Primoid VR adds
 
-### Saves and memory cards
+### Body and hands
+- **First-person body (VRIK).** Samus's full body from your imported Metroid Dread model, driven by the headset and
+  both controllers: arms, a run cycle on the legs, kick and stomp animations. It uses PrimedGun's Dread import (one
+  body per suit, see [docs/DREAD_SAMUS.md](docs/DREAD_SAMUS.md)).
+- **Animated left hand.** Fist, open hand and grabs. The fingers wrap the cannon and stop on its surface when you hold
+  it with both hands.
+- **Grab, climb, hang, throw.** Squeeze the left grip on scenery to hang and climb, on an enemy to hold it, then throw
+  it with a swing.
 
-| Type | Support |
-|---|---|
-| Individual GameCube save | Dolphin-compatible `.gci` files |
-| GameCube memory-card folder | Dolphin/PrimeHack/older PrimedGun **GCI folders**, containing individual `.gci` files |
-| Complete GameCube memory-card image | `.raw` and `.gcp` images; the importer extracts Metroid Prime saves rather than replacing the card with unrelated games |
-| Wii Metroid Prime Trilogy save | `save.bin` or Wii-exported `data.bin`, through the full F1 memory-card importer; Metroid Prime progress is converted to the selected GameCube release |
-| Native save state / Quick resume | PrimedGun `.mpss` files in the user's `savestates` folder; separate from normal memory-card saves |
-| Dolphin/PrimeHack emulator save state | **Not compatible**; load it in the original emulator and make a normal in-game save first |
+### Cannon and shooting
+- **Two hands on the cannon.** A bigger charged shot, and autofire 1.3 times faster on every beam.
+- **The Shoot trigger reads how far you pull it.** A light pull fires one shot, a deeper pull ramps from slow to full
+  autofire, a full pull charges the Charge Beam (let go to fire).
+- **Missiles** on a chord, and cowl flaps that open on the cannon while it fires.
+- **Charge-ball mace** (Charge Beam): a full charge becomes a mace; swing it through enemies and boxes.
+- **Ground smash:** point the cannon down in the air and slam it into the ground.
 
-Use **Transfer PrimedGun Memory Card / Settings** in the launcher to bring over
-an older installation. On Windows, select its installation or user folder. On
-Quest, choose a `.gci`, `.raw`, `.gcp`, or an exported PrimedGun/Dolphin user-data
-ZIP. Select your game first so the correct **USA** or **EUR** card is used.
-For individual save imports and conversion, the full options panel also has
-**System > Memory card > Import file...**; return to the title screen before
-importing. The launcher's Quest transfer button does not accept Trilogy `.bin`
-files directly.
+### Left hand and movement
+- **Lasso / grapple drag** (Grapple Beam): catch an enemy at range and reel it in; keep squeezing and it goes straight
+  into a grab and a drain.
+- **The drain:** a grabbed enemy loses health, Samus gains energy, and the Metroid DNA bar fills.
+- **Shields:** grab held away from the cannon raises an energy panel; a grab at the floor while standing raises a
+  bubble round Samus.
+- **Kick** (right stick up by default): a forward kick that follows your head's pitch; a Wave Beam blast where the
+  foot lands (Wave Beam); with an enemy locked and out of reach, a homing dash into the kick (Morph Ball Boost).
+- **Stomp:** a Morph Ball bomb under the foot (Morph Ball Bomb); bigger the further you fell.
+- **Dash and orbit dash** (Morph Ball Boost): a quick dash the way you move; locked on and dashing sideways swings you
+  half a circle round the target.
+- **Wall kick** (Space Jump Boots): hang on a wall, kick it, and launch away at 45 degrees; the double jump stays open
+  for the flight, so you can chain wall, kick, jump, wall again.
 
-PrimedGun normally stores its active card as individual `.gci` files in
-`user/USA/Card A/` on Windows, or
-`/sdcard/Android/data/org.primedgun.v2/files/USA/Card A/` on Quest. PAL uses
-`EUR/Card A/` instead. Save import supports conversion between the USA and PAL
-GameCube releases and Trilogy saves; only Metroid Prime saves are imported.
-Existing saves replaced by the native importer are kept in a `_replaced` folder.
+### The Metroid form
+- Drain enemies to fill the **Metroid DNA** bar (shown on the helmet's energy bar), then toggle the form with a short
+  left stick click. The HUD turns blood red, the Power Beam becomes the Phazon Beam, and the body wears a Phazon aura.
+- **Plasma swords** in the form: with the Plasma Beam, a light pull gives a small blade, a deep pull the big magenta
+  3D blade with charged shots behind it. The big blade reaches to the nearest wall or shut door and flings what it
+  touches.
+- **Ragdolls:** an enemy killed by a fling (sword, mace, homing kick) goes limp and tumbles; living ones keep the
+  game's own knockback.
 
-When updating on PC, keep the existing **`user` folder**. On Quest, install a
-compatible APK over the existing app to keep its saves and settings; do not
-uninstall it first. Keeping a separate backup is recommended.
+### Helmet and visors
+- **3D helmet** around your view, with its own HUD: energy, missiles, a radar, and a **threat bar** with one pip per
+  living enemy in the room (or the heat / lava danger, whichever is higher).
+- Edge glow and hit pulses, **visor cracks** that grow as your health drops, thermal heat look on the cannon, lock-on
+  rings.
 
-## Launcher updates
+### Launcher
+- **Tutorials** tab (27 pages: every move, its controls, its unlock item), **Nish's VR settings** tab (every tuning
+  key of the game, written safely to `user\vr_hand_tune.txt`, which the game re-reads twice a second), a Layout tab
+  that shows the bindings in use, background music and art, Remastered and Dread imports on the Setup tab.
 
-Open **Setup > Check for updates** in the Windows or Quest launcher. The check
-uses the public releases on `iChris4/MetroidPrimePortVR`; no GitHub login is
-needed. **Include alpha, beta and release candidate versions** is enabled by
-default for preview builds. Stable builds default to stable releases only.
-The launcher checks when you press the button, shows the release notes and
-selects the newest published version with a package for your platform.
+### Fixes over PrimedGun 2.0.0-beta.8 (PC)
+- Remastered effects drawn in both eyes; Remastered water drew nothing in the headset (retail water is used when
+  there is no HDR scene).
+- Black Remastered rooms (vertex de-indexing off for room geometry kept on the GPU) and black canopies (merged room
+  copies keep their lightmap lookups); room lighting no longer flips at doors.
+- Per-eye cameras for custom draws, and the PBR view vector from each eye (specular, fresnel, reflections).
+- Actor shadow decals and ice / silhouette shells projected per eye instead of through the mono camera.
+- Room models load asynchronously (no hitch at each new room); particle pipelines no longer stall the frame;
+  load freezes and the quit crash (room-model reads in flight at teardown) fixed.
 
-Choose **Download update** to download and verify its SHA-256 checksum. Nothing
-is installed automatically. A release must provide a GitHub SHA-256 asset digest
-or a matching entry in `SHA256SUMS.txt`; unverified packages are not installed.
+## Tuning
 
-- **Windows:** Close the game and Port Options, then choose **Install and restart
-  launcher**. The updater saves launcher settings, waits for the programs to exit,
-  replaces the program files and opens the launcher again. It never replaces the
-  `user` folder. Previous program files and an `update.log` are kept in the
-  temporary `PrimedGun-update-*` folder; failed copies attempt to restore those
-  files. Use a writable installation folder. System `curl` and Windows PowerShell
-  are used; they are included in supported Windows versions.
-- **Quest:** Close the game, then choose **Install update**. If asked, allow the
-  launcher to install apps and return to approve Quest's system installation
-  prompt. The APK must have the same application ID and signing identity as your
-  installed build, and a higher Android version code. Compatible updates preserve
-  saves and settings. The launcher rejects mismatched keys; it never uninstalls
-  your app. If your Horizon OS version does not offer the permission or installer
-  panel, use the release page to sideload the same APK through your usual tool.
+Every move has an on / off key and its numbers in `user\vr_hand_tune.txt` (`key=value`, live: save the file and the
+game picks it up). The launcher's **Nish's VR settings** tab edits the same file. The game also keeps its own
+built-in values, so a key missing from the file still works.
 
-This update button first appears in beta.6; older versions need one manual update.
-Release publishers must keep the Quest signing key and package name unchanged,
-increase `versionCode` for each APK, and upload the normal Windows x64 ZIP and
-Quest APK with SHA-256 digests/checksums. Downloaded data and backups may be removed
-from the temporary/cache folders once an update has been checked successfully.
+The game log is `user\primoid_vr.log` (`[vr]` lines name each move as it happens, for example
+`[vr] skill: dash locked (Boost Ball)`).
 
-## Installing HD texture packs
+## Building (Windows)
 
-Use a Metroid Prime replacement texture pack containing `.png` or `.dds` files
-with their original texture filenames (usually `tex1_...`). Extract the ZIP/7z
-first; copying the archive itself does not install it. No ISO patch is needed.
-
-### Windows
-
-1. Open **Port Config > Open Texture Pack Folder** in the PrimedGun launcher.
-   Normally this is `user/user_textures/` beside `PrimedGun.exe`; the button
-   opens the folder your installation actually uses.
-2. Copy the extracted textures into that folder. A named pack subfolder is fine;
-   subfolders are scanned automatically. Keep the original filenames.
-3. Restart the game to load the pack. While playing on PC, you can also use
-   **F1 > Mods > Texture pack > Reload texture pack** after copying files.
-
-Example: `user/user_textures/My HD Pack/tex1_...png`.
-
-### Meta Quest
-
-1. Launch PrimedGun once, then open **Port Config > Show Texture Pack Folder**.
-   This creates the `user_textures` folder if it is missing and shows its path.
-2. Connect the headset to your computer and allow file access, then copy the
-   extracted textures into:
-   `/sdcard/Android/data/org.primedgun.v2/files/user_textures/`.
-   In a USB file browser this is usually **Internal shared storage > Android >
-   data > org.primedgun.v2 > files > user_textures**. If copying manually and the
-   folder is missing, create a folder named exactly `user_textures` inside `files`.
-3. Keep the pack in a named subfolder if desired, for example
-   `files/user_textures/My HD Pack/tex1_...png`. Restart the game after copying.
-
-Use one pack/version at a time to avoid conflicting replacements. Larger packs
-use more memory, especially on Quest; choose a lower-resolution version if needed.
-**Texture Pack Help** in Port Config repeats these steps and shows the local path.
-See [the texture-pack reference](docs/MODS.md) for advanced setup.
-
-## Controller Settings
-
-The **Layout** tab shows the recommended controls. Use **Controller** to adjust
-the PrimedGun input options, **Calibration** for tracking and cannon alignment,
-and the in-headset menu to make changes while playing. The native build uses
-its own launcher and OpenXR controls; see [the launcher guide](launcher/README.md)
-for settings and transfer details.
-
-## Links
-
-- [PrimedGun 2.0 — iChris4](https://github.com/iChris4/MetroidPrimePortVR)
-- [PrimedGun Legacy — Nobbie](https://github.com/Nobbie248/PrimedGun)
-- [Dolphin VR Discord](https://discord.gg/GdmffzCTrh)
-- [Flat2VR Modding Discord](https://discord.gg/flat2vr)
-
-## Randomizer and Archipelago Multiworld
-
-- **Randomizer** — Generate your own randomizer games
-- **Archipelago multiworld** — Generate a game in archipelago with the [Metroid Prime APWorld](https://github.com/UltiNaruto/MetroidAPrime) and host it. Open F1 > Archipelago, enter the server (`host:port`), your
-  slot name and the password if any, and connect; no seed file is needed. Each seed and slot gets its own separate save, checks made
-  offline are sent on the next connect, chat with command support, DeathLink.
-
-## Downloads
-
-Check the [PrimedGun 2.0 releases page](https://github.com/iChris4/MetroidPrimePortVR/releases)
-for available builds. Every build needs your own disc image.
-
-The underlying native port supports the following package formats; consult
-each release for the files provided.
-
-## Building
-
-### Windows VR and Launcher
-
-Use an MSVC developer shell with CMake 3.25+, Ninja, a C++20 toolchain, and
-Qt 6.5+. Replace the Qt path with your local installation:
+As PrimedGun (see [README.PrimedGun.md](README.PrimedGun.md#building)): an MSVC developer shell, CMake 3.25+, Ninja,
+clang-cl, Qt 6.5+ for the launcher.
 
 ```bat
-cmake -S . -B build/vr -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo ^
+cmake -S . -B build-win -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo ^
   -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl ^
   -DMP_ENABLE_OPENXR=ON -DMP_BUILD_LAUNCHER=ON ^
-  -DCMAKE_PREFIX_PATH=C:/path/to/Qt/6.5.1/msvc2019_64
-cmake --build build/vr --parallel
+  -DCMAKE_PREFIX_PATH=C:/path/to/Qt/6.8.3/msvc2022_64
+cmake --build build-win --parallel
 ```
 
-The launcher, `PrimedGun.exe`, is built beside `metroid_prime_port.exe`.
-See [launcher/README.md](launcher/README.md) for deployment details.
+The release renames `metroid_prime_port.exe` to `primoid_vr.exe`; the game names its log and crash dump after the
+exe it runs as, and the launcher starts whichever of the two it finds.
 
-### Standalone Meta Quest
+Standalone Meta Quest: not built for Primoid VR 1.0 yet (PrimedGun's Quest build is described in
+[README.PrimedGun.md](README.PrimedGun.md)).
 
-On Windows, install JDK 17, the Android SDK with NDK 29.0.14206865, CMake 3.25+,
-Ninja, Git, and Rust configured for Android ARM64. Then run:
+## Licence
 
-```powershell
-.\quest\Build-Quest.ps1
-```
-
-Add `-Install` to install on an ADB-connected headset. The script builds the
-Quest Gradle project and its OpenXR native library. See the prerequisite and
-signing notes in [quest/Build-Quest.ps1](quest/Build-Quest.ps1).
-
-### Apple Vision Pro
-
-On a Mac with Apple silicon, install Xcode with the visionOS platform, CMake
-3.28+, Ninja, and Rust nightly with `rust-src` (the disc reader builds its
-standard library for visionOS). Then run:
-
-```sh
-visionos/Build-VisionOS.sh --team <TEAMID> --install
-```
-
-It builds Dawn for visionOS, the game as a framework and the SwiftUI launcher
-app, and installs it on the paired headset. `--simulator` builds for the
-visionOS simulator. See [docs/VISIONOS.md](docs/VISIONOS.md).
-
-### Desktop Native Port
-
-For a desktop build, use an MSVC developer shell with CMake 3.25+, Ninja,
-clang-cl and a C++20 toolchain. Aurora and MusyX are vendored; Aurora fetches
-its pinned dependencies on the first configure.
-
-```bat
-cmake -S . -B build/native -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo ^
-  -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl ^
-  -DAURORA_ENABLE_TESTS=OFF -DMP_BUILD_TESTS=ON
-cmake --build build/native --parallel 4
-ctest --test-dir build/native -L port --output-on-failure
-```
-
-### Flat Android Build
-
-```sh
-tools/make_android_keystore.sh          # once; writes android/keystore.properties
-tools/android_apk.sh :app:assembleRelease
-```
-
-## Running
-
-```bat
-build\native\metroid_prime_port.exe "C:\Games\Metroid Prime (USA) (v1.00).iso"
-```
+The decompilation is CC0 (`LICENSE`). PrimedGun's and Primoid VR's own files are GPL-3.0-or-later, as marked in each
+file. Release folders carry the third-party notices in `licenses\`.
 
 ## Credits
 
-### Created by
-
-Nobbie and iChris4
-
-### Quest Port & Early VR Development
-
-**iChris4** — creator of Dolphin ReduX for PC and Quest. Ported PrimedGun to
-Quest, contributed early visor effect fixes, and ported the Metroid Prime
-override from Dolphin Hydra.
-
-### Native Port & Rendering
-
-PrimeDecomp, Odran's MetroidPrimePort, and Aurora. OpenXR stereo rendering,
-head tracking, and PrimedGun controls build on the OpenXR work from Wiicompiled VR.
-
-### Development References
-
-Metroid Prime decompilation project, Metaforce, and PrimeHack.
-
-### Development Assistance
-
-Codex — debugging, system integration, and iterative development.
-
-### Early Playtesting
-
-GeekyGami, Lucaspec72, TorchRing, detective_yoshi, PHA3ESH1FTGAMES,
-retrovideogamer, Samevi, Mochu, VideoGameEsoterica, and VRified Games.
-
-### Quest Playtesting
-
-budwheizzah
-
-### Special Thanks
-
-The Metroid Prime modding community, for the resources and research that helped
-make PrimedGun possible, and the Dolphin team.
-
-### Upstream project acknowledgements
-
-This port would not exist without the work of these projects. Thank you.
-
-**Foundation**
-
-- [PrimeDecomp](https://github.com/PrimeDecomp/prime): the decompilation the game
-  code is built from, and the decompiled Dolphin SDK.
-- [Aurora](https://github.com/encounter/aurora): the GameCube graphics, input and
-  platform layer over SDL3 and WebGPU.
-- [MusyX](https://github.com/AxioDL/musyx): the audio mixer.
-- [nod](https://github.com/encounter/nod): the disc image reader.
-
-**Randomizer and Archipelago**
-
-- [randomprime](https://github.com/aprilwade/randomprime): the room patches for
-  skippable cutscenes and Archipelago pickups, the room and elevator tables, and
-  the custom pickup and door assets are generated from it.
-- The [Metroid Prime APWorld](https://github.com/UltiNaruto/MetroidAPrime): the
-  door table, and the game this client connects to.
-- The Metroid Prime AP PopTracker pack: the Archipelago logic rules.
-- [Archipelago](https://archipelago.gg): the multiworld itself.
-
-**Remastered import**
-
-- [astc-encoder](https://github.com/ARM-software/astc-encoder): the ASTC texture encoder.
-- tegra_swizzle, bcdec_rs and astc-decode, ported to C++ for the texture importer.
-
-**Platform and input**
-
-- [libadrenotools](https://github.com/bylaws/libadrenotools): custom Vulkan drivers on Android.
-- [GamepadMotionHelpers](https://github.com/JibbSmart/GamepadMotionHelpers): gyro
-  calibration and aiming spaces.
-- [Kenney Input Prompts](https://kenney.nl/assets/input-prompts) (CC0): the
-  controller button icons.
-- [Dolphin](https://dolphin-emu.org): the texture pack and save formats the port reads and writes.
-
-**Libraries**
-
-[SDL3](https://libsdl.org), [Dawn](https://dawn.googlesource.com/dawn),
-[Dear ImGui](https://github.com/ocornut/imgui), [RmlUi](https://github.com/mikke89/RmlUi),
-[fmt](https://github.com/fmtlib/fmt), [Abseil](https://abseil.io), [FreeType](https://freetype.org),
-libpng, zlib-ng, [zstd](https://github.com/facebook/zstd), [xxHash](https://github.com/Cyan4973/xxHash),
-[SQLite](https://sqlite.org) and OpenSSL.
-
-## Licensing
-
-PrimeDecomp's original CC0 dedication is restored verbatim in [LICENSE](LICENSE),
-from the Prime 1 snapshot's [original licence commit](https://github.com/rzkowskii/prime/commit/4b87a52c07bf84d77312607be00e74036801af95).
-Original third-party licences remain with their components,
-including [Aurora](extern/aurora/LICENSE) and [MusyX](extern/musyx/LICENSE).
-
-Later PrimedGun files marked GPL-3.0-or-later retain those terms; their full
-licence text is in [GPL-3.0.txt](packaging/licenses/GPL-3.0.txt). The native port's later MIT grant is
-preserved separately in
-[packaging/licenses/native-port-MIT.txt](packaging/licenses/native-port-MIT.txt).
-Neither grant replaces the original component licences or covers Nintendo's
-retail game code or assets. See [NOTICE](NOTICE) for the scope and attributions.
-
-Metroid Prime is a trademark of Nintendo. This project is unaffiliated with
-Nintendo and Retro Studios, and ships no game data.
-
-## Documentation
-
-| Document | What it covers |
-|---|---|
-| `docs/SETTINGS.md` | Every control, setting and environment variable |
-| `docs/NATIVE_PORT.md` | The detailed reference: build options, smoke-test hooks, platform notes |
-| `docs/MODS.md` | HD texture packs and the mods folder |
-| `docs/DREAD_SAMUS.md` | The Metroid Dread Samus model import |
-| `docs/RANDOMIZER.md` | The built-in randomizer |
-| `docs/ARCHIPELAGO.md` | The Archipelago multiworld client |
-| `docs/CONSOLE.md` | The debug console (`MP_CONSOLE`) |
-| `docs/DEBUGGING.md` | Headless debugging with `tools/mprig.py` |
-| `tools/README.md` | What each script in `tools/` does and what runs it |
-| `docs/RELEASING.md` | What a release contains and must carry |
-| `docs/ANDROID.md` | The Android port's status and build |
-| `docs/REMASTERED_EFFECTS.md` | Importing Remastered particle effects |
-| `docs/FRAME_INTERPOLATION.md`, `docs/HIGH_FPS_AUDIT.md` | High frame rate design notes |
-| `decomp/` | The original decompilation's GameCube build and notes (not used by the port) |
-| `PORT_NOTES.md` | Open follow-ups and non-obvious facts |
+- **Primoid VR:** Nishirasu.
+- **PrimedGun 2.0:** Nobbie and iChris4, and everyone credited in [README.PrimedGun.md](README.PrimedGun.md#credits).
+- **Native port and rendering:** Odran's MetroidPrimePort, Aurora, PrimeDecomp.
+- Launcher music: "The Swordman Cage" by Nishirasu.

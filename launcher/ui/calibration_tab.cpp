@@ -92,6 +92,8 @@ void BuildCalibrationTab(TabContext& ctx, QTabWidget* tabs) {
   ctx.Separator(layout);
   layout->addWidget(ctx.Section(QObject::tr("Offset Tuning")));
   auto* resetCalibration = new QPushButton(QObject::tr("Reset Calibration"));
+  // Every Reset here gives Nishirasu's own values when port_settings.my_defaults.ini names the key (SettingsModel).
+  resetCalibration->setToolTip(QObject::tr("Back to your defaults (port_settings.my_defaults.ini)"));
   layout->addWidget(resetCalibration);
   ctx.Separator(layout);
   layout->addWidget(ctx.Section(QObject::tr("Position")));
@@ -109,6 +111,12 @@ void BuildCalibrationTab(TabContext& ctx, QTabWidget* tabs) {
   auto* presetRow = new QHBoxLayout;
   auto* defaultPreset = new QPushButton;
   auto* samusPreset = new QPushButton;
+  // Primoid VR: Nishirasu's cannon position (his port_settings.my_defaults.ini offsets; the values below
+  // are his 2026-11-27 ones, used only when that file lacks a key).
+  auto* nishPreset = new QPushButton(QObject::tr("Nish"));
+  nishPreset->setFixedSize(136, 106);
+  nishPreset->setStyleSheet(QStringLiteral("QPushButton { font-size: 22px; font-weight: bold; color: #ff8a1e; }"
+                                           "QPushButton:hover { color: #ffffff; }"));
   defaultPreset->setIcon(QIcon(QStringLiteral(":/default_arm.png")));
   defaultPreset->setIconSize(QSize(120, 90));
   defaultPreset->setToolTip(QObject::tr("Default arm preset: zero offsets"));
@@ -117,6 +125,7 @@ void BuildCalibrationTab(TabContext& ctx, QTabWidget* tabs) {
   samusPreset->setToolTip(QObject::tr("Samus arm preset"));
   presetRow->addWidget(defaultPreset);
   presetRow->addWidget(samusPreset);
+  presetRow->addWidget(nishPreset);
   presetRow->addStretch();
   layout->addLayout(presetRow);
   layout->addStretch();
@@ -135,7 +144,41 @@ void BuildCalibrationTab(TabContext& ctx, QTabWidget* tabs) {
                     "vr_rot_offset_x", "vr_rot_offset_y", "vr_rot_offset_z"});
   };
   QObject::connect(resetCalibration, &QPushButton::clicked, resetCalibration, resetOffsets);
-  QObject::connect(defaultPreset, &QPushButton::clicked, defaultPreset, resetOffsets);
+  // The Default arm is PrimedGun's zero offsets, set outright: a reset now gives Nishirasu's own defaults.
+  QObject::connect(defaultPreset, &QPushButton::clicked, defaultPreset, [&ctx] {
+    for (const char* key : {"vr_model_offset_x", "vr_model_offset_y", "vr_model_offset_z", "vr_rot_offset_x",
+                            "vr_rot_offset_y", "vr_rot_offset_z"}) {
+      ctx.model.SetFloat(key, 0.0f);
+    }
+    ctx.RefreshAll();
+    ctx.Edited();
+  });
+  struct NishOffset {
+    const char* key;
+    float fallback;
+  };
+  static constexpr NishOffset kNish[] = {{"vr_model_offset_x", 0.0f},  {"vr_model_offset_y", -0.38f},
+                                         {"vr_model_offset_z", 0.07f}, {"vr_rot_offset_x", 0.0f},
+                                         {"vr_rot_offset_y", 0.0f},    {"vr_rot_offset_z", -55.0f}};
+  QStringList nishTip;
+  for (const NishOffset& o : kNish) {
+    nishTip.append(QStringLiteral("%1 = %2").arg(QString::fromLatin1(o.key),
+                                                ctx.model.HasUserDefault(o.key)
+                                                    ? QString::fromStdString(ctx.model.DefaultValue(o.key))
+                                                    : QString::number(o.fallback)));
+  }
+  nishPreset->setToolTip(QObject::tr("Nish's cannon position\n%1").arg(nishTip.join(QLatin1Char('\n'))));
+  QObject::connect(nishPreset, &QPushButton::clicked, nishPreset, [&ctx] {
+    for (const NishOffset& o : kNish) {
+      if (ctx.model.HasUserDefault(o.key)) {
+        ctx.model.Set(o.key, ctx.model.DefaultValue(o.key));
+      } else {
+        ctx.model.SetFloat(o.key, o.fallback);
+      }
+    }
+    ctx.RefreshAll();
+    ctx.Edited();
+  });
   QObject::connect(samusPreset, &QPushButton::clicked, samusPreset, [&ctx] {
     // PrimedGun's Samus arm (platform/vr/vr_settings.cpp ApplyVrSamusArmPreset).
     ctx.model.SetFloat("vr_model_offset_x", 0.0f);

@@ -1,13 +1,45 @@
-// The room environment's loading: reading and parsing a room's file off the render thread,
-// registering its tiles, and the worker that decodes its cubes, volumes and lightmap and
-// hands them to the GPU. See port_room_env_internal.h.
-
 #include "port_room_env_internal.h"
+
+#include <algorithm>
+#include <map>
 
 namespace PortRoomEnv {
 namespace EnvDetail {
 
-// MP_ROOMENV_TIMING=1 logs where Load's time goes.
+std::map<uint32_t, std::chrono::steady_clock::time_point> sPortQueuedAt;
+
+bool StaticEvOverride(uint32_t mrea, float& ev) {
+  static const std::map<uint32_t, float> table = [] {
+    std::map<uint32_t, float> t = {{0xB3C33249u, 5.f}};
+    if (const char* env = port::EnvString("MP_ROOM_STATIC_EV")) {
+      const std::string s(env);
+      size_t at = 0;
+      while (at < s.size()) {
+        const size_t comma = std::min(s.find(',', at), s.size());
+        const std::string item = s.substr(at, comma - at);
+        const size_t eq = item.find('=');
+        if (eq != std::string::npos) {
+          const uint32_t id = uint32_t(std::strtoul(item.substr(0, eq).c_str(), nullptr, 16));
+          const float value = std::strtof(item.substr(eq + 1).c_str(), nullptr);
+          if (value > 0.f) {
+            t[id] = value;
+          } else {
+            t.erase(id);
+          }
+        }
+        at = comma + 1;
+      }
+    }
+    return t;
+  }();
+  const auto found = table.find(mrea);
+  if (found == table.end() || found->second == ev) {
+    return false;
+  }
+  ev = found->second;
+  return true;
+}
+
 bool LoadTiming() {
   static const bool on = port::EnvFloat("MP_ROOMENV_TIMING", 0.f) != 0.f;
   return on;
@@ -17,8 +49,6 @@ double MsSince(std::chrono::steady_clock::time_point t) {
   return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
 }
 
-// Reads and parses a room's file, and averages its cubes, on a thread of its own: the file
-// is up to 40 MB, which stalled the render thread for 140 ms when a room loaded cold.
 Loaded ReadRoomFile(const std::string& path) {
   Loaded loaded;
   std::ifstream in(PortGci::PathFromString(path), std::ios::binary);
@@ -39,7 +69,6 @@ Loaded ReadRoomFile(const std::string& path) {
   return loaded;
 }
 
-// Starts the area's load; Finish completes it on the render thread.
 void Load(uint32_t mrea, Area& area) {
   const std::string path = PortMods::RoomEnvPath(mrea);
   if (path.empty()) {
@@ -57,8 +86,6 @@ void Load(uint32_t mrea, Area& area) {
   }
 }
 
-// Has the worker compose the world texture from the tiles mapped now: every mapped key of
-// every registered area, in one grid (a version 21 file). Called once the tables settle.
 void SubmitWorld() {
   sWorld.dirty = false;
   auto input = std::make_shared<VolumeInput>();
@@ -86,7 +113,6 @@ void SubmitWorld() {
   ++sWorld.gen;
   sWorker.DropVolumes(0);
   if (first == nullptr) {
-    // Nothing is mapped: nothing to sample.
     if (sWorld.volume != 0) {
       GXDestroyPBRVolume(sWorld.volume);
       sWorld.volume = 0;
@@ -101,14 +127,11 @@ void SubmitWorld() {
   sWorker.Submit(job);
 }
 
-// Registers the tiles of the areas that have loaded, in the order Load was called (the order
-// Remastered loads its areas in: the first copy of a tile stays mapped). An area waits for
-// the ones asked for before it, so the order does not depend on which file reads first.
 void RegisterReady() {
   for (;;) {
     uint32_t nextMrea = 0;
     Area* next = nullptr;
-    uint64_t waiting = UINT64_MAX; // the earliest area still loading
+    uint64_t waiting = UINT64_MAX;
     for (auto& [mrea, area] : sAreas) {
       if (area.loadSeq == 0) {
         continue;
@@ -137,8 +160,6 @@ void RegisterReady() {
   }
 }
 
-// Completes a load: takes the file from the loader thread (waiting for it if need be), then
-// does what Load did on the render thread, and sends the area the states it was sent since.
 void Finish(uint32_t mrea, Area& area) {
   if (!area.pending.valid()) {
     return;
@@ -156,6 +177,13 @@ void Finish(uint32_t mrea, Area& area) {
   }
   const auto t1 = std::chrono::steady_clock::now();
   area.file = std::move(loaded.file);
+  {
+    const float imported = area.file.tonemap[0];
+    if (StaticEvOverride(mrea, area.file.tonemap[0])) {
+      PortLog::Write("room env: %08X static EV %g replaced by %g (the import's value is an outlier)\n", mrea,
+                     imported, area.file.tonemap[0]);
+    }
+  }
   if (area.file.tiles != nullptr) {
     area.ownAverage = PortRoomEnvTiles::OwnAverage(*area.file.tiles);
   }
@@ -163,11 +191,9 @@ void Finish(uint32_t mrea, Area& area) {
   for (size_t i = 0; i < area.cubes.size(); ++i) {
     area.cubes[i].average = loaded.average[i];
     area.cubes[i].peak = loaded.peak[i];
-    // Black: nothing to reflect, and no exposure to set by it.
     area.cubes[i].failed = !(area.cubes[i].average > 1e-6f);
   }
   area.volumes.resize(area.file.tiles != nullptr ? 1 : area.file.grids.size());
-  // Before the grades start: what drives them drives the exposure hints too.
   area.hintSnap = area.hints.Load(area.file.fluidHints, area.pendingWater, sExposureSwap);
   StartGrades(mrea, area, area.pendingFluid, area.pendingWater);
   ReplayWorldVolumes(mrea, area);
@@ -192,9 +218,7 @@ void Finish(uint32_t mrea, Area& area) {
     sNextSerial = 1;
   }
   area.settled = true;
-  // The worker makes them all now, so no draw waits for one. The volumes first: until its
-  // area's are made, room geometry is lit as without volumes (see HasVolume). A version 21
-  // file's grid is composed once its tiles are registered (RegisterReady, below).
+  sPortQueuedAt[mrea] = std::chrono::steady_clock::now();
   for (size_t i = 0; i < area.file.grids.size(); ++i) {
     if (area.file.grids[i].average > 0.f) {
       sWorker.Submit({JobKind::Volume, mrea, area.serial, i, &area.file});
@@ -210,11 +234,9 @@ void Finish(uint32_t mrea, Area& area) {
                             lightmap.offset <= area.file.data.size() &&
                             lightmap.length <= area.file.data.size() - lightmap.offset;
   if (lightmapFits && Lightmaps()) {
-    // BC6H wants whole blocks; a device without it gets the colours.
     const bool raw = GXPBRLightmapBC6HSupported() && lightmap.width % 4 == 0 && lightmap.height % 4 == 0;
     sWorker.Submit({JobKind::Lightmap, mrea, area.serial, 0, &area.file, raw});
   }
-  // Drops the cubes' and lightmap's blocks once they are made.
   if (!area.file.cubes.empty() || lightmapFits) {
     sWorker.Submit({JobKind::Keep, mrea, area.serial, 0, &area.file});
   }
@@ -227,8 +249,6 @@ void Finish(uint32_t mrea, Area& area) {
   Invalidate();
 }
 
-// Completes the loads that are ready, and any that must be: the room the camera is in (it
-// draws this frame), and one that has waited so long a draw may need it.
 void FinishLoads() {
   constexpr uint32_t kMaxPendingFrames = 8;
   for (auto& [mrea, area] : sAreas) {
@@ -244,9 +264,6 @@ void FinishLoads() {
   }
 }
 
-// What an area keeps of its file once its cubes and lightmap are made: the grids' points, which
-// SampleGrid reads for models every frame, and the grades' LUTs, handed to Aurora when one
-// is first shown; with where each starts in the copy. The cubes' and lightmap's blocks are left behind.
 void KeepData(const File& file, std::vector<uint8_t>& kept, std::vector<size_t>& offsets) {
   constexpr size_t kPoint = 24;
   size_t bytes = 0;
@@ -269,8 +286,6 @@ void KeepData(const File& file, std::vector<uint8_t>& kept, std::vector<size_t>&
   }
 }
 
-// Decodes a cube into RGBA16Float, every mip of face 0, then face 1 (GXCreatePBRCube); the
-// file has every face of mip 0, then mip 1. On the worker; false when cancelled.
 bool DecodeCube(const File& file, const Cube& cube, std::vector<uint16_t>& texels, const std::atomic<bool>& cancel) {
   std::vector<size_t> mipOffset(cube.mipCount);
   size_t perFace = 0;
@@ -296,9 +311,6 @@ bool DecodeCube(const File& file, const Cube& cube, std::vector<uint16_t>& texel
   return true;
 }
 
-// A room's lightmap as GXCreatePBRLightmap takes it: its blocks as they are when `raw`, else
-// decoded to RGBA16F and halved until a layer has at most kMaxLightmapTexels (a 2888 square
-// of four layers is 267 MB at full size). On the worker; false when cancelled.
 constexpr size_t kMaxLightmapTexels = size_t(1) << 21;
 
 bool MakeLightmap(const File& file, bool raw, Result& out, const std::atomic<bool>& cancel) {
@@ -315,7 +327,6 @@ bool MakeLightmap(const File& file, bool raw, Result& out, const std::atomic<boo
   while (size_t(std::max(map.width >> shift, 1u)) * std::max(map.height >> shift, 1u) > kMaxLightmapTexels) {
     ++shift;
   }
-  // Rounded up, so the edge texels count too (the box loop clamps).
   const uint32_t width = std::max((map.width + (1u << shift) - 1) >> shift, 1u);
   const uint32_t height = std::max((map.height + (1u << shift) - 1) >> shift, 1u);
   const size_t layerBytes = map.length / map.layers;
@@ -333,7 +344,6 @@ bool MakeLightmap(const File& file, bool raw, Result& out, const std::atomic<boo
       std::copy(full.begin(), full.end(), dst);
       continue;
     }
-    // Each texel the average of those under it at full size.
     const uint32_t step = 1u << shift;
     for (uint32_t y = 0; y < height; ++y) {
       for (uint32_t x = 0; x < width; ++x) {
@@ -381,7 +391,13 @@ void Worker::Submit(const Job& job) {
       }
     }
     if (!noThread) {
-      jobs.push_back(job);
+      if (job.kind == JobKind::Volume || job.kind == JobKind::Lightmap) {
+        const auto firstCube =
+            std::find_if(jobs.begin(), jobs.end(), [](const Job& queued) { return queued.kind == JobKind::Cube; });
+        jobs.insert(firstCube, job);
+      } else {
+        jobs.push_back(job);
+      }
       wake.notify_one();
       return;
     }
@@ -482,10 +498,6 @@ bool Worker::Do(const Job& job, Result& out) {
   return false;
 }
 
-// Hands the worker's decoded cubes and filled volumes to the GPU, one a frame: each is
-// megabytes for Aurora to copy and upload, and an area brings several at once. While the
-// room environment is off they wait (nothing would use them), and so does the worker.
-// The world texture's result: a volume made from tiles that have changed hands since is dropped.
 void TakeWorld(Result& result) {
   if (result.gen != sWorld.gen) {
     return;
@@ -500,8 +512,6 @@ void TakeWorld(Result& result) {
   }
   sWorld.grid = std::move(result.grid);
   const Grid& grid = sWorld.grid;
-  // The old volume is destroyed after the new one is created: aurora erases it when the destroy
-  // command is processed (not deferred), so commands already queued that name it still run first.
   const uint32_t oldVolume = sWorld.volume;
   sWorld.volume = sNextVolume++;
   if (sNextVolume == 0) {
@@ -533,12 +543,11 @@ void TakeResults() {
     }
     const auto found = sAreas.find(result.area);
     if (found == sAreas.end() || found->second.serial != result.serial) {
-      continue; // Free drops an area's results, so this does not happen
+      continue;
     }
     Area& area = found->second;
     File& file = area.file;
     if (result.kind == JobKind::Keep) {
-      // The worker has finished with the old bytes: Keep is the area's last job.
       file.data.swap(result.volume);
       for (size_t i = 0; i < file.grids.size(); ++i) {
         file.grids[i].offset = result.offsets[i];
@@ -547,7 +556,7 @@ void TakeResults() {
         file.grades[i].offset = result.offsets[file.grids.size() + i];
       }
       for (Cube& cube : file.cubes) {
-        cube.offset = cube.length = 0; // its blocks are gone
+        cube.offset = cube.length = 0;
       }
       continue;
     }
@@ -562,8 +571,10 @@ void TakeResults() {
         GXDestroyPBRLightmap(area.lightmap);
       }
       area.lightmap = GXCreatePBRLightmap(result.width, result.height, lightmap.layers, format, data, uint32_t(bytes));
-      PortLog::Write("room env: %08X lightmap %u %ux%u x %u layers%s\n", result.area, area.lightmap, result.width,
-                     result.height, lightmap.layers, result.raw ? " (BC6H)" : " (RGBA16F)");
+      const auto queued = sPortQueuedAt.find(result.area);
+      PortLog::Write("room env: %08X lightmap %u %ux%u x %u layers%s, %.0f ms after the area's jobs were queued\n",
+                     result.area, area.lightmap, result.width, result.height, lightmap.layers,
+                     result.raw ? " (BC6H)" : " (RGBA16F)", queued != sPortQueuedAt.end() ? MsSince(queued->second) : -1.0);
       Invalidate();
       gpu = false;
       continue;
@@ -595,11 +606,10 @@ void TakeResults() {
       PortLog::Write("room env: %08X volume %u %ux%ux%u average %g\n", result.area, gpuVolume.id, grid.size[0],
                      grid.size[1], grid.size[2], grid.average);
     }
-    // What Select finds changes with what is on the GPU.
     Invalidate();
     gpu = false;
   }
 }
 
-}  // namespace EnvDetail
-}  // namespace PortRoomEnv
+}
+}

@@ -15,6 +15,7 @@
 #include "vr/vr_visor_dpad.h"
 #include "vr/vr_wrist_visor.h"
 #include "vr/vr_view.h"
+#include "port_log.h"
 #if defined(MP_PLATFORM_VISIONOS)
 #include "vr/visionos/xr_visionos.h"
 #endif
@@ -42,13 +43,12 @@ namespace {
 using screen_math::Quat;
 using screen_math::Vec3;
 
-constexpr int8_t kStickFull = 100;   // PADClamp trims this to the octagon
+constexpr int8_t kStickFull = 100;
 constexpr uint8_t kTriggerFull = 255;
 constexpr float kJumpStickThreshold = 0.55f;
-constexpr uint32_t kGripGraceSamples = 30; // after gameplay starts, like PrimedGun
+constexpr uint32_t kGripGraceSamples = 30;
 constexpr uint32_t kBeamPulseSamples = 8;
 
-// The beam wheel's panel and pick (vr/vr_beam_wheel.h).
 using BeamWheel::Beam;
 
 struct WheelState {
@@ -62,8 +62,6 @@ struct WheelState {
     uint32_t pulse_samples = 0;
 };
 
-// Directional movement: VrPadUpdate's reading of the move stick, for the ticks
-// that follow it (VrDirectionalMove).
 struct MoveState {
     bool owns = false;
     std::array<float, 2> heading{0.0f, 1.0f};
@@ -77,29 +75,25 @@ std::mutex g_mutex;
 VrPadState g_state;
 WheelState g_wheel;
 VisorDpad::Tracker g_visor;
+bool g_walkCarry = false;
 WristVisor::Tracker g_wrist;
 WristVisor::SelectionQueue g_wristRequests;
 int g_wristHover = -1;
 SnapTurn::Tracker g_snap;
-float g_snap_pending = 0.0f; // degrees, positive right: VrTakeSnapTurn's, game thread only
-MoveState g_move;             // game thread only, as the ramp and its tick
+float g_snap_pending = 0.0f;
+MoveState g_move;
 DirectionalMove::Ramp g_move_ramp;
 bool g_move_ramp_ticked = false;
 uint32_t g_move_ramp_tick = 0;
+float g_move_speed_scale = 1.0f;
 bool g_was_active = false;
-bool g_recenter_was_pressed = false; // the right stick click's last state
+bool g_recenter_was_pressed = false;
 bool g_was_gameplay = false;
-bool g_in_game_menu = false; // VrNoteInGameMenu, from the game thread like VrPadUpdate
+bool g_in_game_menu = false;
 uint32_t g_gameplay_samples = 0;
 std::atomic<bool> g_custom_layout{false};
-std::atomic<bool> g_owns_motor{false}; // port 0's rumble goes to the headset controllers
+std::atomic<bool> g_owns_motor{false};
 
-// PADControlMotor's hook. While the headset controllers own port 0, its motor
-// drives their haptics, on or off as PrimedGun's GCPad::SetOutput fed them,
-// instead of the physical pad assigned to that port. Ports 1 and 2 carry the
-// arm cannon's and the grapple arm's rumble meanwhile (vr_rumble.h). The game
-// rumbles no other port, so those two never reach a real pad, not even when
-// the controllers let go in the middle of an effect.
 BOOL ClaimRumbleMotors(u32 chan, u32 cmd) {
     const bool owns = g_owns_motor.load(std::memory_order_relaxed);
     if (chan >= kRumbleChannelCount || (chan == 0 && !owns)) {
@@ -128,9 +122,6 @@ double NowSeconds() noexcept {
     return duration< double >(steady_clock::now().time_since_epoch()).count();
 }
 
-// The guard at the top of CPlayer::UpdateVisorState: a visor press counts only
-// unmorphed, out of a grapple and a grapple point lock, between transitions and
-// outside a scan. Anything else the game drops.
 bool VisorPressAccepted(const CStateManager& mgr, const CPlayer& player, bool allowTransition = false) {
     if (player.GetOrbitState() == CPlayer::kOS_Grapple ||
         TCastToConstPtr< CScriptGrapplePoint >(mgr.GetObjectById(player.GetOrbitTargetId()))) {
@@ -141,8 +132,6 @@ bool VisorPressAccepted(const CStateManager& mgr, const CPlayer& player, bool al
            player.GetPlayerScanState() == CPlayer::kSS_NotScanning;
 }
 
-// The game's control map gives the visors to the D-pad (up combat, right
-// X-ray, down thermal, left scan on the retail disc).
 uint16_t DpadButton(VisorDpad::Dir dir) noexcept {
     switch (dir) {
     case VisorDpad::Dir::Up:
@@ -158,10 +147,7 @@ uint16_t DpadButton(VisorDpad::Dir dir) noexcept {
     }
 }
 
-// A grip "press" per PrimedGun: the squeeze past half travel, or on a Valve
-// Index the grip force / trackpad force against the configured thresholds.
-bool GripPressed(const OpenXRControllerState& hand, const std::string& profile, const PortVrSettings& settings) {
-    const bool index = profile.find("valve/index_controller") != std::string::npos;
+bool GripPressed(const OpenXRControllerState& hand, bool index, const PortVrSettings& settings) {
     if (index) {
         if (settings.grip_inputs_use_trackpad) {
             return hand.trackpad_force > settings.trackpad_press_threshold || hand.trackpad_click;
@@ -181,8 +167,6 @@ void SetBeamCStick(Beam beam, PADStatus& pad) noexcept {
     }
 }
 
-// The beam wheel, run every sample so a release is seen. Returns true while
-// the modifier is held (the wheel owns the weapon hand's B).
 void UpdateWeaponWheel(const OpenXRControllerState& weapon, bool modifier, bool gameplay, PADStatus& pad) {
     WheelState& wheel = g_wheel;
     if (wheel.pulse_samples > 0) {
@@ -211,8 +195,6 @@ void UpdateWeaponWheel(const OpenXRControllerState& weapon, bool modifier, bool 
         wheel.first_sample = true;
         wheel.selected = Beam::None;
     }
-    // The roll-free aim ray against the frozen panel, read from where the
-    // first sample landed: up Power, right Wave, down Ice, left Plasma.
     const std::array<float, 2> aim = BeamWheel::Measure(wheel.panel, pose.position, pose.orientation);
     if (wheel.first_sample) {
         wheel.first_sample = false;
@@ -222,11 +204,9 @@ void UpdateWeaponWheel(const OpenXRControllerState& weapon, bool modifier, bool 
     wheel.selected = BeamWheel::Pick(aim[0] - wheel.zero_x, aim[1] - wheel.zero_y);
 }
 
-// Classic: menus, the map, cutscenes, the morph ball. The plain GameCube
-// layout on the two controllers.
 void ApplyClassic(const OpenXRControllerState& left, const OpenXRControllerState& right, uint32_t weapon_hand,
                   bool morph_ball, const PortVrSettings& settings,
-                  const std::array<std::string, 2>& profiles, PADStatus& pad) {
+                  const std::array<bool, 2>& index_grip, PADStatus& pad) {
     const OpenXRControllerState& weapon = weapon_hand == 1 ? right : left;
     const OpenXRControllerState& off = weapon_hand == 1 ? left : right;
     pad.stickX = ToStick(left.thumbstick_x);
@@ -258,8 +238,6 @@ void ApplyClassic(const OpenXRControllerState& left, const OpenXRControllerState
         pad.analogB = (pad.button & PAD_BUTTON_B) ? 255 : 0;
         return;
     }
-    // In Morph Ball, the weapon hand drops bombs and the off hand unmorphs.
-    // This is independent of primary-button jump; menu bindings stay fixed.
     if (morph_ball ? off.primary : left.primary) pad.button |= PAD_BUTTON_X;
     if (left.secondary) pad.button |= PAD_BUTTON_START;
     if (morph_ball ? weapon.primary : right.primary) pad.button |= PAD_BUTTON_A;
@@ -273,15 +251,18 @@ void ApplyClassic(const OpenXRControllerState& left, const OpenXRControllerState
         pad.triggerRight = kTriggerFull;
     }
     if (settings.grip_inputs_enabled) {
-        if (GripPressed(off, profiles[weapon_hand == 1 ? 0 : 1], settings)) pad.button |= PAD_TRIGGER_Z;
-        if (GripPressed(weapon, profiles[weapon_hand], settings)) pad.button |= PAD_BUTTON_Y;
+        if (!VrOffGripClaimed() && GripPressed(off, index_grip[weapon_hand == 1 ? 0 : 1], settings)) pad.button |= PAD_TRIGGER_Z;
+        if (GripPressed(weapon, index_grip[weapon_hand], settings)) pad.button |= PAD_BUTTON_Y;
     }
 }
 
-// Gameplay and orbit lock: PrimedGun's first-person layout.
+bool s_jumpWasDown = false;
+bool s_visorGripWas = false;
+bool s_visorGripOwned = false;
+
 float ApplyGameplay(const OpenXRControllerState& left, const OpenXRControllerState& right, uint32_t weapon_hand,
                    bool orbit, bool grapple, bool grips_ready, const PortVrSettings& settings,
-                   const std::array<std::string, 2>& profiles, PADStatus& pad) {
+                   const std::array<bool, 2>& index_grip, PADStatus& pad) {
     const OpenXRControllerState& weapon = weapon_hand == 1 ? right : left;
     const OpenXRControllerState& off = weapon_hand == 1 ? left : right;
     const OpenXRControllerState& move = settings.directional_movement_use_right_stick ? right : left;
@@ -289,25 +270,17 @@ float ApplyGameplay(const OpenXRControllerState& left, const OpenXRControllerSta
         : settings.directional_movement_use_right_stick ? left : right;
     const std::array<OpenXRControllerState, 2> hands{left, right};
     const bool custom = settings.custom_layout_enabled;
+    const int off_grip_binding = (weapon_hand == 1 ? 0 : 1) * ControllerLayout::ControlsPerHand + 4;
+    const int grab_binding = custom ? settings.custom_grab : off_grip_binding;
     const auto bound = [&](int binding) {
         if (custom && (binding == settings.custom_beam ||
             (settings.custom_visor_mode == 1 && binding == settings.custom_visor_hold))) return false;
+        if (custom && VrOffGripClaimed() && grab_binding != 0 && binding == grab_binding) return false;
         return ControllerLayout::Pressed(hands, binding, ControllerLayout::Thresholds(settings));
     };
-    const bool modifier = custom ? ControllerLayout::Pressed(hands, settings.custom_beam, ControllerLayout::Thresholds(settings)) : weapon.secondary; // hold + swing
+    const bool modifier = custom ? ControllerLayout::Pressed(hands, settings.custom_beam, ControllerLayout::Thresholds(settings)) : weapon.secondary;
     const bool a_jump = settings.combat_jump_use_primary_button;
 
-    // Forward / back on the move stick. Sideways: the orbit strafe in a lock,
-    // otherwise the look stick's turn. Directional movement takes the move
-    // stick's X for its strafe (VrDirectionalMove), as PrimedGun did; without
-    // it that X turns too, as on the TV. The Y stays on the pad either way:
-    // the game's jump reads it for the jump's arc.
-    //
-    // A grapple has no strafe, and its swing turns on the pad's X
-    // (CPlayer::ApplyGrappleForces), so there the move stick's X turns again.
-    // With the snap turn on it is the only thing that does: the look stick
-    // then only snaps, and a snap waits until the grapple is over. PrimedGun's
-    // lock layout, which L held on the grapple point gave it, did the same.
     float turnSpeedScale = 1.0f;
     pad.stickY = ToStick(move.thumbstick_y);
     if (orbit) {
@@ -315,7 +288,6 @@ float ApplyGameplay(const OpenXRControllerState& left, const OpenXRControllerSta
     } else {
         float turn = settings.directional_movement_enabled && !grapple ? 0.0f : move.thumbstick_x;
         if (!settings.snap_turn_enabled && !modifier) {
-            // Grapple steering stays on the game's ordinary swing input.
             const float sensitivity = grapple ? std::min(settings.look_yaw_sensitivity, 1.0f)
                                               : settings.look_yaw_sensitivity;
             const auto smooth = SmoothTurn::Mix(turn, look.thumbstick_x, sensitivity);
@@ -324,15 +296,11 @@ float ApplyGameplay(const OpenXRControllerState& left, const OpenXRControllerSta
         }
         pad.stickX = ToStick(turn);
     }
-    // Jump: the look stick pushed up, or the weapon hand's primary button
-    // when enabled (A right-handed, X left-handed).
     const auto jumpBinding = [&](int binding) {
         const int part = binding > 0 ? (binding - 1) % 16 + 1 : 0;
         return bound(binding) && !(modifier && part >= 8 && part <= 11);
     };
     const bool stick_jump = look.thumbstick_y > kJumpStickThreshold && !modifier;
-    // Joy-Cons played as controllers have the buttons to spare: the stick and the weapon hand's
-    // primary button (A) both jump, whatever the primary-button setting says.
     bool joycons = false;
 #if defined(MP_PLATFORM_VISIONOS)
     joycons = xr_visionos_hand_tracked_gamepads_claimed();
@@ -340,35 +308,88 @@ float ApplyGameplay(const OpenXRControllerState& left, const OpenXRControllerSta
     const bool jump = custom ? (jumpBinding(settings.custom_jump) || jumpBinding(settings.custom_jump_extra))
                              : joycons ? (weapon.primary || stick_jump)
                                        : a_jump ? weapon.primary : stick_jump;
-    if (jump) {
+    const bool grab_held = custom ? (grab_binding != 0 &&
+                                     ControllerLayout::Pressed(hands, grab_binding, ControllerLayout::Thresholds(settings)))
+                                  : GripPressed(off, index_grip[weapon_hand == 1 ? 0 : 1], settings);
+    static bool s_jumpDashes = false;
+    if (jump && !s_jumpWasDown) {
+        s_jumpDashes = custom && grab_held && !VrOffHandAnchored() && VrDashEnabled();
+    }
+    s_jumpWasDown = jump;
+    const bool jump_dash = jump && s_jumpDashes;
+    if (jump && !jump_dash) {
         pad.button |= PAD_BUTTON_B;
         pad.analogB = kTriggerFull;
     }
-    // Fire on the weapon trigger.
-    if (custom ? bound(settings.custom_shoot) : (Pressed(weapon.trigger_value) || weapon.trigger_click)) {
+    const bool shoot_blocked = custom && (settings.custom_shoot == settings.custom_beam ||
+        (settings.custom_visor_mode == 1 && settings.custom_shoot == settings.custom_visor_hold) ||
+        (VrOffGripClaimed() && grab_binding != 0 && settings.custom_shoot == grab_binding));
+    const float shoot_axis = shoot_blocked ? 0.f
+        : custom ? ControllerLayout::Value(hands, settings.custom_shoot)
+        : (weapon.trigger_analog || weapon.trigger_value > 0.f) ? weapon.trigger_value
+        : weapon.trigger_click ? 1.f : 0.f;
+    const float axis_press = VrShootAxisPress();
+    static bool s_axisShoot = false;
+    s_axisShoot = axis_press > 0.f && shoot_axis > (s_axisShoot ? std::max(axis_press * 0.5f, axis_press - 0.05f) : axis_press);
+    const bool shoot_now = axis_press > 0.f ? s_axisShoot
+        : custom ? bound(settings.custom_shoot) : (Pressed(weapon.trigger_value) || weapon.trigger_click);
+    VrSetShootAxis(shoot_axis);
+    if (shoot_now) {
         pad.button |= PAD_BUTTON_A;
         pad.analogA = kTriggerFull;
     }
-    // Lock / scan on the off trigger.
     if (custom ? bound(settings.custom_lock) : (Pressed(off.trigger_value) || off.trigger_click)) {
         pad.button |= PAD_TRIGGER_L;
         pad.triggerLeft = kTriggerFull;
     }
-    // Morph ball stays on the off hand's primary button (X right-handed,
-    // A left-handed), even when the weapon hand's primary button jumps.
     if (custom ? bound(settings.custom_morph) : off.primary) pad.button |= PAD_BUTTON_X;
-    // Start on the off hand's Y, unless that hand is busy with the menu button
-    // or the weapon modifier is held.
     if (custom ? bound(settings.custom_pause) : (off.secondary && !off.menu && !modifier)) pad.button |= PAD_BUTTON_START;
-    // Grips: map on the off hand, missile on the weapon hand, after the grace.
     if (custom || (settings.grip_inputs_enabled && grips_ready)) {
-        if (custom ? bound(settings.custom_map) : GripPressed(off, profiles[weapon_hand == 1 ? 0 : 1], settings)) pad.button |= PAD_TRIGGER_Z;
-        if (custom ? bound(settings.custom_missile) : GripPressed(weapon, profiles[weapon_hand], settings)) pad.button |= PAD_BUTTON_Y;
+        if (!VrOffGripClaimed() &&
+            (custom ? bound(settings.custom_map) : GripPressed(off, index_grip[weapon_hand == 1 ? 0 : 1], settings))) pad.button |= PAD_TRIGGER_Z;
+        if (custom ? bound(settings.custom_missile) : GripPressed(weapon, index_grip[weapon_hand], settings)) pad.button |= PAD_BUTTON_Y;
+    }
+    const bool autofire_bound = custom && settings.custom_autofire != 0;
+    const bool shoot_held = custom && shoot_now;
+    const bool autofire_pressed = autofire_bound && bound(settings.custom_autofire);
+    if (autofire_pressed && shoot_held) pad.button |= PAD_BUTTON_Y;
+    VrSetFireInputs(autofire_bound, autofire_pressed && !shoot_held, grab_held);
+    const bool stomp = custom && settings.custom_stomp != 0 &&
+                       ControllerLayout::Pressed(hands, settings.custom_stomp, ControllerLayout::Thresholds(settings)) &&
+                       VrStompEnabled();
+    VrSetStompInput(stomp);
+    VrSetDashInput((custom && settings.custom_dash != 0 &&
+                    ControllerLayout::Pressed(hands, settings.custom_dash, ControllerLayout::Thresholds(settings))) ||
+                       jump_dash,
+                   move.thumbstick_x, move.thumbstick_y);
+    VrSetKickInput(custom && settings.custom_kick != 0 &&
+                   ControllerLayout::Pressed(hands, settings.custom_kick, ControllerLayout::Thresholds(settings)));
+    {
+        const int bind = custom ? VrMetroidBinding() : 0;
+        const bool down = bind != 0 && ControllerLayout::Pressed(hands, bind, ControllerLayout::Thresholds(settings));
+        const bool sharesMenu = bind != 0 && ((settings.custom_menu_long_press && bind == settings.custom_menu) ||
+                                              bind == settings.custom_height);
+        static bool s_metroidWas = false;
+        static std::chrono::steady_clock::time_point s_metroidDown{};
+        static std::chrono::steady_clock::time_point s_metroidPulseUntil{};
+        const auto now = std::chrono::steady_clock::now();
+        bool held = down;
+        if (sharesMenu) {
+            if (down && !s_metroidWas) {
+                s_metroidDown = now;
+            } else if (!down && s_metroidWas &&
+                       std::chrono::duration<float>(now - s_metroidDown).count() < settings.custom_menu_hold_seconds) {
+                s_metroidPulseUntil = now + std::chrono::milliseconds(100);
+            }
+            held = now < s_metroidPulseUntil;
+        }
+        s_metroidWas = down;
+        VrSetMetroidInput(held);
     }
     return turnSpeedScale;
 }
 
-} // namespace
+}
 
 void VrPadUpdate(const CStateManager* mgr) noexcept {
     PortVrSettings settings = GetVrSettings();
@@ -388,11 +409,14 @@ void VrPadUpdate(const CStateManager* mgr) noexcept {
     if (!controllers) {
         if (g_was_active) {
             PADClearVirtualStatus(0);
-            // The motor goes back to port 0's pad, and the headset stops.
             g_owns_motor.store(false, std::memory_order_relaxed);
             OpenXRClearRumble();
             g_was_active = false;
         }
+        VrClearGameplayInputs();
+        s_jumpWasDown = false;
+        s_visorGripWas = false;
+        s_visorGripOwned = false;
         std::lock_guard lock(g_mutex);
         g_state = {};
         g_wheel = {};
@@ -406,8 +430,6 @@ void VrPadUpdate(const CStateManager* mgr) noexcept {
         return;
     }
     if (!g_was_active) {
-        // The pad that had port 0 may be mid-pulse, and its stop would now
-        // reach the headset instead: stop it before the controllers take over.
         PADControlMotor(0, PAD_MOTOR_STOP_HARD);
         OpenXRClearRumble();
         PADSetMotorCallback(ClaimRumbleMotors);
@@ -415,7 +437,6 @@ void VrPadUpdate(const CStateManager* mgr) noexcept {
     }
     g_was_active = true;
 
-    // The mapping, from the game's own state.
     bool gameplay = false;
     bool morph_ball = false;
     bool orbit = false;
@@ -434,7 +455,7 @@ void VrPadUpdate(const CStateManager* mgr) noexcept {
             const CPlayer::EPlayerOrbitState state = player->GetOrbitState();
             orbit = state == CPlayer::kOS_OrbitObject || state == CPlayer::kOS_ForcedOrbitObject ||
                     state == CPlayer::kOS_OrbitPoint || state == CPlayer::kOS_OrbitCarcass;
-            grapple = state == CPlayer::kOS_Grapple; // from the pull to the jump off
+            grapple = state == CPlayer::kOS_Grapple;
             visor_press_accepted = VisorPressAccepted(*mgr, *player);
             visor_changing = mgr->GetPlayerState()->GetIsVisorTransitioning();
         }
@@ -449,7 +470,7 @@ void VrPadUpdate(const CStateManager* mgr) noexcept {
     const bool grips_ready = g_gameplay_samples >= kGripGraceSamples;
 
     const uint32_t weapon_hand = settings.use_right_hand ? 1u : 0u;
-    unsigned wristOwned = 1u; // Combat visor is always available.
+    unsigned wristOwned = 1u;
     if (mgr && mgr->GetPlayerState()) {
         const auto& playerState = *mgr->GetPlayerState();
         if (playerState.HasPowerUp(CPlayerState::kIT_ScanVisor)) wristOwned |= 4u;
@@ -463,17 +484,13 @@ void VrPadUpdate(const CStateManager* mgr) noexcept {
     g_wristHover = wristHover;
     if (!wristActive) g_wristRequests.Reset();
     if (wrist.selected >= 0) g_wristRequests.Submit(WristVisor::VisorForSlot[wrist.selected], NowSeconds());
-    // Remove the selection press before either legacy or custom bindings see it.
     if (wrist.consume) WristVisor::ConsumeSelection(snapshot, weapon_hand);
-    // While focused on the wrist, the other hand's primary must not fall through
-    // to a legacy/custom action (such as Morph Ball forcing a visor change).
     if (wrist.hover >= 0) snapshot.controllers[1u - weapon_hand].primary = false;
-    const uint32_t visor_hand = settings.custom_layout_enabled ? settings.custom_visor_hand : weapon_hand == 1 ? 0u : 1u; // PrimedGun's D-pad hand: the off hand
+    const uint32_t visor_hand = settings.custom_layout_enabled ? settings.custom_visor_hand : weapon_hand == 1 ? 0u : 1u;
     OpenXRControllerState left = snapshot.controllers[0];
     OpenXRControllerState right = snapshot.controllers[1];
     const OpenXRControllerState& weapon = snapshot.controllers[weapon_hand];
 
-    // The visor gesture, in gameplay only (PrimedGun: first person, unmorphed).
     VisorDpad::Output visor;
     {
         const OpenXRControllerState& hand = snapshot.controllers[visor_hand];
@@ -499,10 +516,27 @@ void VrPadUpdate(const CStateManager* mgr) noexcept {
             }
         }
         if (wrist.hover >= 0 || wrist.consume) { in.armed = false; g_visor.Reset(); }
-        visor = g_visor.Update(in);
+        {
+            static bool s_zoneWas = false;
+            const uint32_t move_hand = settings.directional_movement_use_right_stick ? 1u : 0u;
+            const float stick = std::sqrt(in.stick_x * in.stick_x + in.stick_y * in.stick_y);
+            const bool holdMode = settings.custom_layout_enabled && settings.custom_visor_mode == 1;
+            const bool walking = move_hand == visor_hand && !holdMode &&
+                                 stick > std::min(settings.directional_movement_deadzone, in.deadzone);
+            if (in.armed && in.near_head && !s_zoneWas && walking && !g_walkCarry) {
+                g_walkCarry = true;
+                PortLog::Write("[vr] visor zone entered while walking: the stick keeps walking until it is let go\n");
+            }
+            if (g_walkCarry && stick < in.deadzone * 0.5f) g_walkCarry = false;
+            if (g_walkCarry) {
+                in.stick_x = 0.0f;
+                in.stick_y = 0.0f;
+            }
+            visor = g_visor.Update(in);
+            if (!visor.zone) g_walkCarry = false;
+            s_zoneWas = visor.zone;
+        }
     }
-    // The snap turn, on the look stick before the visor gesture takes it:
-    // PrimedGun keeps a flick made at the head from counting afterwards.
     {
         const uint32_t look_hand = settings.custom_layout_enabled ? settings.custom_look_hand : settings.directional_movement_use_right_stick ? 0u : 1u;
         const OpenXRControllerState& hand = snapshot.controllers[look_hand];
@@ -524,12 +558,6 @@ void VrPadUpdate(const CStateManager* mgr) noexcept {
             g_snap_pending = 0.0f;
         }
     }
-    // Directional movement: the move stick read along its controller's heading
-    // (or the head's), for the ticks' CPlayer::ComputeMovement. In an orbit
-    // lock the stick is the game's orbit strafe, as PrimedGun stood down while
-    // the lock was held on a target, and in a grapple the swing's. With the
-    // off hand at the head nothing walks, whichever stick moves: PrimedGun's
-    // rule too.
     {
         const OpenXRControllerState& hand = settings.directional_movement_use_right_stick ? right : left;
         const OpenXRPoseState& pose =
@@ -539,7 +567,7 @@ void VrPadUpdate(const CStateManager* mgr) noexcept {
                       pose.valid;
         if (g_move.owns) {
             g_move.heading = DirectionalMove::Heading(pose.orientation);
-            if (!visor.zone) {
+            if (!visor.zone || g_walkCarry) {
                 g_move.wish = DirectionalMove::FromStick(g_move.heading, hand.thumbstick_x, hand.thumbstick_y,
                                                          settings.directional_movement_deadzone);
             }
@@ -548,23 +576,60 @@ void VrPadUpdate(const CStateManager* mgr) noexcept {
             g_move.air_accel = settings.directional_movement_air_accel;
         }
     }
-    // While the hand is at the head its stick is the D-pad's alone: no walking,
-    // strafing, turning or jumping from it.
-    if (visor.zone) {
+    if (visor.zone && !g_walkCarry) {
         OpenXRControllerState& hand = visor_hand == 0 ? left : right;
         hand.thumbstick_x = 0.0f;
         hand.thumbstick_y = 0.0f;
     }
+    std::array<bool, 2> index_grip{};
+    for (uint32_t h = 0; h < 2; ++h) {
+        if (h == visor_hand || !settings.custom_layout_enabled) {
+            index_grip[h] = snapshot.interaction_profiles[h].find("valve/index_controller") != std::string::npos;
+        }
+    }
+    {
+        OpenXRControllerState& hand = visor_hand == 0 ? left : right;
+        const bool grip = GripPressed(hand, index_grip[visor_hand], settings);
+        if (grip && !s_visorGripWas && visor.zone) s_visorGripOwned = true;
+        if (!grip) s_visorGripOwned = false;
+        s_visorGripWas = grip;
+        if (s_visorGripOwned) {
+            hand.squeeze_click = false;
+            hand.squeeze_value = 0.0f;
+            hand.squeeze_force = 0.0f;
+            if (index_grip[visor_hand] && settings.grip_inputs_use_trackpad) {
+                hand.trackpad_click = false;
+                hand.trackpad_force = 0.0f;
+            }
+        }
+    }
 
-    // PrimedGun's one-click height set: the right stick click recenters the
-    // immersive origin on where the head is now (position only, no yaw).
-    // PrimedGun ignores it while the visor gesture is up.
     {
         const bool pressed = (settings.custom_layout_enabled
             ? ControllerLayout::Pressed(snapshot.controllers, settings.custom_height, ControllerLayout::Thresholds(settings))
             : right.connected && right.thumbstick_click) && !visor.zone;
+        const bool sharesMenu = settings.custom_layout_enabled && settings.custom_menu_long_press &&
+                                settings.custom_height != 0 && settings.custom_height == settings.custom_menu;
+        const int metroidBind = settings.custom_layout_enabled ? VrMetroidBinding() : 0;
+        const bool sharesMetroid = !sharesMenu && metroidBind != 0 && settings.custom_height == metroidBind;
+        static std::chrono::steady_clock::time_point s_heightDown{};
+        static bool s_heightHoldFired = false;
         if (pressed && !g_recenter_was_pressed) {
+            s_heightDown = std::chrono::steady_clock::now();
+            s_heightHoldFired = false;
+            if (!sharesMenu && !sharesMetroid) {
+                OpenXRRequestRecenter();
+            }
+        } else if (pressed && sharesMetroid && !s_heightHoldFired &&
+                   std::chrono::duration<float>(std::chrono::steady_clock::now() - s_heightDown).count() >=
+                       settings.custom_menu_hold_seconds) {
             OpenXRRequestRecenter();
+            s_heightHoldFired = true;
+        } else if (!pressed && g_recenter_was_pressed && sharesMenu) {
+            const float held = std::chrono::duration<float>(std::chrono::steady_clock::now() - s_heightDown).count();
+            if (held < settings.custom_menu_hold_seconds) {
+                OpenXRRequestRecenter();
+            }
         }
         g_recenter_was_pressed = pressed;
     }
@@ -574,12 +639,16 @@ void VrPadUpdate(const CStateManager* mgr) noexcept {
     float turnSpeedScale = 1.0f;
     if (gameplay) {
         turnSpeedScale = ApplyGameplay(left, right, weapon_hand, orbit, grapple, grips_ready, settings,
-                                       snapshot.interaction_profiles, pad);
+                                       index_grip, pad);
     } else {
-        ApplyClassic(left, right, weapon_hand, morph_ball, settings, snapshot.interaction_profiles, pad);
+        ApplyClassic(left, right, weapon_hand, morph_ball, settings, index_grip, pad);
+        const bool pausedScreen = mgr != nullptr && mgr->GetPlayer() != nullptr &&
+                                  (mgr->GetInMapScreen() || g_in_game_menu);
+        if (!pausedScreen) {
+            VrClearGameplayInputs();
+            s_jumpWasDown = false;
+        }
     }
-    // The beam wheel owns the weapon hand's B while it is held; the orbit lock
-    // keeps its L (the game does the locking) and the pad's C-stick is free.
     const bool beamHeld = settings.custom_layout_enabled
         ? ControllerLayout::Pressed(snapshot.controllers, settings.custom_beam, ControllerLayout::Thresholds(settings)) : weapon.secondary;
     UpdateWeaponWheel(weapon, gameplay && beamHeld, gameplay, pad);
@@ -606,6 +675,7 @@ void VrPadUpdate(const CStateManager* mgr) noexcept {
     g_state.wrist_hover = wrist.hover;
     g_state.wrist_owned = wristOwned;
     g_state.visor_zone = visor.zone;
+    g_state.visor_grip = s_visorGripOwned;
     g_state.visor_direction = static_cast<int>(visor.direction);
     g_state.move_owned = g_move.owns;
     g_state.move_moving = g_move.wish.moving;
@@ -623,10 +693,9 @@ float VrTakeSnapTurn() noexcept {
     return turn;
 }
 
+void VrSetMoveSpeedScale(float scale) noexcept { g_move_speed_scale = scale > 0.0f ? scale : 0.0f; }
+
 VrMove VrDirectionalMove(float flatSpeed, bool onGround, float dt, uint32_t tick) noexcept {
-    // The ramp carries on from the tick before, or within a tick (a grapple's
-    // jump-off computes the movement twice); after any gap it starts again
-    // from the speed she has, as PrimedGun's did whenever it stood down.
     if (!g_move_ramp_ticked || (tick != g_move_ramp_tick && tick != g_move_ramp_tick + 1)) {
         g_move_ramp.Reset();
     }
@@ -639,7 +708,7 @@ VrMove VrDirectionalMove(float flatSpeed, bool onGround, float dt, uint32_t tick
         g_move_ramp.Reset();
         return move;
     }
-    const float speed = g_move_ramp.Step(flatSpeed, g_move.speed * g_move.wish.push,
+    const float speed = g_move_ramp.Step(flatSpeed, g_move.speed * g_move.wish.push * g_move_speed_scale,
                                          onGround ? g_move.accel : g_move.air_accel, dt);
     move.moving = true;
     move.right = g_move.wish.right * speed;
@@ -652,10 +721,8 @@ VrPadState GetVrPadState() noexcept {
     return g_state;
 }
 
-// The motor claim is the port claim: VrPadUpdate sets it when the controllers
-// take port 0 and clears it with PADClearVirtualStatus when they let go.
 bool VrCustomLayoutActive() noexcept { return g_custom_layout.load(std::memory_order_relaxed); }
 
 bool VrPadOwnsPort0() noexcept { return g_owns_motor.load(std::memory_order_relaxed); }
 
-} // namespace PortVr
+}

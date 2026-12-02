@@ -7,12 +7,13 @@
 #include <stdexcept>
 
 CRealDvdRequest::~CRealDvdRequest() {
-  // DVDClose drains the worker, including its callback. Do not call the
-  // throwing completion check while unwinding a failed resource load.
   DVDClose(&mFileInfo);
 }
 
 void CRealDvdRequest::WaitUntilComplete() {
+#ifdef TARGET_PC
+  DVDPortPrioritize(&mFileInfo.cb);
+#endif
   while (!CRealDvdRequest::IsComplete()) {
     OSYieldThread();
   }
@@ -46,6 +47,10 @@ int CRealDvdRequest::PortTransferred() {
 
 bool CRealDvdRequest::PortCancelled() {
   return DVDGetCommandBlockStatus(&mFileInfo.cb) == DVD_STATE_CANCELED;
+}
+
+void CRealDvdRequest::PortPrioritize() {
+  DVDPortPrioritize(&mFileInfo.cb);
 }
 #endif
 

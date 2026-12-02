@@ -29,6 +29,8 @@ namespace PrimedGunLauncher {
 class FloatRow;
 class SettingsModel;
 
+inline constexpr char kPrimoidVrVersion[] = "1.0";
+
 struct LauncherPaths {
   QString exeFolder;     // the launcher's folder, which is the game's
   QString gameExe;       // <exe>/metroid_prime_port.exe

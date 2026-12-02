@@ -37,7 +37,7 @@ class CPatterned;
 typedef void (CPatterned::*FTryCommandCallback)(CStateManager& mgr, int arg);
 
 class CPatterned : public CAi {
-  friend struct PortEntitySchema; // save-state field schema (platform/include/port_entity_schema.h)
+  friend struct PortEntitySchema;
 public:
   enum EPatternedAI {
     kC_AtomicAlpha = 0,
@@ -175,14 +175,16 @@ public:
              const EColliderType collider, const EBodyType body, const CActorParameters& params,
              const ECreatureSize kbVariant);
 
-  // CEntity
+#ifdef TARGET_PC
+  ~CPatterned() override;
+#else
   ~CPatterned() override {}
+#endif
   DECLARE_TYPES_MATCH_OR_ACCEPT;
   void PreThink(float dt, CStateManager& mgr) override;
   void Think(float dt, CStateManager& mgr) override;
   void AcceptScriptMsg(EScriptObjectMessage, TUniqueId, CStateManager&) override;
 
-  // CActor
   void PreRender(CStateManager&, const CFrustumPlanes&) override;
   void AddToRenderer(const CFrustumPlanes&, const CStateManager&) const override;
   void Render(const CStateManager&) const override;
@@ -196,11 +198,9 @@ public:
   void DoUserAnimEvent(CStateManager& mgr, const CInt32POINode& node, EUserEventType type,
                        float dt) override;
 
-  // CPhysicsActor
   void CollidedWith(const TUniqueId& id, const CCollisionInfoList& list,
                     CStateManager& mgr) override;
 
-  // CAi
   void Death(CStateManager& mgr, const CVector3f& direction, EScriptObjectState state) override;
   void KnockBack(const CVector3f&, CStateManager&, const CDamageInfo& info, float magnitude,
                  bool direct, const bool inDeferred) override;
@@ -243,7 +243,6 @@ public:
   bool Random(CStateManager& mgr, float arg) override;
   bool FixedRandom(CStateManager& mgr, float arg) override;
 
-  // CPatterned
   virtual void Freeze(CStateManager& mgr, const CVector3f& pos, CUnitVector3f dir, float frozenDur);
   virtual bool KnockbackWhenFrozen() const { return true; }
   virtual void MassiveDeath(CStateManager& mgr);
@@ -271,7 +270,7 @@ public:
   CTransform4f GetLctrTransform(const rstl::string&) const;
 
   EPatrolState GetPatrolState() const { return x2d8_patrolState; }
-  TUniqueId GetDestObj() const { return x2dc_destObj; } // TODO: name?
+  TUniqueId GetDestObj() const { return x2dc_destObj; }
   float GetAverageAttackTime() const { return x304_averageAttackTime; }
   float GetAttackTimeVariation() const { return x308_attackTimeVariation; }
   const bool GetVerticalMovement() const { return x328_25_verticalMovement; }
@@ -298,6 +297,19 @@ public:
   const CBodyController* GetBodyCtrl() const { return x450_bodyController.get(); }
   CKnockBackMgr& KnockBackCtrl() { return x460_knockBackController; }
   const CKnockBackMgr& GetKnockBackCtrl() const { return x460_knockBackController; }
+#ifdef TARGET_PC
+  void PortHold(CStateManager& mgr, const char* why, float lease, float spinDegPerSec);
+  void PortReleaseHold(const char* why);
+  bool PortIsHeld() const { return xPortHoldLease > 0.f; }
+  static void PortSetStagger(bool on, float seconds);
+  bool PortStartRagDoll(CStateManager& mgr, const CVector3f& velocity);
+  bool PortRagDollActive() const { return xPortRagDoll != nullptr; }
+  int PortRagDollPoints() const;
+  bool PortBurning() const { return x401_28_burning; }
+  bool PortRagDollThink(float dt, CStateManager& mgr);
+  void PortRagDollPreRender(CStateManager& mgr, const CFrustumPlanes& frustum);
+  static int PortRagDollCount();
+#endif
 
   CVector3f& MoveVector() { return x310_moveVec; }
   const CVector3f& GetMoveVector() const { return x310_moveVec; }
@@ -375,7 +387,6 @@ public:
   TUniqueId GetConnectedObject(CStateManager& mgr, EScriptObjectState state,
                                EScriptObjectMessage msg);
 
-  // TODO: names?
   bool IsMakingBigStrike() const { return x402_28_isMakingBigStrike; }
   float GetXDamageThreshold() const { return x3d8_xDamageThreshold; }
   float GetDamageDuration() const { return x504_damageDur; }
@@ -499,10 +510,13 @@ protected:
   rstl::optional_object< TCachedToken< CGenDescription > > x54c_iceDeathExplosionParticle;
   CVector3f x55c_moveScale;
 #ifdef TARGET_PC
-  // Remastered's freeze direction (+0x71c) and the scene clock at the freeze (+0x728), which
-  // RenderIcy reads (kb topic/frozen-enemy-icy-render.md).
   CVector3f xPortFreezeDir;
   float xPortFreezeTime;
+  float xPortHoldLease;
+  float xPortHoldSpin;
+  class CPortRagDoll* xPortRagDoll;
+  bool PortHoldThink(float dt, CStateManager& mgr);
+  void PortStaggerOnHit(CStateManager& mgr, const CDamageInfo& info);
 #endif
 };
 NESTED_CHECK_SIZEOF(CPatterned, CPatternNode, 0x24)
@@ -514,4 +528,4 @@ CHECK_SIZEOF(CPatterned, (VERSION >= VERSION_GM8P_00 ? 0x578 : 0x568))
 #define PATTERNED_CAST_TO(CLS, obj) CPatterned::CastTo(TPatternedCast< CLS >(obj))
 #endif
 
-#endif // _CPATTERNED
+#endif

@@ -40,6 +40,14 @@ public:
   // Every key marked resetAll in launcher_keys.
   void ResetAll();
 
+  // Primoid VR: the player's own defaults (<user>/port_settings.my_defaults.ini, Nishirasu 2026-11-27:
+  // his calibration is what a reset gives). Where one is set, ResetToDefault and ResetAll use it instead of
+  // launcher_keys' default. Unknown keys are ignored; values are stored as the game would write them.
+  void SetUserDefaults(const std::map<std::string, std::string, std::less<>>& values);
+  bool HasUserDefault(std::string_view key) const;
+  // What a reset gives the key: the user's default when there is one, else launcher_keys'.
+  std::string DefaultValue(std::string_view key) const;
+
   bool Dirty() const;
   std::vector<std::pair<std::string, std::string>> Changes() const;
   // Writes the changes into `file` (read again just before saving); once the
@@ -53,6 +61,7 @@ public:
 private:
   std::map<std::string, std::string, std::less<>> m_loaded;
   std::map<std::string, std::string, std::less<>> m_current;
+  std::map<std::string, std::string, std::less<>> m_userDefaults;
 };
 
 } // namespace PrimedGunLauncher

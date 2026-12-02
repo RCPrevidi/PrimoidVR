@@ -103,6 +103,11 @@ void AuroraSetStereoDrawRoute(u32 route) {
   GX_WRITE_U8(static_cast<u8>(route));
 }
 
+void AuroraSetStereoEyeMask(u32 mask) {
+  GX_WRITE_AURORA(GX_AURORA_STEREO_EYE_MASK);
+  GX_WRITE_U8(static_cast<u8>(mask & 3u));
+}
+
 void AuroraSetMapBatch(u8 enabled) {
   GX_WRITE_AURORA(GX_AURORA_MAP_BATCH);
   GX_WRITE_U8(enabled != 0);
@@ -134,7 +139,6 @@ void AuroraSetStereoPlacement3DFollowHead(f32 scale, f32 x, f32 y, f32 z, f32 he
 
 void AuroraSetStereoScreenTexMtx(u32 texMtx, u32 pnMtx) {
   GX_WRITE_AURORA(GX_AURORA_STEREO_SCREEN_TEX_MTX);
-  // GX_TEXMTXn = GX_TEXMTX0 + 3n, GX_PNMTXn = 3n; anything else (GX_IDENTITY) ends it.
   const bool valid = texMtx >= GX_TEXMTX0 && texMtx < GX_IDENTITY && pnMtx < GX_TEXMTX0;
   GX_WRITE_U8(valid ? static_cast<u8>((texMtx - GX_TEXMTX0) / 3) : 0xFF);
   GX_WRITE_U8(valid ? static_cast<u8>(pnMtx / 3) : 0);

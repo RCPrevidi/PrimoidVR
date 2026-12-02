@@ -12,8 +12,6 @@
 
 namespace PortRoomGeometryHandedness {
 
-// The view/projection already has the engine's usual winding convention. Only
-// a reflection in this model-to-world transform reverses it a second time.
 template <class Matrix>
 bool Mirrored(const Matrix& m) {
   const double determinant = double(m.Get00()) * (double(m.Get11()) * m.Get22() - double(m.Get12()) * m.Get21()) -
@@ -22,10 +20,6 @@ bool Mirrored(const Matrix& m) {
   return determinant < 0.0;
 }
 
-// GX records culling into each queued pipeline. Preserve its actual state (a
-// shadow or diagnostic pass may have selected another convention), including
-// NONE/ALL, and restore it before the next model. Material/fallback/depth/shadow
-// draws inside this scope all see the same corrected winding.
 class CullScope {
 public:
   explicit CullScope(bool mirrored) {
@@ -46,11 +40,6 @@ private:
   bool changed = false;
 };
 
-// Baking a mirrored instance into a merged CMDL removes its model matrix, so
-// its primitive winding must be corrected in the bytes instead. Triangle strips
-// and fans become triangle lists: reversing a strip in place changes winding
-// only for some vertex counts. Attribute bytes remain attached to their vertex.
-// Unsupported commands reject merging and keep the ordinary scoped draw path.
 inline bool PrimitiveOrder(uint8_t opcode, size_t count, bool mirrored,
                            uint8_t& outputOpcode, std::vector<size_t>& order) {
   outputOpcode = opcode;
@@ -98,7 +87,7 @@ inline bool PrimitiveOrder(uint8_t opcode, size_t count, bool mirrored,
   default:
     return false;
   }
-  outputOpcode = GX_TRIANGLES | (opcode & 7); // retain its vertex format
+  outputOpcode = GX_TRIANGLES | (opcode & 7);
   return true;
 }
 
@@ -107,24 +96,22 @@ struct PrimitiveLayout {
   size_t normalAt = SIZE_MAX;
   size_t positionBase = 0;
   size_t normalBase = 0;
+  size_t uvAt = SIZE_MAX;
+  size_t uvBase = 0;
 };
 
-// Append one merged display-list primitive. Positions start each attribute
-// record as INDEX16; an optional normal index is also INDEX16. Other attribute
-// bytes travel with their vertex unchanged. Validate before appending so a bad
-// source layout/index can fall back to an ordinary draw without partial output.
 inline bool AppendPrimitive(uint8_t opcode, size_t count, std::span<const uint8_t> vertices,
                             const PrimitiveLayout& layout, bool mirrored, std::vector<uint8_t>& out) {
   constexpr size_t kMaxVertices = 0xffff;
   const size_t stride = layout.stride;
   const bool normals = layout.normalAt != SIZE_MAX;
+  const bool uvs = layout.uvAt != SIZE_MAX;
   if (count == 0 || count > kMaxVertices || stride < 2 || count > SIZE_MAX / stride ||
       vertices.size() != count * stride || layout.positionBase > kMaxVertices ||
-      (normals && (layout.normalAt < 2 || layout.normalAt > stride - 2 || layout.normalBase > kMaxVertices))) {
+      (normals && (layout.normalAt < 2 || layout.normalAt > stride - 2 || layout.normalBase > kMaxVertices)) ||
+      (uvs && (layout.uvAt < 2 || layout.uvAt > stride - 2 || layout.uvBase > kMaxVertices))) {
     return false;
   }
-  // The writer normally reads a separate CMDL. Reject an aliased source span
-  // rather than letting output growth invalidate its source records.
   if (!out.empty()) {
     const uintptr_t source = reinterpret_cast<uintptr_t>(vertices.data());
     const uintptr_t destination = reinterpret_cast<uintptr_t>(out.data());
@@ -145,7 +132,8 @@ inline bool AppendPrimitive(uint8_t opcode, size_t count, std::span<const uint8_
   };
   for (size_t i = 0; i < count; ++i) {
     if (readIndex(i * stride) > kMaxVertices - layout.positionBase ||
-        (normals && readIndex(i * stride + layout.normalAt) > kMaxVertices - layout.normalBase)) {
+        (normals && readIndex(i * stride + layout.normalAt) > kMaxVertices - layout.normalBase) ||
+        (uvs && readIndex(i * stride + layout.uvAt) > kMaxVertices - layout.uvBase)) {
       return false;
     }
   }
@@ -158,8 +146,6 @@ inline bool AppendPrimitive(uint8_t opcode, size_t count, std::span<const uint8_
   if (out.max_size() - out.size() < headerBytes ||
       outputCount > (out.max_size() - out.size() - headerBytes) / stride) return false;
   for (size_t first = 0; first < outputCount;) {
-    // Reflected fans/strips become lists. 65535 is a whole number of triangles,
-    // so splitting here preserves connectivity even for the largest GX input.
     const size_t chunk = std::min(outputCount - first, kMaxVertices);
     out.push_back(outputOpcode);
     out.push_back(uint8_t(chunk >> 8));
@@ -175,10 +161,11 @@ inline bool AppendPrimitive(uint8_t opcode, size_t count, std::span<const uint8_
       };
       writeIndex(0, layout.positionBase);
       if (normals) writeIndex(layout.normalAt, layout.normalBase);
+      if (uvs) writeIndex(layout.uvAt, layout.uvBase);
     }
     first += chunk;
   }
   return true;
 }
 
-} // namespace PortRoomGeometryHandedness
+}

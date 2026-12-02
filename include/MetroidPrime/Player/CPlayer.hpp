@@ -18,8 +18,6 @@
 #ifdef TARGET_PC
 #include <cstdint>
 
-// The port's retained Remastered physics object state (platform seam): see
-// RetainedResult in port_remastered_ground_policy.h for the source contract.
 #include "port_remastered_ground_policy.h"
 #include "port_remastered_ground_rider.h"
 #endif
@@ -40,7 +38,7 @@ enum EPlayerMovementState {
 };
 
 class CPlayer : public CPhysicsActor, public TOneStatic< CPlayer > {
-  friend struct PortEntitySchema; // save-state field schema (platform/include/port_entity_schema.h)
+  friend struct PortEntitySchema;
   friend class CMorphBall;
 
   struct CVisorSteam {
@@ -59,10 +57,6 @@ class CPlayer : public CPhysicsActor, public TOneStatic< CPlayer > {
   public:
     CVisorSteam();
     CVisorSteam(float targetAlpha, float alphaInDur, float alphaOutDur, CAssetId tex);
-    // : x0_curTargetAlpha(targetAlpha)
-    // , x4_curAlphaInDur(alphaInDur)
-    // , x8_curAlphaOutDur(alphaOutDur)
-    // , xc_tex(tex) {}
     CAssetId GetTextureId() const { return xc_tex; }
     void SetSteam(float targetAlpha, float alphaInDur, float alphaOutDur, CAssetId txtr,
                   bool affectsThermal);
@@ -108,7 +102,7 @@ public:
     kOS_OrbitObject,
     kOS_OrbitPoint,
     kOS_OrbitCarcass,
-    kOS_ForcedOrbitObject, // For CMetroidBeta attack
+    kOS_ForcedOrbitObject,
     kOS_Grapple,
   };
   enum ESurfaceRestraints {
@@ -191,14 +185,12 @@ public:
           CVector3f playerScale, float mass, float stepUp, float stepDown, float ballRadius,
           const CMaterialList& ml);
 
-  // CEntity
   ~CPlayer() override;
   DECLARE_TYPES_MATCH_OR_ACCEPT;
   void PreThink(float dt, CStateManager& mgr) override;
   void Think(float dt, CStateManager& mgr) override;
   void AcceptScriptMsg(EScriptObjectMessage msg, TUniqueId uid, CStateManager& mgr) override;
 
-  // CActor
   void PreRender(CStateManager&, const CFrustumPlanes&) override;
   void AddToRenderer(const CFrustumPlanes&, const CStateManager&) const override;
   void Render(const CStateManager&) const override;
@@ -214,7 +206,6 @@ public:
   CVector3f GetHomingPosition(const CStateManager&, float) const override;
   void FluidFXThink(EFluidState, CScriptWater&, CStateManager&) override;
 
-  // CPhysicsActor
   const CCollisionPrimitive* GetCollisionPrimitive() const override;
   CTransform4f GetPrimitiveTransform() const override;
   void CollidedWith(const TUniqueId& id, const CCollisionInfoList& list,
@@ -223,7 +214,6 @@ public:
   float GetStepUpHeight() const override;
   float GetWeight() const override;
 
-  // CPlayer
   virtual bool IsTransparent() const;
 
   void EnableLeaveMorphBall(bool enabled) { x590_leaveMorphballAllowed = enabled; }
@@ -249,9 +239,8 @@ public:
   void SetHudDisable(float staticTimer, float outSpeed = skDefaultHudFadeOutSpeed,
                      float inSpeed = skDefaultHudFadeInSpeed);
 
-  void IncrementEnvironmentDamage(); // name?
-  void DecrementEnvironmentDamage(); // name?
-  // GetMovementDirection2D__7CPlayerCFv ??
+  void IncrementEnvironmentDamage();
+  void DecrementEnvironmentDamage();
   void SetOrbitState(EPlayerOrbitState state, CStateManager& mgr);
   void SetOrbitTargetId(TUniqueId id, CStateManager& mgr);
   void TryToBreakOrbit(TUniqueId id, EOrbitBrokenType type, CStateManager& mgr);
@@ -307,14 +296,11 @@ public:
   void UpdateGunTransform(const CVector3f& gunPos, CStateManager& mgr);
 #ifdef TARGET_PC
   CVector3f PortAnchorGunDown(const CVector3f& pos, CStateManager& mgr) const;
+  ushort PortHardLandSfx(CStateManager& mgr);
   TUniqueId PortPlayerHint() const { return x830_playerHint; }
   int PortPlayerHintCount() const { return x838_playerHints.size(); }
   bool PortControlDirOverride() const { return x9c4_30_controlDirOverride; }
   const CVector3f& PortControlDirFlat() const { return x54c_controlDirFlat; }
-  // The retained Remastered persisted physics object state (state+0x13c). Port-only, never
-  // serialized: the source never restores it either (CPhysicsState's ctor writes 0 and no
-  // load path touches it, MOVER-SELECTION.md §3), so a rebuilt player starts at the default
-  // 0/valid below and nothing stale survives a save-state load.
   const PortRemasteredGround::RetainedResult& PortRetainedObjectState() const {
     return xa34_retainedObjectState;
   }
@@ -324,27 +310,9 @@ public:
   void PortInvalidateRetainedObjectState() {
     xa34_retainedObjectState = PortRemasteredGround::RetainedInvalidate();
   }
-  // Read-only mover-entry counter: how many ticks actually entered
-  // CGameCollision::MoveGroundedRemastered for THIS player (docs/REMASTERED_MOVEMENT.md). It is
-  // the only way to tell "ground replacement is wired" from "ground replacement is silently
-  // disabled": the dynamic-contact fallback, a morph-ball tick, a save-state load or the
-  // retained-state dispatch all stand the Remastered ground mover aside without any
-  // visible symptom. Monotonic, cumulative, per player, for the process lifetime (a
-  // save-state load rebuilds/teleports the player but does not reset it), never
-  // serialized and never read by the mover. NOT a source quantity and NOT a simulation
-  // tick: the source has no such counter, it does not advance on retail, airborne,
-  // morph-ball, dyn-fallback or paused ticks, and it must never be used as a clock.
   uint32_t PortGroundMoverRuns() const { return xa38_groundMoverRuns; }
   void PortNoteGroundMoverRun() { ++xa38_groundMoverRuns; }
-  // Remastered grounded mover on moving platforms (issue #117, slice 1). The rider
-  // controller the mover sets after its snap (SetRiderController 0xc1631c), decayed at the
-  // end of every movement tick (PortEndMovementTick). Port-only, never serialized: a
-  // save-state load clears it (PortResetRiderState).
   PortRemasteredGroundRider::RiderController& PortRider() { return xa3c_rider; }
-  // Exactly one platform carry per tick (PortRemasteredGroundRider::PlanCarry): retail
-  // CScriptPlatform::MoveRiders runs in PreThink, before the player's mover is chosen, so it
-  // defers the player's carry when the previous movement tick ran a carry-owning Remastered
-  // mover (admitted grounded or airborne), and the tick's actual mover then applies or drops it.
   bool PortDefersRiderCarry() const {
     return PortRemasteredGroundRider::DeferRetailCarry(xa44_lastTickRemasteredCarry);
   }
@@ -355,26 +323,18 @@ public:
   bool PortRetailRiderCarried(uint tick) const { return xa48_retailCarryTick == tick; }
   void PortApplyDeferredRiderCarry(uint tick);
   void PortDropDeferredRiderCarry() { xa4c_deferredCarryCount = 0; }
-  // A save-state load (PortSaveState::Place): no rider, no deferred carry, and the next tick
-  // is not a carry-owning Remastered one, so nothing from before the load carries across it.
   void PortResetRiderState() {
     xa3c_rider = PortRemasteredGroundRider::RiderController();
     xa44_lastTickRemasteredCarry = false;
     xa4c_deferredCarryCount = 0;
     xad4_carriedYaw = 0.f;
   }
-  // The yaw a Remastered mover's rider carry turned the player by this tick (a rotating
-  // platform, PredictMotion 0xc23e40), noted only when it reached the orientation.
-  // UpdateMouseAim takes it once, so free mouse look turns with the platform instead of
-  // setting the old heading back.
   void PortNoteCarriedYaw(float yaw) { xad4_carriedYaw += yaw; }
   float PortTakeCarriedYaw() {
     const float yaw = xad4_carriedYaw;
     xad4_carriedYaw = 0.f;
     return yaw;
   }
-  // After the player's move each running tick: a deferred carry no mover consumed (the
-  // player did not move this tick) is applied, as retail would have, then the rider decays.
   void PortEndMovementTick(uint tick);
 #endif
   const CTransform4f& GetFirstPersonCameraTransform(CStateManager& mgr) const;
@@ -385,25 +345,20 @@ public:
   void Update(float dt, CStateManager& mgr);
   bool MouseControlsAllowed(const CStateManager& mgr) const;
   bool MouseLookIsFree(const CStateManager& mgr) const;
-  // port: lock-on free aim, a combat lock a pointer moves under (and, under pointer aim,
-  // any empty lock).
   bool PortLockFreeAim(const CStateManager& mgr) const;
-  // port: whether the free-aim crosshair is forced open (not over Trilogy's own cursor).
   bool PortAimCrosshairsOpen(const CStateManager& mgr) const;
-  // port: direct aim, locked onto an empty orbit point (keeps the camera pitch).
   bool PortEmptyLockKeepsPitch(const CStateManager& mgr) const;
   void UpdateMouseAim(CStateManager& mgr);
-  void UpdateTouchLook(float dt, CStateManager& mgr); // port
+  void UpdateTouchLook(float dt, CStateManager& mgr);
   void PortVrSnapTurn(CStateManager& mgr);
   bool PortVrPlayerSteers(const CStateManager& mgr) const;
+  bool PortVrClimbHold(const CFinalInput& input, CStateManager& mgr);
   void UpdateMorphBallTransition(float dt, CStateManager& mgr);
   void UpdateAimTarget(CStateManager& mgr);
   void UpdateAimTargetTimer(float dt);
   void UpdateOrbitModeTimer(float dt);
 #ifdef TARGET_PC
-  // Trilogy's lock fade in [0, 1] (player +0x11A4): 0 free, 1 fully locked.
   float PortTriOrbitFade() const;
-  // Issue #243: the lock-on target beside the current one on screen (dir > 0 right).
   TUniqueId PortCycleOrbitTarget(int dir, CStateManager& mgr) const;
 #endif
   void UpdateOrbitPreventionTimer(float dt);
@@ -426,8 +381,6 @@ public:
   float GetActualBallMaxVelocity(float dt) const;
 #ifdef TARGET_PC
   void ClampFastMorphGroundVelocity(float dt);
-  // Fast Morph (PortDebug::FastMorph) gives a transition a duration under the
-  // retail 1 s; such a transition hides Samus behind the ball's energy flash.
   bool IsFastMorphTransition() const {
     return x578_morphDuration > 0.f && x578_morphDuration < 1.f;
   }
@@ -446,8 +399,8 @@ public:
   bool CheckSubmerged() const;
   float GetFallingTime() const { return x300_fallingTime; }
   void SetMoveState(NPlayer::EPlayerMovementState state, CStateManager& mgr);
-  void StartLandingControlFreeze(); // name?
-  void EndLandingControlFreeze();   // name?
+  void StartLandingControlFreeze();
+  void EndLandingControlFreeze();
   void AdjustEyeOffset(CStateManager& mgr);
   void SetEyeZBias(float bias);
   float GetEyeOffset() const { return x9c8_eyeZBias; }
@@ -489,7 +442,7 @@ public:
   void SetScanningState(EPlayerScanState state, CStateManager& mgr);
   EPlayerScanState GetPlayerScanState() const { return x3a8_scanState; }
   float GetThreatOverride() const { return xa1c_threatOverride; }
-  void UpdateSlideShowUnlocking(CStateManager& mgr); // name?
+  void UpdateSlideShowUnlocking(CStateManager& mgr);
   bool ValidateScanning(const CFinalInput& input, CStateManager& mgr) const;
   float GetTransitionAlpha(const CVector3f& camPos, float zNear) const;
   void TakeDamage(bool significant, const CVector3f& location, float damage, EWeaponType type,
@@ -503,10 +456,10 @@ public:
   bool IsPlayerDeadEnough() const;
   void SetControlDirectionInterpolation(float time);
   void ResetControlDirectionInterpolation();
-  void DoThink(float dt, CStateManager& mgr);    // name?
-  void DoPreThink(float dt, CStateManager& mgr); // name?
+  void DoThink(float dt, CStateManager& mgr);
+  void DoPreThink(float dt, CStateManager& mgr);
   void SetPlayerHitWallDuringMove();
-  void DoPostCameraStuff(float dt, CStateManager& mgr); // name?
+  void DoPostCameraStuff(float dt, CStateManager& mgr);
   float UpdateCameraBob(float dt, CStateManager& mgr);
   const CPlayerCameraBob* GetCameraBobObject() const { return x76c_cameraBob.get(); }
   CPlayerCameraBob* CameraBobObject() { return x76c_cameraBob.get(); }
@@ -562,7 +515,7 @@ public:
   CVector3f GetHUDOrbitTargetPosition() const;
   TUniqueId GetAttachedActor() const { return x26c_attachedActor; }
   bool IsAttached() const { return GetAttachedActor() != kInvalidUniqueId; }
-  bool GetControlsFrozen() const { return x760_controlsFrozen; } // name?
+  bool GetControlsFrozen() const { return x760_controlsFrozen; }
   float GetDistanceUnderWater() const { return x828_distanceUnderWater; }
   float GetScanTimer() const { return x3ac_scanningTime; }
   bool IsNewScanScanning() const { return x9c6_30_newScanScanning; }
@@ -586,9 +539,7 @@ public:
   void SetTimeSinceJump(float v) { x2a8_timeSinceJump = v; }
   int GetBombJumpCounter() const { return x9d0_bombJumpCount; }
   const CVector3f& GetAssistedTargetAim() const { return x480_assistedTargetAim; }
-  // CPlayer::GetFlipSpiderBallControlY() const weak
-  // CPlayer::GetFlipSpiderBallControlX() const weak
-  float GetDeathTime() const { return x9f4_deathTime; } // name?
+  float GetDeathTime() const { return x9f4_deathTime; }
   void SetAccelerationChangeTimer(float time) { x2d4_accelerationChangeTimer = time; }
 
   bool IsCrosshairsOpen() const { return x9c4_25_showCrosshairs; }
@@ -618,7 +569,6 @@ public:
   float GetGunAlpha() const { return x494_gunAlpha; }
   void SetAttachedActorStruggle(float struggle) { xa28_attachedActorStruggle = struggle; }
 
-  // PlayerHint
   const bool SetAreaPlayerHint(const CScriptPlayerHint& hint, CStateManager& mgr);
   void ResetPlayerHintState(CStateManager& mgr);
   void AddToPlayerHintRemoveList(TUniqueId id, CStateManager& mgr);
@@ -671,8 +621,6 @@ private:
   CVector3f x320_orbitVector;
   float x32c_orbitModeTimer;
 #ifdef TARGET_PC
-  // Port: Trilogy's lock fade timer (player +0x328, fn_8019BDFC). Not x32c, which is retail's
-  // decay-only cooldown.
   float m_triOrbitFadeTimer;
 #endif
   EPlayerZoneInfo x330_orbitZoneMode;
@@ -716,9 +664,9 @@ private:
   float x3e8_horizFreeLookAngleVel;
   float x3ec_freeLookPitchAngle;
   float x3f0_vertFreeLookAngleVel;
-  float mTouchLookPitch = 0.f;     // port: touch-drag free-look pitch target
-  bool mTouchLookActive = false;   // port: touch look owns the free-look state
-  bool mMouseLookButtonHeld = false;  // port: R held under mouse aim (R-jump, issue #252)
+  float mTouchLookPitch = 0.f;
+  bool mTouchLookActive = false;
+  bool mMouseLookButtonHeld = false;
   TUniqueId x3f4_aimTarget;
   CVector3f x3f8_targetAimPosition;
   TReservedAverage< CVector3f, 10 > x404_aimTargetAverage;
@@ -843,13 +791,8 @@ private:
   int xa2c_damageLoopSfxDelayTicks;
   float xa30_samusExhaustedVoiceTimer;
 #ifdef TARGET_PC
-  // Port: the retained Remastered physics object state (see PortRetainedObjectState above).
-  // Default-initialised (0 / valid) by every constructor, as the source ctor does.
   PortRemasteredGround::RetainedResult xa34_retainedObjectState;
-  // Port: the trial ground-mover run counter (see PortGroundMoverRuns above). Default 0;
-  // the source layout is not affected (every check below is inert off-MWERKS).
   uint32_t xa38_groundMoverRuns = 0;
-  // Port: platform riders under the Remastered grounded mover (see PortRider above).
   struct SPortDeferredCarry {
     CVector3f delta;
     CQuaternion rotDelta;
@@ -862,9 +805,6 @@ private:
   uint xa50_deferredCarryTick = ~0u;
   SPortDeferredCarry xa54_deferredCarry[4];
   float xad4_carriedYaw = 0.f;
-  // Port: Remastered's frozen VFX (SPlayerFrozenStateDataShip1 +0x10, CPlayerMP1 +0x10d0), a
-  // HUD billboard that replaces the visor steam while frozen. Its id, the effect (+0x1110)
-  // and the amount bound to its de3a3b53 real (+0x1114).
   CAssetId xPortFrozenFxId = kInvalidAssetId;
   TUniqueId xPortFrozenFx = kInvalidUniqueId;
   float xPortFrozenFxAmount = 0.f;
@@ -873,28 +813,22 @@ private:
   void PortBindFrozenFx(CStateManager& mgr);
 
 public:
-  // Port: Remastered's visor steam (CPlayerMP1::SVisorSteamShip1Parameters), set each frame by
-  // a Steam object a mod's .roomfx gave its SteamMP1 (CScriptSteam).
   struct SPortVisorSteamShip1Params {
-    bool flag;       // +0x0: bind the colour
-    float colour[4]; // +0x4: CColor4f
-    CVector3f dir;   // +0x14: camera-space direction of the steam source
-    float b;         // +0x20: thermal cold scale
-    float i;         // +0x24
-    float s1;        // +0x28: fade-in rate
-    float a;         // +0x2c: fade-out rate
-    float s2;        // +0x30: post-FX scale
-    float g;         // +0x34: second amount's rise rate
-    float h;         // +0x38: its fall rate
+    bool flag;
+    float colour[4];
+    CVector3f dir;
+    float b;
+    float i;
+    float s1;
+    float a;
+    float s2;
+    float g;
+    float h;
   };
-  // CScriptSteamMP1::Think 0xf36498 tail: start the effect, or retarget the running one.
   void PortSetVisorSteamShip1(CAssetId part, const SPortVisorSteamShip1Params& params,
                               CStateManager& mgr);
 
 private:
-  // CPlayerMP1::CVisorSteamShip1 (+0xab0): the HUD billboard (+0x0), active this frame (+0x4),
-  // the first direction (+0x8), current (+0x14) and target (+0x50) parameters, state (+0x8c),
-  // amount (+0x90), time (+0x94) and second amount (+0x98).
   TUniqueId xPortSteamFx = kInvalidUniqueId;
   bool xPortSteamActive = false;
   CVector3f xPortSteamInitDir = CVector3f(0.f, 0.f, 0.f);
@@ -919,4 +853,4 @@ extern const bool gkUseNewPlayerMovement;
 extern const float gkFirstPersonDeathTime;
 extern const float gkBallDeathTime;
 
-#endif // _CPLAYER
+#endif

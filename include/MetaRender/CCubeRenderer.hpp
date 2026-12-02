@@ -64,7 +64,6 @@ private:
     }
     int GetAreaId() const { return x18_areaIdx; }
 
-    // private:
     const rstl::vector< CMetroidModelInstance >* x0_geometry;
     const CAreaRenderOctTree* x4_octTree;
     const rstl::auto_ptr< rstl::vector< TCachedToken< CTexture > > > x8_textures;
@@ -96,17 +95,10 @@ public:
   void DrawUnsortedGeometry(int areaIdx, uint mask, uint targetMask) override;
   void DrawSortedGeometry(int areaIdx, uint mask, uint targetMask) override;
 #ifdef TARGET_PC
-  // Port: an area's sorted pass held back until every area's opaque draws are done
-  // (CStateManager::DrawWorld). Stash moves the queued drawables but the decals and simple
-  // shadows into slot (0..kPortBucketStashSlots-1); Restore puts them back into empty buckets.
-  // The drawables keep their sort distances; the buckets keep the distance range of the whole.
   static const int kPortBucketStashSlots = 10;
   void PortStashBuckets(int slot);
   void PortRestoreBuckets(int slot);
-  // DrawSortedGeometry for the queued drawables only, without the area's world surfaces.
   void PortDrawSortedDrawables(int areaIdx);
-  // Remastered's water sort mode (CGenDescription::xPortWaterSort) for the next sorted
-  // AddDrawable only: 1 sorts it above every water plane, 2 below, 0 from its bounds.
   void PortSetNextWaterSort(u8 mode);
 #endif
   void DrawStaticGeometry(int areaIdx, uint mask, uint targetMask) override;
@@ -159,6 +151,21 @@ public:
 #endif
   void DrawThermalModel(const CModel&, const CColor&, const CColor&, const float*, const float*,
                         const CModelFlags&) override;
+#ifdef TARGET_PC
+  struct SPortVrBodyThermal {
+    const CCubeModel* model = nullptr;
+    uint64_t cannonMask = 0;
+    bool ice = false;
+    float suitMul = 0.f;
+    float suitAdd = 0.f;
+    float grad = 0.f;
+    float glow = 0.f;
+    float iceSuit = 0.f;
+    float iceCannon = 0.f;
+    float gradRows[2][4] = {};
+  };
+  static void PortSetVrBodyThermal(const SPortVrBodyThermal* look);
+#endif
   void DrawModelDisintegrate(const CModel&, const CTexture&, const CColor&, const float*,
                              const float*, float) override;
   void DrawModelFlat(const CModel&, const CModelFlags&, const bool, const float*, const float*) override;
@@ -195,10 +202,12 @@ public:
   void CopyTex(const int, const bool, void*, const GXTexFmt, const bool);
   void DoThermalModelDraw(const CCubeModel&, const CColor&, const CColor&, const float*,
                           const float*, const CModelFlags&);
+#ifdef TARGET_PC
+  void PortDoVrBodyThermalDraw(const CCubeModel& model, const float* pos, const float* nrm, const CModelFlags& flags);
+#endif
   void SetupRendererStates(bool depthWrite);
   void SetupCGraphicsStates();
 #ifdef TARGET_PC
-  // Port: reuse one conservative culling snapshot throughout each world pass.
   void AddWorldSurfaces(CCubeModel& model, const PortSurfaceCulling::Context& culling);
   void HandleUnsortedModel(const CAreaListItem*, CCubeModel&, const PortSurfaceCulling::Context& culling);
 #else
@@ -237,7 +246,7 @@ private:
   TDrawableCallback xa8_drawableCallback;
   const void* xac_drawableCallbackUserData;
   CPlane xb0_viewPlane;
-  uchar xc0_pvsMode; // bool?
+  uchar xc0_pvsMode;
   int xc4_pvsState;
   rstl::optional_object< CPVSVisSet > xc8_pvsVisSet;
   int xe0_pvsAreaIdx;
@@ -283,4 +292,4 @@ CHECK_SIZEOF(CCubeRenderer, 0x31C);
 
 extern CCubeRenderer* gpRender;
 
-#endif // _CCUBERENDERER
+#endif

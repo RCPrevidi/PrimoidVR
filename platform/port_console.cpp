@@ -1,9 +1,3 @@
-// Debug command console: with
-// MP_CONSOLE=<port> (1 = 4777) the game listens on 127.0.0.1 and runs one
-// command per line, e.g. `warp 83F6FF6F 492CBF4A`, `objs EyeBall`, `shot`.
-// Every reply ends with a line `=> ok` or `=> err: <why>`. tools/mpcon.py is
-// the client. Commands that touch the game run inside the state manager's
-// tick, where every object pointer is live; the rest run once per frame.
 #include "port_ap_world.h"
 #include "port_apclient.h"
 #include "port_beam_doors.h"
@@ -100,6 +94,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <fstream>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -124,7 +119,6 @@ void request_screenshot() noexcept;
 
 namespace {
 
-// Frames a game command waits for a state manager tick before giving up.
 constexpr unsigned kTickTimeout = 180;
 constexpr unsigned kWarpTimeout = 6000;
 
@@ -140,27 +134,17 @@ int sClient = -1;
 unsigned sGeneration = 0;
 bool sStarted = false;
 bool sEnabled = false;
-// PortConsoleRun's lines: no client generation is ever this, so replies go to the log.
 constexpr unsigned kLocalGeneration = ~0u;
 constexpr size_t kMaxLocalQueued = 64;
-// PortConsoleRun has queued something: commands run without MP_CONSOLE from then on.
 bool sLocalUsed = false;
 
 #ifndef _WIN32
-// Replies are sent from the game thread, so a client that stops reading must
-// not stall it: each send is non-blocking, a reply waits at most
-// kSendBudgetMs for room without any of it going out, and a client that still
-// has none is cut off (shut down here; the listen thread sees that and
-// closes it).
 constexpr int kSendBudgetMs = 200;
-// A line longer than this is not a command; the client is cut off.
 constexpr size_t kMaxLine = 64 * 1024;
-// Lines waiting for the game; more are answered with an error and dropped.
 constexpr size_t kMaxQueued = 256;
 #endif
 
 #ifndef _WIN32
-// macOS has no MSG_NOSIGNAL; SO_NOSIGPIPE is set on the client socket instead.
 #ifdef MSG_NOSIGNAL
 constexpr int kSendFlags = MSG_NOSIGNAL;
 #else
@@ -182,7 +166,7 @@ void SendRaw(unsigned generation, const std::string& text) {
         send(sClient, text.data() + done, text.size() - done, kSendFlags | MSG_DONTWAIT);
     if (n > 0) {
       done += static_cast< size_t >(n);
-      budget = kSendBudgetMs; // still reading, just slowly
+      budget = kSendBudgetMs;
       continue;
     }
     if (n < 0 && errno == EINTR) {
@@ -210,7 +194,6 @@ void SendRaw(unsigned generation, const std::string& text) {
 }
 
 #ifndef _WIN32
-// "GET / HTTP/1.1" and the like: an upper-case method, a target, a version.
 bool LooksLikeHttp(const std::string& line) {
   const size_t method = line.find(' ');
   if (method == std::string::npos || method == 0) {
@@ -236,7 +219,6 @@ void ListenThread(int listener) {
     }
 #endif
     if (client < 0) {
-      // Out of descriptors and the like do not clear up at once; do not spin.
       if (errno != EINTR) {
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
       }
@@ -269,8 +251,6 @@ void ListenThread(int listener) {
         if (!line.empty() && line.back() == '\r') {
           line.pop_back();
         }
-        // A web page can POST to a loopback port; the request line and headers
-        // would otherwise run as commands. No console client speaks HTTP.
         if (firstLine && LooksLikeHttp(line)) {
           PortLog::Write("[console] HTTP request refused; disconnecting the client\n");
           refused = true;
@@ -307,8 +287,39 @@ void ListenThread(int listener) {
 }
 #endif
 
+void StartScript() {
+  const char* path = port::EnvString("MP_CONSOLE_SCRIPT");
+  if (path == nullptr || path[0] == '\0') {
+    return;
+  }
+  std::thread([file = std::string(path)] {
+    std::ifstream in(file);
+    if (!in) {
+      PortLog::Write("[console] MP_CONSOLE_SCRIPT: cannot open %s\n", file.c_str());
+      return;
+    }
+    PortLog::Write("[console] MP_CONSOLE_SCRIPT: running %s\n", file.c_str());
+    std::string line;
+    int queued = 0;
+    while (std::getline(in, line)) {
+      while (!line.empty() && (line.back() == '\r' || line.back() == ' ')) {
+        line.pop_back();
+      }
+      if (line.empty() || line[0] == '#') {
+        continue;
+      }
+      while (!PortConsoleRun(line)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+      }
+      ++queued;
+    }
+    PortLog::Write("[console] MP_CONSOLE_SCRIPT: %d line(s) queued\n", queued);
+  }).detach();
+}
+
 void Start() {
   sStarted = true;
+  StartScript();
   const char* value = port::EnvString("MP_CONSOLE");
   if (value == nullptr || value[0] == '\0' || std::strcmp(value, "0") == 0) {
     return;
@@ -316,7 +327,6 @@ void Start() {
 #ifdef _WIN32
   PortLog::Write("[console] MP_CONSOLE is not supported on Windows\n");
 #else
-  // MP_CONSOLE=1 (or any non-number) is the default port; a number names one.
   char* end = nullptr;
   const long requested = std::strtol(value, &end, 10);
   int port = 4777;
@@ -350,9 +360,6 @@ void Start() {
 #endif
 }
 
-// ---------------------------------------------------------------------------
-// Command state
-
 enum class Where { Frame, Tick };
 
 struct Command {
@@ -360,7 +367,6 @@ struct Command {
   unsigned generation = 0;
   unsigned startFrame = 0;
   std::string out;
-  // Continuations: a command that spans frames sets these.
   int phase = 0;
   unsigned untilFrame = 0;
   unsigned ticks = 0;
@@ -371,7 +377,7 @@ struct Command {
   size_t shotCount = 0;
   int pickX = 0;
   int pickY = 0;
-  int pickView = 0; // the view `pick` found, to restore
+  int pickView = 0;
 };
 
 bool sHasCommand = false;
@@ -486,8 +492,6 @@ const char* const kItemNames[] = {
 };
 constexpr int kItemCount = sizeof(kItemNames) / sizeof(kItemNames[0]);
 
-// The items a player gives or takes, and their player-facing names; each key is
-// one of kItemNames, which is what the console's LookupName matches.
 constexpr PortConsoleItem kPlayerItems[] = {
     {"PowerBeam", "Power Beam"},       {"ChargeBeam", "Charge Beam"},
     {"IceBeam", "Ice Beam"},           {"WaveBeam", "Wave Beam"},
@@ -527,8 +531,6 @@ std::string WorldName(int index) {
   return PortDiscord::GameTextToUtf8(gpMemoryCard->GetMemoryWorlds()[index].second.GetFrontEndName());
 }
 
-// An object by editor id (hex, as in the level data), by unique id (`u` +
-// decimal index), or by exact debug name.
 CEntity* FindObject(CStateManager& mgr, const std::string& arg) {
   const CObjectList& list = mgr.GetObjectListById(kOL_All);
   const bool byUid = arg.size() > 1 && (arg[0] == 'u' || arg[0] == 'U');
@@ -568,9 +570,6 @@ std::string Describe(CStateManager& mgr, CEntity& ent) {
   return line;
 }
 
-// ---------------------------------------------------------------------------
-// Commands
-
 void CmdWorlds() {
   if (gpMemoryCard == nullptr || gpMemoryCard->GetMemoryWorlds().empty()) {
     return Finish("world list not loaded yet");
@@ -590,15 +589,6 @@ const char* ProbeModeName() {
   return mode >= 0 && mode < 4 ? names[mode] : "unset";
 }
 
-// The `physics` object of `status --json`: state sampled inside the current simulation tick,
-// reported for the movement-parity work (issue #117). These are observations, not assertions
-// about what the mover will do next: `ground_collider` is the kMT_GroundCollider material flag
-// on the player (Remastered drops it in the air), which is NOT the same as being grounded, and
-// the fields say nothing about which mover (retail or Remastered) a later tick will select.
-// `tick` is the tick generation this command is running in (CActor::PortTickGeneration), and
-// `status` runs early in the tick, so most fields are the previous tick's result.
-// Returns the object's members without its braces, for the one-line JSON. Built as a
-// std::string (port_console_physics.h): nothing here can be cut off at a fixed size.
 std::string PhysicsJson(CStateManager& mgr, const CPlayer& player, const CVector3f& pos) {
   static const char* const movement[] = {"on_ground", "jump", "apply_jump", "falling",
                                          "falling_morphed"};
@@ -612,7 +602,7 @@ std::string PhysicsJson(CStateManager& mgr, const CPlayer& player, const CVector
   const unsigned editorId =
       target != nullptr ? static_cast< unsigned >(target->GetEditorId().Value()) : 0u;
   char editor[16];
-  std::snprintf(editor, sizeof(editor), "%08X", editorId); // 8 hex digits and a terminator
+  std::snprintf(editor, sizeof(editor), "%08X", editorId);
   const auto flag = [](bool value) { return value ? "true" : "false"; };
   std::string out = "\"tick\":" + std::to_string(CActor::PortTickGeneration());
   out += ",\"pos\":";
@@ -624,16 +614,6 @@ std::string PhysicsJson(CStateManager& mgr, const CPlayer& player, const CVector
   out += "\",\"ground_collider\":";
   out += flag(player.GetMaterialList().HasMaterial(kMT_GroundCollider));
 #ifdef TARGET_PC
-  // Port-only diagnostics for the Remastered ground mover (docs/REMASTERED_MOVEMENT.md).
-  // Both are read-only observations with no source counterpart:
-  // `ground_mover_runs` is the player's cumulative count of ticks that actually entered
-  // CGameCollision::MoveGroundedRemastered (0 on retail movement, on an airborne or
-  // morph-ball tick, on the dynamic-contact fallback, and while the retained state is
-  // invalid), and `retained_ground_state` is the retained Remastered object state
-  // (0 no floor, 1 grounded) or null when the port has no source-retained value for this
-  // tick. Neither is read by any decision the mover makes, and neither is a simulation
-  // tick: `tick` above is the only generation counter. The getter is TARGET_PC-only, like
-  // the mover it counts.
   out += ",\"ground_mover_runs\":";
   out += std::to_string(player.PortGroundMoverRuns());
   out += ",\"retained_ground_state\":";
@@ -665,9 +645,6 @@ std::string PhysicsJson(CStateManager& mgr, const CPlayer& player, const CVector
   return out;
 }
 
-// `status --json`: one line for scripts (tools/mprig.py). `fade` is true while the in-game fade
-// filter that follows a cinematic skip or a world load (CInGameGuiManager::StartFadeIn: black
-// multiply, lifting over 0.5 s) is still applied, i.e. the screen is not fully visible yet.
 void CmdStatusJson(CStateManager& mgr) {
   const CWorld* world = mgr.GetWorld();
   const CPlayer& player = *mgr.GetPlayer();
@@ -780,7 +757,6 @@ void CmdAreas(CStateManager& mgr) {
         i == current ? "  <- current" : "");
   }
   if (current >= 0 && current < world->GetNumAreas()) {
-    // Remastered's object positions (room files) are area-local: world = this * (-x, z, y).
     const CTransform4f& m = world->GetAreaAlways(TAreaId(current)).GetTM();
     Out("current area transform rows (%.4f %.4f %.4f %.3f) (%.4f %.4f %.4f %.3f) "
         "(%.4f %.4f %.4f %.3f)",
@@ -790,8 +766,6 @@ void CmdAreas(CStateManager& mgr) {
   Finish();
 }
 
-// What CScriptDock does when the player crosses it: the next tick's
-// TravelToArea unloads the areas that are no longer adjacent.
 void CmdEnter(CStateManager& mgr) {
   const CWorld* world = mgr.GetWorld();
   int idx = -1;
@@ -910,7 +884,6 @@ void CmdObj(CStateManager& mgr) {
   Finish();
 }
 
-// Frame command (runs while `hold 1` too): the dump is of the world as the last tick left it.
 void CmdStateDump() {
   if (sCmd.args.size() < 2) {
     return Finish("usage: statedump <file>");
@@ -947,8 +920,6 @@ void CmdSend(CStateManager& mgr) {
   Finish();
 }
 
-// give adds capacity and fills it; take removes capacity (and any amount above
-// it), which also drops a suit.
 void CmdGive(CStateManager& mgr, bool take) {
   if (sCmd.args.size() < 2) {
     return Finish(take ? "usage: take <item> [n]" : "usage: give <item> [n]");
@@ -1021,10 +992,6 @@ void CmdTp(CStateManager& mgr) {
   Finish();
 }
 
-// goto <id> [dist]: stands on the floor dist units (default 6) from an actor, facing it. Saves
-// walking there. Tries the side toward the player first, then around the actor and closer in;
-// a spot needs floor near the actor's height (origins over pits or under the floor don't count)
-// and is preferred with a clear line of sight to it.
 void CmdGoto(CStateManager& mgr) {
   float dist = 6.f;
   if (sCmd.args.size() < 2 || (sCmd.args.size() > 2 && !ParseFloat(sCmd.args[2], dist))) {
@@ -1048,7 +1015,6 @@ void CmdGoto(CStateManager& mgr) {
   const CMaterialFilter solid = CMaterialFilter::MakeIncludeExclude(CMaterialList(kMT_Solid), CMaterialList());
   const CVector3f down(0.f, 0.f, -1.f);
   const CVector3f eye(0.f, 0.f, 1.6f);
-  // The actor's own centre is usually above its origin; aim the sight line there.
   const CVector3f aim = target + CVector3f(0.f, 0.f, 1.f);
   bool found = false;
   bool clear = false;
@@ -1063,8 +1029,6 @@ void CmdGoto(CStateManager& mgr) {
       if (!floor.IsValid()) {
         continue;
       }
-      // A metre up: the ray can stop on a solid face a little under the surface the player stands
-      // on (Main Plaza's catwalk, 0.43 lower), and a player placed inside it is pushed off the edge.
       const CVector3f stand = top + down * floor.GetTime() + CVector3f(0.f, 0.f, 1.f);
       const CVector3f sight = aim - (stand + eye);
       const bool see = !sight.CanBeNormalized() ||
@@ -1088,7 +1052,6 @@ void CmdGoto(CStateManager& mgr) {
   Finish();
 }
 
-// lift <id> <dz>: moves an actor up by dz (for looking at its shadow with floor visible beside it).
 void CmdLift(CStateManager& mgr) {
   float dz;
   if (sCmd.args.size() < 3 || !ParseFloat(sCmd.args[2], dz)) {
@@ -1102,7 +1065,6 @@ void CmdLift(CStateManager& mgr) {
   Finish();
 }
 
-// room <area>: the F1 debug panel's room teleport (to a loaded area's spawn point).
 void CmdRoom() {
   char* end = nullptr;
   const long area = sCmd.args.size() >= 2 ? std::strtol(sCmd.args[1].c_str(), &end, 10) : -1;
@@ -1113,9 +1075,6 @@ void CmdRoom() {
   Finish();
 }
 
-// fx <PART id> [distance] [scale] [loop]: plays one particle effect, upright, in front of the
-// camera, replacing the last one. For comparing effects; "fx off" removes it. With "loop" it is
-// respawned (same place) whenever it has finished.
 TUniqueId sFxId = kInvalidUniqueId;
 struct FxLoop {
   bool on = false;
@@ -1168,7 +1127,6 @@ void CmdFx(CStateManager& mgr) {
   Finish();
 }
 
-// Per tick: respawns a looping `fx` once the CExplosion is gone.
 void TickFxLoop(CStateManager& mgr) {
   if (sFxLoop.on && (sFxId == kInvalidUniqueId || mgr.ObjectById(sFxId) == nullptr)) {
     SpawnFx(mgr, sFxLoop.part, sFxLoop.pos, sFxLoop.scale);
@@ -1189,7 +1147,6 @@ bool ParseFxAsset(const std::string& tok, std::vector< uint32_t >& out) {
   return true;
 }
 
-// The `fx` queries and switches that need no game tick (they work while paused).
 void CmdFxQuery() {
   const std::string sub = Lower(sCmd.args[1]);
   const auto emit = [](const std::string& line) { Out("%s", line.c_str()); };
@@ -1206,7 +1163,6 @@ void CmdFxQuery() {
   } else if (sub == "stats") {
     PortFx::Stats(emit);
   } else if (sub == "addons") {
-    // The current area's Remastered effect actors (port_room_effects.h) and whether each lives.
     const CStateManager* const mgr = PortDebug::StateManager();
     const CWorld* const world = mgr != nullptr ? mgr->GetWorld() : nullptr;
     if (world == nullptr || world->GetCurrentAreaId() == kInvalidAreaId) {
@@ -1223,7 +1179,7 @@ void CmdFxQuery() {
       const bool alive = ent != nullptr && ent->GetEditorId().Value() == (s.eid & 0x3FFFFFF);
       const char* const state = !alive ? "gone" : ent->GetActive() ? "active" : "inactive";
       if (s.part == 0xFFFFFFFF) {
-        Out("  %08X u%u %s %s", s.eid, unsigned(s.uid), state, s.name.c_str());  // a timer or follow locator
+        Out("  %08X u%u %s %s", s.eid, unsigned(s.uid), state, s.name.c_str());
       } else {
         Out("  %08X u%u PART %08X %s %s, %zu variable(s) set", s.eid, unsigned(s.uid), s.part, state, s.name.c_str(),
             s.vars);
@@ -1270,7 +1226,6 @@ void CmdFxQuery() {
       }
     }
   } else if (sub == "barrier") {
-    // The Parasite Queen barrier group (port_queen_barrier.h), from each live ring controller.
     const CStateManager* const mgr = PortDebug::StateManager();
     if (mgr == nullptr) {
       return Finish("no game");
@@ -1345,9 +1300,6 @@ void CmdLook(CStateManager& mgr) {
   Finish();
 }
 
-// Deals an actor its remaining health as Power Beam damage, past its
-// vulnerability, so it dies as from a last shot (bosses run their death scripts).
-// `target` is what the player is locked on to.
 void CmdKill(CStateManager& mgr) {
   if (sCmd.args.size() < 2) {
     return Finish("usage: kill <id>|target [damage]");
@@ -1380,8 +1332,45 @@ void CmdKill(CStateManager& mgr) {
   Finish();
 }
 
-// Freezes an enemy as an Ice Beam hit whose knockback freezes does (CPatterned::Freeze, hit
-// from the player's side), for looking at the frozen draw without having to land the shot.
+void CmdRagdoll(CStateManager& mgr) {
+  const float metres = sCmd.args.size() > 1 ? static_cast< float >(std::atof(sCmd.args[1].c_str())) : 30.f;
+  const float speed = sCmd.args.size() > 2 ? static_cast< float >(std::atof(sCmd.args[2].c_str())) : 15.f;
+  CPlayer* const player = mgr.Player();
+  if (player == nullptr || metres <= 0.f) {
+    return Finish("usage: ragdoll [reach] [speed]");
+  }
+  const CVector3f at = player->GetTranslation();
+  const CVector3f reach(metres, metres, metres);
+  TEntityList nearList;
+  mgr.BuildNearList(nearList, CAABox(at - reach, at + reach), CMaterialFilter::skPassEverything, player);
+  int limp = 0;
+  int refused = 0;
+  for (TEntityList::iterator it = nearList.begin(); it != nearList.end(); ++it) {
+    CPatterned* const enemy = TCastToPtr< CPatterned >(mgr.ObjectById(*it));
+    if (enemy == nullptr || !enemy->IsAlive()) {
+      continue;
+    }
+    const CHealthInfo* const health = enemy->GetHealthInfo(mgr);
+    if (health == nullptr) {
+      continue;
+    }
+    mgr.ApplyLocalDamage(enemy->GetTranslation(), enemy->GetTransform().GetForward(), *enemy, health->GetHP() + 1.f,
+                         CWeaponMode::Power());
+    CVector3f away(enemy->GetTranslation().GetX() - at.GetX(), enemy->GetTranslation().GetY() - at.GetY(), 0.f);
+    away = away.CanBeNormalized() ? away.AsNormalized() : CVector3f(0.f, 1.f, 0.f);
+    if (enemy->PortStartRagDoll(mgr, away * speed + CVector3f(0.f, 0.f, 0.6f * speed))) {
+      Out("%s: %d points", typeid(*enemy).name(), enemy->PortRagDollPoints());
+      ++limp;
+    } else {
+      Out("%s: refused", typeid(*enemy).name());
+      ++refused;
+    }
+  }
+  Out("%d went limp, %d could not (boss, frozen or no skeleton); %d ragdolls live", limp, refused,
+      CPatterned::PortRagDollCount());
+  Finish();
+}
+
 void CmdFreeze(CStateManager& mgr) {
   if (sCmd.args.size() < 2) {
     return Finish("usage: freeze <id>|target [seconds]");
@@ -1415,14 +1404,61 @@ void CmdFreeze(CStateManager& mgr) {
   Finish();
 }
 
+void CmdVrHold(CStateManager& mgr) {
+  if (sCmd.args.size() < 2) {
+    return Finish("usage: vrhold <id>|target [seconds]");
+  }
+  CEntity* ent = nullptr;
+  if (Lower(sCmd.args[1]) == "target") {
+    const CPlayer* player = mgr.GetPlayer();
+    const TUniqueId target = player != nullptr ? player->GetOrbitTargetId() : kInvalidUniqueId;
+    if (target == kInvalidUniqueId) {
+      return Finish("nothing is locked on");
+    }
+    ent = const_cast< CEntity* >(mgr.GetObjectById(target));
+  } else {
+    ent = FindObject(mgr, sCmd.args[1]);
+  }
+  CPatterned* patterned = TCastToPtr< CPatterned >(ent);
+  if (patterned == nullptr) {
+    return Finish("not an enemy");
+  }
+  float duration = 3.f;
+  if (sCmd.args.size() > 2) {
+    duration = static_cast< float >(std::atof(sCmd.args[2].c_str()));
+  }
+  if (duration <= 0.f) {
+    patterned->PortReleaseHold("vrhold 0");
+  } else {
+    patterned->PortHold(mgr, "vrhold", duration, 0.f);
+  }
+  Out("%s", patterned->PortIsHeld() ? "held" : "not held (dead, the boss, or 0 s)");
+  Finish();
+}
+
+void CmdMetroid(CStateManager& mgr) {
+  const std::string what = sCmd.args.size() > 1 ? Lower(sCmd.args[1]) : "status";
+  if (what == "fill") {
+    CPlayerState::PortSetMetroidMeter(sCmd.args.size() > 2 ? static_cast< float >(std::atof(sCmd.args[2].c_str()))
+                                                           : 1.f);
+  } else if (what == "toggle") {
+    CPlayerState::PortRequestMetroidToggle();
+  } else if (what != "status") {
+    return Finish("usage: metroid [status|fill <0..1>|toggle]");
+  }
+  const CPlayerState& ps = *mgr.GetPlayerState();
+  Out("bar %.1f %%, form %s, suit worn %d (real %d)%s", CPlayerState::PortMetroidMeter() * 100.f,
+      ps.PortMetroidForm() ? "ON" : "off", int(ps.GetCurrentSuitRaw()), int(ps.PortMetroidRealSuit()),
+      what == "toggle" ? ", toggle requested" : "");
+  Finish();
+}
+
 void CmdHeal(CStateManager& mgr) {
   CPlayerState& ps = *mgr.PlayerState();
   ps.HealthInfo()->SetHP(ps.CalculateHealth());
   Finish();
 }
 
-// Tops up what the player already has, without giving any capacity: health (the
-// tanks' worth), then the ammo the arm cannon's items hold.
 void CmdRefill(CStateManager& mgr) {
   const std::string what = sCmd.args.size() > 1 ? Lower(sCmd.args[1]) : "all";
   if (what != "energy" && what != "ammo" && what != "all") {
@@ -1443,10 +1479,6 @@ void CmdRefill(CStateManager& mgr) {
   Finish();
 }
 
-// Picks go through PortDebug::RequestVisor/RequestBeam, the touch wheels' path:
-// ControlMapper reads them as the command's press, so the stock rules apply
-// (owned items only, not in the ball, ...). Names or numbers (EPlayerVisor /
-// EBeamId order).
 int ParseChoice(const char* const* names, const std::string& arg) {
   for (int i = 0; i < 4; ++i) {
     if (arg == names[i] || arg == std::to_string(i)) {
@@ -1489,8 +1521,6 @@ void CmdBeam(CStateManager& mgr) {
   Finish();
 }
 
-// Hurts the player as an enemy hit would (HUD flash, damage sfx) and takes the health off;
-// `hurt 0` is a hit that costs nothing... `die` empties the health (death sequence).
 float sPendingHurt = 0.f;
 
 void CmdHurt(const std::string& arg) {
@@ -1516,7 +1546,6 @@ void CmdGod() {
 }
 
 void CmdInfAmmo() {
-  // infammo [all|missile|powerbomb] [0|1]: no state prints each kind's.
   unsigned kinds = PortDebug::kInfAmmoAll;
   size_t next = 1;
   if (sCmd.args.size() > next) {
@@ -1551,7 +1580,6 @@ void CmdInfAmmo() {
   Finish();
 }
 
-// Appended to a cheat's state when the Original experience or Archipelago holds it off.
 const char* CheatRefused(bool set, bool applied) {
   return set && !applied ? " (refused: Original experience or Archipelago)" : "";
 }
@@ -1620,7 +1648,6 @@ void CmdHint() {
 void CmdMemo(CStateManager& mgr) {
   uint32_t strg = 0;
   if (sCmd.args.size() == 3 && sCmd.args[1] == "pause" && ParseHex(sCmd.args[2], strg)) {
-    // The boxed memo a paused HUDMemo shows, as for "Map data acquired" (CMessageScreen).
     mgr.ShowPausedHUDMemo(CAssetId(strg), 0.f);
     return Finish();
   }
@@ -1629,7 +1656,6 @@ void CmdMemo(CStateManager& mgr) {
     if (i > 1) {
       wide += L' ';
     }
-    // UTF-8, so text with accents can be tried; a stray byte reads as Latin-1.
     const std::string& arg = sCmd.args[i];
     for (size_t at = 0; at < arg.size(); ++at) {
       const unsigned char c = static_cast< unsigned char >(arg[at]);
@@ -1655,7 +1681,6 @@ void CmdMemo(CStateManager& mgr) {
   Finish();
 }
 
-// The text language, switched while the game runs ("en" for the disc's English).
 void CmdLanguage() {
   if (sCmd.args.size() > 1) {
     const std::string arg = sCmd.args[1];
@@ -1677,9 +1702,6 @@ void CmdLanguage() {
   Finish();
 }
 
-// Loads the table through the game's own factory, so a mod's replacement is what is printed.
-// A blocking load, released before returning: a token kept across frames
-// outlives the pool when the game quits mid-command.
 void CmdStrg() {
   uint32_t id = 0;
   if (sCmd.args.size() < 2 || !ParseHex(sCmd.args[1], id)) {
@@ -1727,9 +1749,6 @@ void CmdWarp(CStateManager& mgr) {
     sCmd.untilFrame = sFrame + kWarpTimeout;
     return;
   }
-  // The request is consumed later in the tick that made it and quits that
-  // state manager, so any later tick from a manager that is not quitting
-  // belongs to the new world; it is done once that one has run a while.
   const CWorld* world = mgr.GetWorld();
   if (sCmd.phase == 1 && world != nullptr && !mgr.GetWantsToQuit() &&
       static_cast< uint32_t >(world->IGetWorldAssetId()) == sCmd.warpWorld) {
@@ -1742,7 +1761,6 @@ void CmdWarp(CStateManager& mgr) {
   }
 }
 
-// A line at a time: Out() holds 1 KiB.
 void OutLines(const std::string& text) {
   for (size_t from = 0; from < text.size();) {
     size_t to = text.find('\n', from);
@@ -1754,7 +1772,6 @@ void OutLines(const std::string& text) {
   }
 }
 
-// A model id: hex, and not 0, which several commands take to mean every model.
 bool ParseModel(const std::string& s, uint32_t& id) {
   char* end = nullptr;
   const unsigned long long value = std::strtoull(s.c_str(), &end, 16);
@@ -1765,8 +1782,6 @@ bool ParseModel(const std::string& s, uint32_t& id) {
   return true;
 }
 
-// The value of a PBR record a name stands for, and how many in a row; see
-// CCubeModel::PortSetPBRMaterial.
 bool ParseMaterialField(const std::string& s, int& field, int& count) {
   static const struct {
     const char* name;
@@ -1790,9 +1805,6 @@ bool ParseMaterialField(const std::string& s, int& field, int& count) {
   return false;
 }
 
-// stats: what the last frame cost, and the game's heap.
-// stats textures [n]: the live sampled textures and render targets grouped by creation label, size and
-// format, the n (default 25) most numerous groups first.
 void CmdStatsTextures() {
   int top = 25;
   if (sCmd.args.size() > 2) {
@@ -1820,8 +1832,6 @@ void CmdStatsTextures() {
   Finish();
 }
 
-// pipetrim [frames]: releases the built pipelines unused for the last `frames` (16, the minimum) frames at
-// the next frame start, as Android's onTrimMemory does. Prints the count before; the log has the result.
 void CmdPipeTrim() {
   uint32_t frames = 16;
   if (sCmd.args.size() > 1) {
@@ -1892,7 +1902,6 @@ void CmdStats() {
   Finish();
 }
 
-// view [off|albedo|...]: what PBR surfaces show in place of their shaded result.
 void CmdView() {
   if (sCmd.args.size() > 1) {
     const std::string arg = Lower(sCmd.args[1]);
@@ -1911,9 +1920,6 @@ void CmdView() {
   Finish();
 }
 
-// ---------------------------------------------------------------------------
-// Draw identification (see CCubeModel::PortDraw) and generated shaders.
-
 int DrawIdView() {
   for (int i = 0; i < PortDebug::PbrViewCount(); ++i) {
     if (std::strcmp(PortDebug::PbrViewName(i), "drawid") == 0) {
@@ -1923,8 +1929,6 @@ int DrawIdView() {
   return 0;
 }
 
-// The draw's line as the log and `pick` give it. The hash is 0 for a draw whose shader was not
-// noted (the log went on after it, or the ring has moved on).
 std::string DrawFields(const CCubeModel::PortDraw& d) {
   const std::string owner = PortRoomGeo::Owner(d.model);
   const uint64_t hash = GXPortDrawShader(d.serial);
@@ -1940,7 +1944,6 @@ std::string DrawFields(const CCubeModel::PortDraw& d) {
 const char* const kDrawFieldNames =
     "serial\tcmdl\tmaterial\tsurface\towner\ttag\tpath\tmode\tkind\tshader\toverridden";
 
-// drawlog [on|off|dump <file>]
 void CmdDrawLog() {
   const std::string arg = sCmd.args.size() > 1 ? Lower(sCmd.args[1]) : std::string();
   if (arg == "on" || arg == "off") {
@@ -1969,9 +1972,6 @@ void CmdDrawLog() {
   Finish();
 }
 
-// One pixel of a saved screenshot (a BMP of 24 or 32 bits, as SDL writes them), at the same
-// fraction of the image as (x, y) is of the window. 1 done, 0 the file isn't all there yet,
-// -1 not readable.
 int ReadBmpPixel(const std::filesystem::path& path, double fx, double fy, uint8_t rgb[3]) {
   std::error_code ec;
   const uintmax_t size = std::filesystem::file_size(path, ec);
@@ -1996,7 +1996,7 @@ int ReadBmpPixel(const std::filesystem::path& path, double fx, double fy, uint8_
       if (size < offset + stride * size_t(rows)) {
         result = 0;
       } else {
-        uint32_t masks[3] = {0x00FF0000, 0x0000FF00, 0x000000FF}; // BGR(A) when there are no masks
+        uint32_t masks[3] = {0x00FF0000, 0x0000FF00, 0x000000FF};
         if (bits == 32 && u32(30) == 3) {
           masks[0] = u32(54);
           masks[1] = u32(58);
@@ -2025,8 +2025,6 @@ int ReadBmpPixel(const std::filesystem::path& path, double fx, double fy, uint8_
   return result;
 }
 
-// pick <x> <y>: the draw at a window pixel, by drawing the frame's draw serials as colours and
-// reading the screenshot back (the view is put back after).
 void CmdPick() {
   namespace fs = std::filesystem;
   std::error_code ec;
@@ -2052,7 +2050,7 @@ void CmdPick() {
       PortDebug::SetPbrView(DrawIdView());
     }
     sCmd.phase = 1;
-    sCmd.untilFrame = sFrame + 3; // the draws of the new view have to reach the screen
+    sCmd.untilFrame = sFrame + 3;
     return;
   }
   if (sCmd.phase == 1) {
@@ -2087,7 +2085,7 @@ void CmdPick() {
   uint8_t rgb[3] = {};
   const int read = ReadBmpPixel(newest, sized ? double(sCmd.pickX) / width : 0.5, sized ? double(sCmd.pickY) / height : 0.5, rgb);
   if (read == 0 && sFrame < sCmd.untilFrame) {
-    return; // still being written
+    return;
   }
   PortDebug::SetPbrView(sCmd.pickView);
   if (read != 1) {
@@ -2106,7 +2104,6 @@ void CmdPick() {
   Out("%s", kDrawFieldNames);
   Out("%s", DrawFields(draw).c_str());
   if (draw.model != nullptr) {
-    // The line a `roomgeo mats` of this model gives, for this material.
     const uint32_t id = draw.asset;
     Out("model %08X, material %s", id, PortRoomGeo::MaterialLine(draw.model, id, int(draw.material)).c_str());
     const uint64_t hash = GXPortDrawShader(serial);
@@ -2118,7 +2115,6 @@ void CmdPick() {
   Finish();
 }
 
-// shader dump <dir> | override <dir>|off | reload
 void CmdShader() {
   const std::string arg = sCmd.args.size() > 1 ? Lower(sCmd.args[1]) : std::string();
   if (arg == "dump" && sCmd.args.size() > 2) {
@@ -2137,7 +2133,6 @@ void CmdShader() {
   Finish();
 }
 
-// collision [off|overlay|only]: draw what Samus collides with (port_collision_view.h).
 void CmdCollision() {
   if (sCmd.args.size() > 1) {
     PortCollisionView::Mode mode;
@@ -2150,8 +2145,6 @@ void CmdCollision() {
   Finish();
 }
 
-// touchpad [attach|detach|stick|rstick <x> <y>]: the touch overlay's kind of virtual gamepad, for
-// testing how controllers share the ports with it on any platform.
 void CmdTouchPad() {
   static PortTouchPad::Pad pad;
   float x = 0.f;
@@ -2182,9 +2175,6 @@ void CmdTouchPad() {
   Finish();
 }
 
-// colldump <x0> <y0> <z0> <x1> <y1> <z1> <file>: the current area's static collision triangles
-// that touch the box, as an OBJ (material bits in a comment per face), for comparing with what
-// a mod draws there.
 void CmdCollDump() {
   static const char* const usage = "usage: colldump <x0> <y0> <z0> <x1> <y1> <z1> <file.obj>";
   const CStateManager* mgr = PortDebug::StateManager();
@@ -2244,7 +2234,6 @@ void CmdCollDump() {
   Finish();
 }
 
-// thirdperson [on|off] [distance <m>] [shoulder <m>] [height <m>]
 void CmdThirdPerson() {
   static const char* const usage =
       "usage: thirdperson [on|off] [distance <m>] [shoulder <m>] [height <m>] [clips] [feet] "
@@ -2303,7 +2292,6 @@ void CmdThirdPerson() {
   Finish();
 }
 
-// freecam [on|off|freeze on|off|player on|off|drive on|off|speed <n>|pos <x> <y> <z>|look <yaw> <pitch>]
 void CmdFreeCam() {
   static const char* const usage =
       "usage: freecam [on|off|here|freeze on|off|player on|off|drive on|off|speed <n>|pos <x> <y> <z>|"
@@ -2391,7 +2379,6 @@ void CmdPhoto(CStateManager& mgr) {
     }
   }
   const PortPhoto::CaptureResult last = PortPhoto::LastCapture();
-  // The camera state is only live while photo mode is on; off, just the persisted settings.
   char live[96] = "";
   if (PortPhoto::Active()) {
     std::snprintf(live, sizeof(live), "fov %.1f roll %.1f samus %s panel %s ", PortPhoto::Fov(),
@@ -2418,7 +2405,6 @@ bool ParseButtons(const std::string& spec, PADStatus& pad) {
       end = spec.size();
     }
     const std::string b = Lower(spec.substr(start, end - start));
-    // sx:<n>, sy:<n>, cx:<n>, cy:<n> hold a stick axis along with the buttons.
     if (b.size() > 3 && b[2] == ':' && (b[0] == 's' || b[0] == 'c') && (b[1] == 'x' || b[1] == 'y')) {
       float v;
       if (!ParseFloat(b.substr(3), v)) {
@@ -2430,7 +2416,6 @@ bool ParseButtons(const std::string& spec, PADStatus& pad) {
       start = end + 1;
       continue;
     }
-    // lt:<n>, rt:<n> hold an analog trigger's travel (0..255) without its click.
     if (b.size() > 3 && b[1] == 't' && b[2] == ':' && (b[0] == 'l' || b[0] == 'r')) {
       float v;
       if (!ParseFloat(b.substr(3), v)) {
@@ -2458,11 +2443,7 @@ bool ParseButtons(const std::string& spec, PADStatus& pad) {
   return true;
 }
 
-// ---------------------------------------------------------------------------
-// Frame commands
-
 void CmdQuit() {
-  // As closing the window: the quick resume is written first.
   PortSaveState::ResumeSave();
   PortSaveState::ResumeQuitCleanly();
   Finish();
@@ -2484,7 +2465,7 @@ void CmdTitle() {
   if (mgr == nullptr) {
     return Finish("not in a game");
   }
-  mgr->QuitGame(); // restart mode kRM_Default: back through the pre-front end
+  mgr->QuitGame();
   Finish();
 }
 
@@ -2513,14 +2494,12 @@ void CmdOriginal() {
   Finish();
 }
 
-// The words from args[first] on, as one name.
 std::string PresetNameArg(size_t first) {
   std::string name;
   for (size_t i = first; i < sCmd.args.size(); ++i) name += (name.empty() ? "" : " ") + sCmd.args[i];
   return name;
 }
 
-// A saved preset (Remap > My presets...) of that name, matched case-insensitively.
 bool ApplySavedPreset(PortInput::Family family) {
   const std::string name = PresetNameArg(1);
   return !name.empty() && PortInputUserPresets::Apply(family, name);
@@ -2615,7 +2594,6 @@ void CmdPointerAim() {
 }
 
 void CmdPointer() {
-  // Coordinates are GUI (EFB) pixels, not window pixels; `pointer hits` lists the rects.
   static const char* const kUsage =
       "usage: pointer <x> <y> move|click|dclick|tap|dtap|down|up [l|r|touch]|drag <x1> <y1> [l|r|touch]|wheel <n>|pinch <ratio>"
       " | pointer back | pointer where | pointer hits";
@@ -2669,8 +2647,6 @@ void CmdPointer() {
   Finish();
 }
 
-// Pushes one SDL finger event at window pixel x,y, as a touch screen would: the touch overlay's
-// event filter sees it as it is pushed. Tests the touch overlay on a desktop build.
 bool PushFinger(Uint32 type, SDL_FingerID id, float x, float y) {
   int count = 0;
   SDL_Window** windows = SDL_GetWindows(&count);
@@ -2681,8 +2657,6 @@ bool PushFinger(Uint32 type, SDL_FingerID id, float x, float y) {
   if (window == nullptr || !SDL_GetWindowSizeInPixels(window, &w, &h) || w <= 0 || h <= 0) {
     return false;
   }
-  // A pushed finger skips SDL_SendTouch, which on a device first sends the touch-mouse the
-  // ImGui windows (the editor's picker, F1) read: send it here the same way.
   int ww = 0;
   int wh = 0;
   SDL_GetWindowSize(window, &ww, &wh);
@@ -2857,8 +2831,6 @@ void CmdAimLockOn() {
   Finish();
 }
 
-// As the Dodge action's press: the player takes it within its window, on the
-// ground while strafing (hold one with `press sx:<n>`).
 void CmdDodge() {
   PortDebug::RequestDodge();
   Out(PortDebug::OriginalExperience() ? "dodge requested (off under original experience)"
@@ -2866,8 +2838,6 @@ void CmdDodge() {
   Finish();
 }
 
-// A press of the Grapple action, held for `seconds` (default 1): it grapples
-// when a grapple point is the lock-on target, and the next press lets go.
 void CmdGrapple() {
   float seconds = 1.f;
   if (sCmd.args.size() > 2 || (sCmd.args.size() == 2 && !ParseFloat(sCmd.args[1], seconds)) ||
@@ -2880,7 +2850,6 @@ void CmdGrapple() {
   Finish();
 }
 
-// `<name> [0|1]` for a boolean setting: sets it, then prints it.
 void BoolSettingCmd(const char* name, bool (*get)(), void (*set)(bool)) {
   if (sCmd.args.size() > 1) {
     const std::string& v = sCmd.args[1];
@@ -2966,8 +2935,6 @@ void CmdBeamSwitch() {
   Finish();
 }
 
-// As a press of the Next/Previous target action: while locked on, the lock moves
-// to the next target right (next) or left (prev) on screen, wrapping around.
 void CmdTarget() {
   if (sCmd.args.size() != 2 || (sCmd.args[1] != "next" && sCmd.args[1] != "prev")) {
     return Finish("usage: target next|prev");
@@ -3143,8 +3110,6 @@ void CmdPickups() {
     return Finish();
   }
   if (value == "collect") {
-    // pickups collect <dot>: posts the dot's memory relay to its world's
-    // mailbox, as picking it up does, so the map shows it collected.
     size_t dots = 0;
     const PortMapPickups::Dot* list = PortMapPickups::Dots(dots);
     const long index = sCmd.args.size() > 2 ? std::strtol(sCmd.args[2].c_str(), nullptr, 10) : -1;
@@ -3159,8 +3124,6 @@ void CmdPickups() {
     return Finish();
   }
   if (value == "collected") {
-    // This world's dots whose memory relay is in the mailbox, as the map
-    // shows them collected.
     if (gpGameState == nullptr) {
       return Finish("not in a game");
     }
@@ -3192,7 +3155,6 @@ void CmdPickups() {
     if (!sub.empty() || value == "station") {
       return Finish("usage: pickups kinds|station <on|off>");
     }
-    // This world's dots and what they hold: M major, m minor, ? unknown.
     size_t dots = 0;
     const PortMapPickups::Dot* list = PortMapPickups::Dots(dots);
     const unsigned char* kinds = PortMapPickups::Kinds();
@@ -3228,9 +3190,6 @@ void CmdPickups() {
 }
 
 void CmdBeamDoors(CStateManager& mgr) {
-  // beamdoors [status|on|off|list [here]|unlock <door index|all>|reset]: the beam
-  // doorways the player has opened (PortBeamDoors). Door indices are the ones
-  // `list` prints (PortApWorld's door table).
   const std::string sub = sCmd.args.size() > 1 ? Lower(sCmd.args[1]) : "status";
   if (gpGameState == nullptr) {
     return Finish("not in a game");
@@ -3240,7 +3199,6 @@ void CmdBeamDoors(CStateManager& mgr) {
   if (sub == "reset") {
     PortBeamDoors::Reset();
   } else if (sub == "on" || sub == "off") {
-    // The loaded doors follow on the next game tick (PortBeamDoors::Tick).
     PortDebug::SetBeamDoorsStayUnlocked(sub == "on");
   } else if (sub == "unlock") {
     if (sCmd.args.size() < 3) {
@@ -3296,7 +3254,6 @@ void CmdBeamDoors(CStateManager& mgr) {
 }
 
 void CmdMark() {
-  // mark [list|clear|toggle [area]]: the map's room marks of the current world.
   const std::string sub = sCmd.args.size() > 1 ? Lower(sCmd.args[1]) : "list";
   const PortMapMarks::List* list = PortMapMarks::Current();
   if (list == nullptr || gpGameState == nullptr) {
@@ -3329,7 +3286,6 @@ void CmdMark() {
 }
 
 void CmdMods() {
-  // mods [reload]: what is loaded; reload reads the folder again.
   if (sCmd.args.size() > 1 && Lower(sCmd.args[1]) == "reload") {
     PortSaveState::RequestModReload();
     Out("reload queued");
@@ -3347,8 +3303,6 @@ void CmdMods() {
 }
 
 void CmdRemastered() {
-  // remastered [start <image.nsp|xci> [key file] | dread <dread.nsp|xci> [key file] | cancel]: the
-  // imports of port_remastered_import.h (Remastered, Dread Samus), and how far one is.
   const std::string verb = sCmd.args.size() > 1 ? Lower(sCmd.args[1]) : "";
   if (verb == "start" && sCmd.args.size() > 2) {
     const std::string keys = sCmd.args.size() > 3 ? sCmd.args[3] : PortRemastered::DefaultKeysPath();
@@ -3356,7 +3310,6 @@ void CmdRemastered() {
       return Finish("an import is already running, or there is no mods folder");
     }
   } else if (verb == "dread" && sCmd.args.size() > 2) {
-    // The Dread Samus import (port_dread_samus.h); "-" for the image with MP_DREAD_ROMFS set.
     const std::string keys = sCmd.args.size() > 3 ? sCmd.args[3] : PortRemastered::DefaultKeysPath();
     if (!PortDebug::StartDreadSamusImport(sCmd.args[2], keys)) {
       return Finish(PortRemastered::ImportStatus().message.c_str());
@@ -3364,7 +3317,6 @@ void CmdRemastered() {
   } else if (verb == "cancel") {
     PortRemastered::CancelImport();
   } else if (verb == "toggle") {
-    // As the Remastered graphics binding: the import on or off, then the mods reload.
     PortDebug::ToggleRemastered();
     Out("mods_disabled=%s", PortDebug::ModsDisabled().c_str());
     return Finish();
@@ -3479,8 +3431,6 @@ void CmdTouchAim() {
       (sCmd.args.size() > 3 && !ParseFloat(sCmd.args[3], holdS))) {
     return Finish("usage: touchaim <dx> <dy> [hold seconds]");
   }
-  // Finger travel in dp (right/down positive); the hold keeps the finger "down",
-  // which holds the GameCube scheme's free-look pitch.
   if (holdS > 0.f) PortDebug::HoldTouchAim(holdS);
   PortDebug::AddTouchAim(dx, dy);
   Out("touchaim queued");
@@ -3521,7 +3471,6 @@ void CmdRoomEnv() {
   if (sCmd.args.size() > 1) {
     const std::string arg = Lower(sCmd.args[1]);
     if (arg == "info") {
-      // At a point, or where the view is.
       float at[3];
       float forward[3];
       if (sCmd.args.size() > 4) {
@@ -3750,7 +3699,6 @@ void CmdRoomGeo() {
         return Finish("usage: roomgeo mat <cmdl> <material> <field> <value...> | mat clear; fields: emissive "
                       "backlight height mode kind strength p0 p1 p2 p3, or 0 to 18");
       }
-      // One value for all of a colour, or one each.
       float values[3] = {};
       const int given = int(sCmd.args.size()) - 5;
       if (given != 1 && given != count) {
@@ -3771,7 +3719,6 @@ void CmdRoomGeo() {
       return Finish();
     } else if ((arg == "hide" || arg == "show") && (sCmd.args.size() > 2 || arg == "show")) {
       uint32_t id = 0;
-      // 0 means every model, so a mistyped id must not parse as one.
       if (sCmd.args.size() > 2 && !ParseModel(sCmd.args[2], id)) {
         return Finish("roomgeo: not a model id");
       }
@@ -3821,7 +3768,6 @@ void CmdRoomLiquid() {
   PortRoomLiquid::Stats(areas, surfaces, drawn);
   Out("roomliquid %s: %d area(s), %d surface(s), %d drawn", PortRoomLiquid::Enabled() ? "on" : "off", areas,
       surfaces, drawn);
-  // The water the camera is in: retail's underwater fog colour against Remastered's filter.
   const CStateManager* const mgr = PortDebug::StateManager();
   const CCameraManager* const cameras = mgr != nullptr ? mgr->GetCameraManager() : nullptr;
   if (mgr != nullptr) {
@@ -3912,8 +3858,6 @@ void CmdResume() {
     Out("%s", PortSaveState::ResumeStatus().c_str());
     return Finish();
   } else if (action == "save") {
-    // Whatever the quick_resume setting says; away from a safe point it
-    // writes the last snapshot.
     const bool saved = PortSaveState::ResumeSave(true);
     Out("%s", PortSaveState::LastMessage().c_str());
     return Finish(saved ? nullptr : "not written");
@@ -4040,7 +3984,6 @@ void CmdDiscord() {
 
 void CmdGci() {
   const std::string action = sCmd.args.size() > 1 ? Lower(sCmd.args[1]) : "list";
-  // The rest of the line is one path, spaces and all.
   std::string path;
   for (size_t i = 2; i < sCmd.args.size(); ++i) {
     path += (i > 2 ? " " : "") + sCmd.args[i];
@@ -4074,7 +4017,6 @@ void CmdGci() {
     }
     text = "sharing the emulator card: " + sub + why + "; it takes effect at the title screen";
   } else if (action == "restore" && sCmd.args.size() <= 3) {
-    // Without an index, list the other releases' saves beside the mounted card.
     const auto others = PortGci::OtherReleaseSaves();
     if (sCmd.args.size() == 2) {
       for (size_t i = 0; i < others.size(); ++i) {
@@ -4233,7 +4175,6 @@ void CmdPress() {
       return Finish("bad frame count");
     }
     if (frames == 0) {
-      // Stays held until the next press/stick (used with hold/step).
       PADSetVirtualStatus(0, &sCmd.pad);
       return Finish();
     }
@@ -4243,7 +4184,6 @@ void CmdPress() {
   if (sFrame < sCmd.untilFrame) {
     PADSetVirtualStatus(0, &sCmd.pad);
   } else {
-    // The virtual status is sticky; release so the next press is an edge.
     PADStatus released{};
     released.err = PAD_ERR_NONE;
     PADSetVirtualStatus(0, &released);
@@ -4391,9 +4331,6 @@ void CmdShot() {
   }
 }
 
-// ---------------------------------------------------------------------------
-// The command table
-
 void CmdHelp();
 
 void CmdStatusTick(CStateManager& mgr) {
@@ -4406,18 +4343,6 @@ void CmdTracker(CStateManager& mgr) {
   Finish();
 }
 
-// One row of the command table. A command runs either once per frame, from
-// PortConsoleFrame, or inside the state manager's tick, where every object
-// pointer is live; which one is set says where. A frame command that spans
-// frames (wait, press, shot, ...) is called again each frame until it calls
-// Finish, keeping its progress in sCmd. A command with both runs in the
-// frame when frameWhen says so (fx: its queries run without a game).
-//
-// `help` holds the command's lines of the `help` reply, newline separated;
-// the reply prints them in table order. A command may own several rows: the
-// first runs it, and the later ones (no handler) only place more of its help
-// further down the list. A row with empty help is a command whose line
-// belongs to the row before it (face covers look, hurt covers die, ...).
 struct CommandSpec {
   std::string_view name;
   void (*frame)();
@@ -4426,7 +4351,6 @@ struct CommandSpec {
   bool (*frameWhen)() = nullptr;
 };
 
-// fx's queries, which read the particle debug state rather than the world.
 bool FxIsQuery() {
   if (sCmd.args.size() > 1) {
     static const char* const queries[] = {"list", "tree", "stats", "addons", "barrier", "mute", "solo", "timescale"};
@@ -4486,8 +4410,14 @@ const CommandSpec kCommands[] = {
     {"kill", nullptr, CmdKill,
      "kill <id>|target [damage]  kill an actor as with a last Power Beam shot (bosses too);\n"
      "                           target: the enemy the player is locked on to"},
+    {"ragdoll", nullptr, CmdRagdoll,
+     "ragdoll [reach] [speed]    kill every enemy within reach (default 30) and throw it away as a ragdoll"},
     {"freeze", nullptr, CmdFreeze,
      "freeze <id>|target [s]     freeze an enemy as an Ice Beam hit does, for s seconds (default 10)"},
+    {"vrhold", nullptr, CmdVrHold,
+     "vrhold <id>|target [s]     the VR hold: no animation, AI or moves for s seconds (default 3; 0 lets go)"},
+    {"metroid", nullptr, CmdMetroid,
+     "metroid [status|fill <0..1>|toggle]  the Metroid form's DNA bar and toggle (a full bar to transform)"},
     {"phazongun", CmdPhazonGun, nullptr,
      "phazongun [off]            let the arm cannon fire the Phazon Beam (off: stop)"},
     {"hurt", nullptr, [](CStateManager&) { CmdHurt(sCmd.args.size() > 1 ? sCmd.args[1] : std::string()); },
@@ -4747,7 +4677,6 @@ const CommandSpec kCommands[] = {
 
 const char kHelpFooter[] = "ids: hex editor id (002900A1), u<index> unique id, or an exact debug name";
 
-// The row that runs a command: its first one.
 const CommandSpec* FindCommand(std::string_view name) {
   for (const CommandSpec& cmd : kCommands) {
     if (cmd.name == name) {
@@ -4779,7 +4708,6 @@ void RunTick(CStateManager& mgr) {
   FindCommand(sCmd.args[0])->tick(mgr);
 }
 
-// Frame-level commands, and unknown ones.
 void RunFrame() {
   const CommandSpec* cmd = FindCommand(sCmd.args[0]);
   if (cmd == nullptr || cmd->frame == nullptr) {
@@ -4806,7 +4734,7 @@ void Tokenize(const std::string& line, std::vector< std::string >& args) {
   }
 }
 
-} // namespace
+}
 
 std::span<const PortConsoleItem> PortConsoleItems() { return kPlayerItems; }
 
@@ -4814,7 +4742,11 @@ bool PortConsoleEnabled() {
   if (!sStarted) {
     Start();
   }
-  return sEnabled;
+  static const bool script = [] {
+    const char* const path = port::EnvString("MP_CONSOLE_SCRIPT");
+    return path != nullptr && path[0] != '\0';
+  }();
+  return sEnabled || script;
 }
 
 bool PortConsoleFrame(unsigned frame) {
@@ -4853,7 +4785,6 @@ bool PortConsoleFrame(unsigned frame) {
       RunFrame();
     } else if (sCmd.phase == 0 &&
                frame - sCmd.startFrame > (sCmd.args[0] == "warp" ? kWarpTimeout : kTickTimeout)) {
-      // A warp sent while the game boots waits for it to reach a world.
       Finish("the game is not ticking (not in a world, or paused)");
     } else if (sCmd.phase != 0 && frame > sCmd.untilFrame) {
       Finish("timed out");

@@ -14,7 +14,10 @@ class TabContext;
 void BuildControllerTab(TabContext& ctx, QTabWidget* tabs);
 void BuildCalibrationTab(TabContext& ctx, QTabWidget* tabs);
 void BuildCannonTab(TabContext& ctx, QTabWidget* tabs);
+// Primoid VR: "Nish's VR settings", every vr_hand_tune.txt key (ui/vr_body_tab.cpp).
+void BuildNishVrTab(TabContext& ctx, QTabWidget* tabs);
 void BuildLayoutTab(TabContext& ctx, QTabWidget* tabs);
+void BuildTutorialsTab(TabContext& ctx, QTabWidget* tabs);
 void BuildPortConfigTab(TabContext& ctx, QTabWidget* tabs);
 void BuildAboutTab(TabContext& ctx, QTabWidget* tabs);
 

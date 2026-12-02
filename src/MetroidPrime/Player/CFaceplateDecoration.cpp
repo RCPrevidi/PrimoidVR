@@ -24,6 +24,15 @@ void CFaceplateDecoration::Update(float dt, const CStateManager& mgr) {
   }
 }
 
+#ifdef TARGET_PC
+const CTexture* CFaceplateDecoration::PortTexture() const {
+  if (x4_tex.valid() && x4_tex->IsLoaded()) {
+    return TToken< CTexture >(*x4_tex).GetT();
+  }
+  return nullptr;
+}
+#endif
+
 void CFaceplateDecoration::Draw(const CStateManager& stateMgr) const {
   if (x4_tex.valid() && x4_tex->IsLoaded()) {
     CTexture* texture = TToken< CTexture >(*x4_tex).GetT();

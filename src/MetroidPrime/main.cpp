@@ -5,8 +5,6 @@
 #include "MetroidPrime/CStateManager.hpp"
 #include "MetroidPrime/Player/CPlayer.hpp"
 
-// Port: Aurora owns the application/window/GPU loop; the game entry is renamed
-// and driven by platform/main.cpp.
 #include <algorithm>
 #include <chrono>
 #include <aurora/aurora.h>
@@ -18,6 +16,7 @@
 #include "port_debug.h"
 #include "port_photo.h"
 #include "port_pointer.h"
+#include "port_room_geo.h"
 #include "port_savestate.h"
 #include "port_log.h"
 #include "port_memory_log.h"
@@ -25,7 +24,6 @@
 #include "port_mods.h"
 #include "port_textures.h"
 #include "port_prompts.h"
-// PortVr: the headset paces the loop and reads the game mode from here.
 #include "vr/openxr_integration.h"
 #include "vr/prime_vr_policy.h"
 #include "vr/vr_pad.h"
@@ -62,7 +60,6 @@
 #include "Kyoto/Input/IController.hpp"
 #include "Kyoto/Math/CloseEnough.hpp"
 
-// Port: drives the streamed-audio AI DMA callback (see platform/ai_dma.cpp).
 extern "C" void AIPortPoll(void);
 #include "port_console.h"
 #include "port_speedrun_timer.h"
@@ -176,8 +173,6 @@ u32 sARAMMemArray[2];
 float sInfiniteLoopTime;
 static uint sTicksAdvanced = 0;
 
-// Port: the player is in (or going into or out of) morph ball during play, with
-// no pause or map screen up.
 static bool MorphBallHoldsMouse() {
   const CStateManager* mgr = PortDebug::StateManager();
   if (mgr == nullptr || PortDebug::PauseScreenOpen() || PortDebug::MapScreenOpen() ||
@@ -188,9 +183,6 @@ static bool MorphBallHoldsMouse() {
   return player != nullptr && player->GetMorphballTransitionState() != CPlayer::kMS_Unmorphed;
 }
 
-// Port: apply the selected aspect ratio to the game's framebuffer and viewport.
-// Aurora derives the internal EFB from the render mode, so this also resizes the
-// presented image, and it applies live when the debug overlay changes the mode.
 static void ApplyAspectMode() {
   const GXRenderModeObj& renderMode = CGraphics::GetRenderMode();
   const int efbHeight = renderMode.efbHeight;
@@ -203,9 +195,6 @@ static void ApplyAspectMode() {
     fbWidth = (efbHeight * 16 + 8) / 9;
     break;
   case PortDebug::kAspect_Window: {
-    // Ask the window rather than track resize events: the loading loops that
-    // run before the main loop drain the startup resize (on Android the window
-    // is already full screen at the phone's shape by then).
     int windowWidth = 0;
     int windowHeight = 0;
     if (!PortDebug::WindowSize(windowWidth, windowHeight)) {
@@ -220,8 +209,6 @@ static void ApplyAspectMode() {
   }
   }
   fbWidth &= ~1;
-  // The GX scissor is a 12-bit field biased by 342, so a framebuffer wider than 3754 wraps it to zero
-  // width and clips every draw (an all-black picture). That is ~7.8:1 at 480 lines, far past any real display.
   const int maxWidth = 3754;
   if (fbWidth > maxWidth) {
     fbWidth = maxWidth;
@@ -237,8 +224,6 @@ static void ApplyAspectMode() {
 static uchar sGraphicsFifo[GRAPHICS_FIFO_SIZE];
 ALIGNAS(CMain) static uchar sMainSpace[sizeof(CMain)];
 
-// Generated includes belong only to the matching console build. Native builds
-// read these resources from the user's disc instead of embedding extracted data.
 #ifndef TARGET_PC
 #include "MetroidPrime/DefaultFontData.inc"
 #include "MetroidPrime/DefaultFontTexture.inc"
@@ -253,7 +238,6 @@ static const SAudioGroupInfo skPreLoadGroups[] = {
     {"Misc_AGSC", 39},    {"MiscSamus_AGSC", 41}, {"UI_AGSC", 40},
     {"Weapons_AGSC", 43}, {"ZZZ_AGSC", 65},
 };
-// sdata
 bool lbl_805A6BC0 = true;
 
 extern "C" void OSGetSavedRegion(void** start, void** end);
@@ -277,7 +261,6 @@ CSaveRegion::CSaveRegion(CMain& main) {
   mSaveBuffer = main.OsContext().AllocFromArena(128);
 }
 
-// Port: called from platform/main.cpp after Aurora and the disc are initialized.
 extern "C" int metroid_main(int argc, char** argv) {
   DVDSetAutoFatalMessaging(TRUE);
   SetErrorHandlers();
@@ -346,7 +329,6 @@ void CMain::InitializeSubsystems() {
       reinterpret_cast< uchar* >(ALIGN_UP(reinterpret_cast< uintptr_t >(thread->stackEnd), 0x400));
   uchar* stackBase = thread->stackBase;
 #ifdef TARGET_PC
-  // Port: there is no emulated guest stack to fill here; this is a debug aid.
   (void)stackBase;
   (void)stackEnd;
 #else
@@ -407,15 +389,11 @@ CGameGlobalObjects::CGameGlobalObjects(COsContext& osContext, CMemorySys& memory
 
 CRasterFont* CGameGlobalObjects::LoadDefaultFont() {
 #ifdef TARGET_PC
-  // Verified GM8E01_00 symbols; see decomp/config/GM8E01_00/symbols.txt. Other
-  // discs have them elsewhere: found by their first bytes (zlib streams).
   static const uint8_t kFontDataStart[] = {0x78, 0xda, 0x8d, 0x57, 0x5b, 0x6f, 0x54, 0x55,
                                            0x14, 0x5e, 0xa5, 0x74, 0x3a, 0x9d, 0x96, 0x82};
   static const uint8_t kFontTextureStart[] = {0x78, 0xda, 0xed, 0x59, 0xdb, 0x92, 0x14, 0x31,
                                               0x08, 0x05, 0xcb, 0x07, 0x1f, 0xc3, 0x1f, 0xf9};
   std::vector< uint8_t > fontData, fontTexture;
-  // PAL's has other bytes (FONT v4): the font naming the same texture. Looked up
-  // first there, so a PAL boot doesn't throw (and log) on the way.
   const bool palFont = PortDisc::HasPalData() &&
                        PortFindDolFont(0x6065853f, fontData, fontTexture);
   if (!palFont) {
@@ -528,9 +506,6 @@ bool CGameArchitectureSupport::UpdateTicks() {
   OSRestoreInterrupts(interrupts);
   sInfiniteLoopTime = 0.f;
 
-  // Adaptive mode steps once per frame with dt = the measured frame time (so a
-  // variable frame rate is matched exactly); otherwise a fixed 1/SimRate() step
-  // catches up with whole ticks.
   double period;
   const bool adaptive = PortDebug::SimAdaptive() && !PortDebug::Turbo();
   if (adaptive) {
@@ -547,8 +522,6 @@ bool CGameArchitectureSupport::UpdateTicks() {
   unsigned ticks =
       x7c_tickClock.Advance(elapsed, gpMain->GetScreenFading() || PortDebug::Turbo(),
                             PortDebug::FrameLimitEnabled());
-  // A frame within the clamp is covered by its one step; past it (a hitch)
-  // the remainder is kept so the following frames catch up.
   if (adaptive && ticks > 0 && elapsed <= 1.f / 30.f) {
     x7c_tickClock.DropRemainder();
   }
@@ -563,10 +536,6 @@ bool CGameArchitectureSupport::UpdateTicks() {
   PortDebug::SetTickPeriod(tickPeriod);
   sTicksAdvanced = 0;
   x4_archQueue.Push(MakeMsg::CreateFrameBegin(kAMT_Game, x78_gameFrameCount));
-  // Catching up must not cost more wall time than it recovers: when ticks are
-  // slower than real time (front-end THP decode on a slow CPU, issue #54), each
-  // long frame queued more ticks and the menu spiralled into multi-second
-  // frames. Past ~2 periods of tick work, drop the rest and run slow instead.
   const bool budgeted = !PortDebug::Turbo() && !PortDebug::TickHold();
   const double tickBudget = std::max(2.0 * period, 1.0 / 30.0);
   const auto tickStart = std::chrono::steady_clock::now();
@@ -584,8 +553,6 @@ bool CGameArchitectureSupport::UpdateTicks() {
       break;
     }
     PortDebug::BeginFrameMouse();
-    // A tick that doesn't reach CStateManager::Update (paused) leaves every
-    // actor's snapshot stale, so actors don't blend between old transforms.
     CActor::PortBeginTickSnapshot();
     if (!x30_inputGenerator.Update(tickPeriod, x4_archQueue)) {
       terminate = true;
@@ -700,16 +667,12 @@ void CGameGlobalObjects::AddPaksAndFactories() {
   CResFactory& factory = *gpResourceFactory;
   CGraphics::SetViewPointMatrix(CTransform4f::Identity());
   CGraphics::SetModelMatrix(CTransform4f::Identity());
-  // Trilogy's DOL mounts RS5.pak (the Wii scan ring, bracket and cursor models) and
-  // Strings.pak first. Strings.pak holds the text of IDs whose NoARAM.pak copies are
-  // empty, such as STRG_Credits; ARAM paks are searched before NoARAM.pak.
   if (PortDisc::IsTrilogy(PortDisc::Current())) {
     factory.GetResLoader().AddPakFileAsync(rstl::string_l("aram:RS5"), false, false);
     factory.GetResLoader().AddPakFileAsync(rstl::string_l("aram:Strings"), false, false);
   }
   factory.GetResLoader().AddPakFileAsync(rstl::string_l("aram:Tweaks"), false, false);
   factory.GetResLoader().AddPakFileAsync(rstl::string_l("NoARAM"), false, false);
-  // Mod resources that did not fit in NoARAM.pak (2 GiB file limit).
   for (int i = 0; i < PortMods::ExtraPakCount(); ++i) {
     factory.GetResLoader().AddPakFileAsync(rstl::string(PortMods::ExtraPakName(i).c_str()), false,
                                            false);
@@ -724,14 +687,11 @@ void CGameGlobalObjects::AddPaksAndFactories() {
   rstl::single_ptr< IController > controller(IController::Create(osContext));
   gpController = controller.get();
 #endif
-  // Quick resume: SDL only calls watchers for the background events.
   PortSaveState::ResumeInstallEventWatch();
   while (!factory.GetResLoader().AreAllPaksLoaded()) {
     const AuroraEvent* event = aurora_update();
     for (; event != nullptr && event->type != AURORA_NONE; ++event) {
       if (event->type == AURORA_EXIT) {
-        // Finish pending reads so their callback owners remain alive. The main
-        // loop observes the exit flag immediately after initialization.
         gpMain->SetFinished();
       }
     }
@@ -831,8 +791,6 @@ bool CMain::CheckReset() {
   if (!x160_31_cardBusy &&
       (x160_29_resetRequested || x160_28_manageCard || x160_30_gameExitReset)) {
 #ifdef TARGET_PC
-    // A native reset rebuilds the game architecture below. Do not cancel all
-    // DVD work or stop audio for a console reboot that will never occur.
     x160_27_resetButtonHeld = false;
     x160_29_resetRequested = false;
     x160_30_gameExitReset = false;
@@ -901,8 +859,6 @@ bool CMain::CheckReset() {
   return false;
 }
 
-// PortVr: whether the last presented frame drew the world (the policy's game
-// mode), and the headset's latest frame request, which the loop draws for.
 static bool sVrLastGameFrameDrawn = false;
 static PortVr::OpenXRFrameRequest sVrFrameRequest;
 
@@ -954,27 +910,16 @@ int CMain::RsMain(int argc, const char* const* argv) {
       gpGameState->GameOptions().EnsureOptions();
       lbl_805A6BC0 = stream.ReadBits(1);
     }
-    // Port: there is no save region across launches; the settings file keeps the options.
     PortDebug::RestoreGameOptions();
 
     double dt = 1.0 / 60.0;
     uint64_t nextFrameDeadline = SDL_GetTicksNS();
-    // When the first frame was actually presented, and when the process started.
-    // Startup is a number people ask about and the frame log is only a counter,
-    // so nothing could report it. The process clock is taken here rather than at
-    // entry because the interesting part is from the first real frame, and this
-    // point is where the game's own loading is done.
     uint64_t firstFrameNs = 0;
     const uint64_t loopBeganNs = SDL_GetTicksNS();
     unsigned s_frameLog = 0;
-    // Frame milestones in the log: where a slow start or a slow device shows up.
-    // The counter line above is only the first frame.
     uint64_t milestoneSpanStartNs = 0;
     unsigned milestoneSpanStartFrame = 0;
     uint64_t milestoneWorstNs = 0;
-    // The counter line once a second made most of a play session's log. Only the
-    // first one prints (the game reached its loop), unless a test build or
-    // MP_FRAME_LOG=1 asks for all of them; test scripts time runs by them.
 #ifdef MP_ENABLE_SMOKE_DRIVER
     const bool frameLogAll = true;
 #else
@@ -997,23 +942,16 @@ int CMain::RsMain(int argc, const char* const* argv) {
         break;
       }
 #endif
-      // Port: pump Aurora's window/input events (it marks the watchdog's phase).
       {
-        // The pump may deliver a background event to the quick resume watch,
-        // which then takes a fresh snapshot: we are between ticks here.
         PortSaveState::SetEventPumpSafe(true);
         const AuroraEvent* event = aurora_update();
         PortSaveState::SetEventPumpSafe(false);
         PortPointer::BeginFrame();
         while (event != nullptr && event->type != AURORA_NONE) {
-          // Menu pointer gestures; ImGui keeps the events it wants itself.
           if (event->type == AURORA_SDL_EVENT && !PortDebug::Visible()) {
             PortPointer::HandleEvent(event->sdl);
           }
           if (event->type == AURORA_EXIT) {
-            // Quick resume: written here, between ticks and before shutdown.
-            // (Android's background events never get here: SDL only calls
-            // watchers for them, see PortSaveState::ResumeInstallEventWatch.)
             PortSaveState::ResumeSave();
             PortSaveState::ResumeQuitCleanly();
             x160_24_finished = true;
@@ -1031,8 +969,6 @@ int CMain::RsMain(int argc, const char* const* argv) {
             ApplyAspectMode();
           } else if (event->type == AURORA_SDL_EVENT &&
                      event->sdl.type == SDL_EVENT_MOUSE_MOTION) {
-            // Touches and pens also arrive as mouse motion (Android turns that
-            // on for ImGui); only a real mouse aims.
             if (event->sdl.motion.which != SDL_TOUCH_MOUSEID &&
                 event->sdl.motion.which != SDL_PEN_MOUSEID) {
               PortDebug::AddMouseDelta(event->sdl.motion.xrel, event->sdl.motion.yrel);
@@ -1040,7 +976,6 @@ int CMain::RsMain(int argc, const char* const* argv) {
           } else if (event->type == AURORA_SDL_EVENT &&
                      (event->sdl.type == SDL_EVENT_MOUSE_BUTTON_DOWN ||
                       event->sdl.type == SDL_EVENT_MOUSE_BUTTON_UP)) {
-            // Android's SDL reports button 0 when its button state is stale.
             if (event->sdl.button.button != 0) {
               PortDebug::NoteMouseButton(event->sdl.button.which == SDL_TOUCH_MOUSEID ||
                                              event->sdl.button.which == SDL_PEN_MOUSEID,
@@ -1061,7 +996,6 @@ int CMain::RsMain(int argc, const char* const* argv) {
         }
       }
       const uint64_t eventsDoneNs = SDL_GetTicksNS();
-      // SDL/compositor relative capture owns cursor visibility and warp handling.
 #ifdef MP_ENABLE_SMOKE_DRIVER
       if (PortSmokeMouseEnabled()) {
         PortDebug::SetMouseCaptured(PortDebug::MouseGameplayActive() && !PortDebug::Visible() &&
@@ -1089,26 +1023,17 @@ int CMain::RsMain(int argc, const char* const* argv) {
           PortSaveState::ResumeInfo promptInfo;
           bool promptYes = true;
           const bool resumePrompt = PortSaveState::ResumePromptShown(promptInfo, promptYes);
-          // A pointer-driven menu or map wants a free, visible cursor.
           const bool pointerMenu = PortPointer::Enabled() && PortPointer::ScreenActive() && !PortPhoto::Active();
-          // Photo mode's free camera looks with the mouse even without mouse aim.
           const bool wantRelative =
               (PortPhoto::Active() ? PortPhoto::MouseLook()
                                    : PortDebug::MouseAim() && PortDebug::MouseGameplayActive() &&
                                          !PortPhoto::PanelWantsCursor()) &&
               !PortDebug::Visible() && !PortDebug::TouchEditing() && !resumePrompt && focused;
 #if defined(__ANDROID__) && !defined(MP_ENABLE_OPENXR)
-          // A free (hidden) cursor flung to the screen edge brings up the nav bar
-          // or taskbar, so keep the pointer captured unless the overlay is open.
-          // Photo mode keeps it free even with the panel hidden: taps arrive as
-          // mouse events, and a captured pointer has no position for its touch bar.
           const bool wantLock =
               !PortDebug::Visible() && !PortPhoto::Active() && !(pointerMenu && PortPointer::MouseIsLast()) &&
               !resumePrompt && focused;
 #else
-          // Morph ball has no mouse aim, but its bombs are on the mouse buttons:
-          // keep the pointer locked so a click can't land outside the window.
-          // The touch layout editor drags its controls with the pointer.
           const bool wantLock = !pointerMenu && !PortDebug::TouchEditing() &&
                                 (wantRelative ||
                                  (PortDebug::MouseAim() && MorphBallHoldsMouse() && !PortDebug::Visible() &&
@@ -1118,9 +1043,6 @@ int CMain::RsMain(int argc, const char* const* argv) {
             SDL_SetWindowRelativeMouseMode(sCaptureWindow, wantLock);
           }
           PortDebug::SetMouseCaptured(wantRelative && SDL_GetWindowRelativeMouseMode(sCaptureWindow));
-          // Keep the cursor hidden during play; show it only over the overlay,
-          // which is navigated with the mouse (and the controller), and while the
-          // clickable update toast is up and the mouse isn't captured.
           const bool wantCursor =
               (PortDebug::Visible() || PortPhoto::PanelWantsCursor() || resumePrompt ||
                (pointerMenu && PortPointer::MouseIsLast()) ||
@@ -1133,26 +1055,15 @@ int CMain::RsMain(int argc, const char* const* argv) {
           }
         }
       }
-      // Port: apply the selected aspect ratio; no-op unless it changed (e.g. the
-      // debug overlay's aspect combo).
       ApplyAspectMode();
-      // PortVr: the headset controllers the pacing thread last published, as a
-      // gamepad (Gamepad controller mode) where the game polls controllers.
       PortVr::OpenXRApplyControllerState();
-      // Port: feed the pad into ImGui's gamepad navigation (and toggle the
-      // overlay with Back/Select) before the frame is built.
       PortDebug::UpdateControllerNav();
-      // Port: feed the pad's or the phone's gyro into the aim.
       PortDebug::PollGyro();
-      // Port: swap the HD texture set if the active controller changed, and
-      // re-icon the prompts if a binding changed.
       PortTextures::Poll();
       PortPrompts::Poll();
       const uint64_t inputDoneNs = SDL_GetTicksNS();
-      // Port: run ARAM transfer callbacks completed by Aurora's ARQ.
       aurora::phase::set(aurora::phase::Main, "audio and loader polling");
       ARQPoll();
-      // Port: service the streamed-audio AI DMA callback on the main thread.
       AIPortPoll();
       archSupport->GetStopwatch2().Reset();
       aurora::phase::set(aurora::phase::Main, "resource loading (AsyncIdlePakLoading)");
@@ -1163,17 +1074,12 @@ int CMain::RsMain(int argc, const char* const* argv) {
       CARAMManager::CollectGarbage();
       CARAMToken::UpdateAllDMAs();
       aurora::phase::set(aurora::phase::Main, "game tick (UpdateTicks)");
-      // PortVr: PrimedGun's control scheme on port 0, from the headset
-      // controllers, before the ticks read the pads.
       PortVr::VrPadUpdate(PortDebug::StateManager());
       if (!archSupport->UpdateTicks()) {
         PortSaveState::ResumeQuitCleanly();
         x160_24_finished = true;
       }
-      // Track the step UpdateTicks actually used (fixed or adaptive).
       dt = archSupport->GetTickPeriod();
-      // Advance the animation clock with simulation ticks so draw-time
-      // animations stay real-time at any presentation frame rate.
       CGraphics::TickRenderTimings(sTicksAdvanced, static_cast< float >(dt));
       double t1 = archSupport->GetStopwatch2().GetElapsedTime();
       AddFrameTime(xf0_tickTimes, t1 / dt);
@@ -1183,17 +1089,9 @@ int CMain::RsMain(int argc, const char* const* argv) {
 
       if (logAudioTweaks) {
         logAudioTweaks = false;
-        // rs_log_print(str.data());
       }
-      // Port: BeginScene blocks until Aurora has a free frame slot, i.e. on
-      // vsync or on a GPU that is behind. That wait is not draw work; counted
-      // as such it zeroed the loader's budget below whenever presentation was
-      // the bottleneck, and a big area's first load took 20 s and more.
       const double beginSceneStart = archSupport->GetStopwatch2().GetElapsedTime();
       const uint64_t tickDoneNs = SDL_GetTicksNS();
-      // PortVr: what the headset may show this frame. The world counts as "in
-      // game" when the previous presented frame drew it; anything else (front
-      // end, attract, transitions) is shown on the virtual screen.
       PortVr::VRGameMode vrGameMode =
           sVrLastGameFrameDrawn ? PortVr::VRGameMode::InGame : PortVr::VRGameMode::FrontEnd;
       if (sVrLastGameFrameDrawn) {
@@ -1207,20 +1105,8 @@ int CMain::RsMain(int argc, const char* const* argv) {
           }
         }
       }
-      // PortVr: a message box or the save prompt reports itself whether or not
-      // the world was drawn: shown on the virtual screen, the world stops being
-      // drawn after the pause blur's first copy (CPauseScreenBlur). Its mode is
-      // kept for the frame it closes on, which draws the world again but
-      // follows one that did not: a FrontEnd frame there would re-anchor the
-      // virtual screen at the head for one frame. A few frames at most, should
-      // the closing frame not be drawn.
-      // The pause menu, the logbook and the map screen report Paused the same
-      // way (vr_game_menu_screen_enabled decides where they show).
       static PortVr::VRGameMode sVrBoxMode = PortVr::VRGameMode::Message;
       static int sVrBoxHoldFrames = 0;
-      // A menu brought into view after its room's textures were dumped stays
-      // on the virtual screen (FrontEnd, at once from Paused) until they are
-      // back and the world can be drawn under it.
       const CInGameGuiManager* vrMenuGui = CInGameGuiManager::PortCurrent();
       const bool vrMenuWaits = !PortVr::VrMessageBoxOpen() && PortVr::VrGameMenuInView() &&
                                vrMenuGui != nullptr && vrMenuGui->PortVrAreaTexturesDumped();
@@ -1238,9 +1124,6 @@ int CMain::RsMain(int argc, const char* const* argv) {
       } else {
         sVrBoxHoldFrames = 0;
       }
-      // PortVr: whether a box or a menu is shown in the immersive view decides
-      // what this frame draws (the live world under the blur, the held screen).
-      // The setting or the session may have changed since the last game tick.
       if (const CInGameGuiManager* vrGui = CInGameGuiManager::PortCurrent()) {
         vrGui->PortVrRefreshPausedScreens();
       }
@@ -1249,23 +1132,17 @@ int CMain::RsMain(int argc, const char* const* argv) {
       if (!x160_26_screenFading && gpRender->BeginScene()) {
         const double beginSceneWait =
             archSupport->GetStopwatch2().GetElapsedTime() - beginSceneStart;
-        // PortVr: a pacing-thread teardown is serviced here, between Aurora's
-        // begin and the seal of this frame.
         PortVr::OpenXRServiceProducerFrameBoundary();
-        // Port: Aurora frames are bracketed inside CGraphics::Begin/EndScene.
         float interpolation = archSupport->GetTickInterpolation();
         if (interpolation < 0.f)
           interpolation = 0.f;
         else if (interpolation > 1.f)
           interpolation = 1.f;
-        // Keep headset interpolation independent of the flat-screen frame cap.
-        // Adaptive simulation already presents its current state at present time.
         if ((PortDebug::FrameLimitEnabled() && !PortVr::OpenXRIsRunning()) ||
             (PortDebug::SimAdaptive() && !PortDebug::Turbo()))
           interpolation = -1.f;
         PortDebug::PresentOverride(interpolation);
         CCameraManager::SetPresentationInterpolation(interpolation);
-        // The render clock advances dt per tick (TickRenderTimings above).
         CGraphics::SetRenderTimePresentLag(
             interpolation >= 0.f && interpolation < 1.f && PortDebug::ParticleInterpolation()
                 ? static_cast< float >((1.f - interpolation) * dt)
@@ -1283,8 +1160,6 @@ int CMain::RsMain(int argc, const char* const* argv) {
         x11c_averageDrawTime = x104_drawTimes.GetAverage().data();
 
         uint idleMicros;
-        // Adaptive dt is the last frame's length: budgeting the loader from it
-        // lets loading frames lengthen each other, so use the sim rate's frame.
         const double idleFrame =
             PortDebug::SimAdaptive() && !PortDebug::Turbo() ? PortDebug::SimPeriod() : dt;
         double idleTime = (idleFrame - (t1 + (t2 - beginSceneWait))) - 0.00075;
@@ -1306,8 +1181,6 @@ int CMain::RsMain(int argc, const char* const* argv) {
       } else {
         aurora::phase::set(aurora::phase::Main, "loader idle (frame not drawn)");
         gpResourceFactory->AsyncIdle(1000);
-        // A minimized/paused window still services events and audio, but never
-        // accumulates a frame's GX commands or advances delayed render frees.
         SDL_Delay(5);
       }
 
@@ -1321,13 +1194,10 @@ int CMain::RsMain(int argc, const char* const* argv) {
         break;
       bool needsReset = false;
       if (archSupport->GetIOWinManager().IsEmpty()) {
-        // rs_log_print("IOWinManager got empty. Resetting game architecture\n");
         needsReset = true;
       } else if (PortDebug::ConsumeResetRequest()) {
-        // Debug overlay: restart the architecture, which returns to the menu.
         needsReset = true;
       } else if (CheckReset()) {
-        // rs_log_print("Reset pressed...\n");
         needsReset = true;
       }
       if (needsReset) {
@@ -1348,20 +1218,10 @@ int CMain::RsMain(int argc, const char* const* argv) {
       }
       CheckTweakManagerDebugOptions();
 
-      // Taken before the frame cap, deliberately. Measuring after it folded the
-      // pacing sleep into the frame's cost, so the one number being reported was
-      // the presented rate whatever the machine's actual headroom was, and the
-      // two could never be told apart - which is the only thing worth reporting
-      // when a frame overruns its budget.
       const uint64_t workEndNs = SDL_GetTicksNS();
       aurora::phase::set(aurora::phase::Main, "frame pacing");
-      // 60 under the 60 FPS cap, else the FPS cap setting (0 = unlimited).
-      // PortVr: neither applies while the headset paces the loop.
       const int frameRateCap = PortDebug::FrameRateCap();
       if (PortVr::OpenXRIsRunning()) {
-        // PortVr: the headset paces the loop. The pacing thread publishes one
-        // request per packet it hands Aurora; the loop draws once per request.
-        // A timeout (session idle, headset off) keeps the loop turning.
         PortVr::OpenXRWaitForFrameRequest(sVrFrameRequest, PortVr::OpenXRFrameRequestTimeoutMs());
         nextFrameDeadline = SDL_GetTicksNS();
       } else if (frameRateCap > 0 && !PortDebug::Turbo()) {
@@ -1369,9 +1229,6 @@ int CMain::RsMain(int argc, const char* const* argv) {
         nextFrameDeadline += framePeriodNs;
         const uint64_t now = SDL_GetTicksNS();
         if (nextFrameDeadline > now) {
-          // SDL_DelayPrecise sleeps in 1 ms slices, about sixteen wake-ups a frame at
-          // 60 Hz. One plain sleep up to 2 ms short of the deadline first leaves it only
-          // the last stretch, which saves the wake-ups (and battery on phones).
           const uint64_t kCoarseMarginNs = 2000000;
           if (nextFrameDeadline - now > kCoarseMarginNs) {
             SDL_DelayNS(nextFrameDeadline - now - kCoarseMarginNs);
@@ -1389,7 +1246,6 @@ int CMain::RsMain(int argc, const char* const* argv) {
       PortDebug::RecordFrame(workEndNs - loopStartNs, sTicksAdvanced, presented);
       PortMemoryLog::Tick(SDL_GetTicksNS());
       {
-        // The whole iteration, pacing included: what a player sees as a frame.
         const uint64_t frameEndNs = SDL_GetTicksNS();
         milestoneWorstNs = std::max(milestoneWorstNs, frameEndNs - loopStartNs);
         if (s_frameLog == 1) {
@@ -1399,7 +1255,6 @@ int CMain::RsMain(int argc, const char* const* argv) {
         } else if (s_frameLog == 2 || s_frameLog == 10 || s_frameLog == 60 || s_frameLog == 300 ||
                    s_frameLog == 1800) {
           const double span = static_cast< double >(frameEndNs - milestoneSpanStartNs) / 1e9;
-          // Port: with the game thread's phases over the last timing window (PortDebug::FramePhaseMs).
           PortLog::Write("port: frame %u at %.2f s (avg fps %.1f over the last %u frames, worst frame %.1f ms; game "
                          "thread per frame: update %.2f, world draw %.2f, HUD draw %.2f ms)\n",
                          s_frameLog, static_cast< double >(frameEndNs - loopBeganNs) / 1e9,
@@ -1416,16 +1271,11 @@ int CMain::RsMain(int argc, const char* const* argv) {
           }
         }
       }
-      // Port: a stalled loop shows up as input that does nothing and then lands
-      // all at once, since SDL and ImGui keep queueing events meanwhile. Say
-      // where the time went; on Android this is the only trace a report has.
       {
         static const bool sLogStalls = !port::EnvFlag("MP_NO_STALL_LOG");
         static uint32_t sSkipped = 0;
         static uint64_t sSkippedSinceNs = 0;
         const auto ms = [](uint64_t ns) { return static_cast< unsigned long long >(ns / 1000000ull); };
-        // At most a line every two seconds: a device that is slow throughout
-        // would otherwise write one per frame.
         static uint64_t sLastStallLogNs = 0;
         static uint32_t sStallsUnlogged = 0;
         if (sLogStalls && workEndNs - loopStartNs > 250000000ull) {
@@ -1441,8 +1291,6 @@ int CMain::RsMain(int argc, const char* const* argv) {
             sStallsUnlogged = 0;
           }
         }
-        // Frames that are not presented never start an ImGui frame either, so
-        // the overlay is deaf for as long as a run of them lasts.
         if (!presented) {
           if (sSkipped++ == 0) {
             sSkippedSinceNs = loopStartNs;
@@ -1459,40 +1307,27 @@ int CMain::RsMain(int argc, const char* const* argv) {
         firstFrameNs = SDL_GetTicksNS();
     }
     } catch (...) {
-      // Port: an exception out of the loop would unwind into ~CResLoader, which
-      // waits for paks that no longer load and hangs on the logo (issue #8).
-      // Report it and crash instead.
       PortCrash::AbortOnException("the main loop");
     }
-  // What the run cost. The frame log is only a counter, so nothing could report
-  // this before; a run that never reached the loop has nothing to say.
   if (firstFrameNs != 0) {
     fprintf(stderr, "MP startup: first frame %llu ms after the main loop began, %u frames run\n",
             static_cast< unsigned long long >(firstFrameNs / 1000000ull), s_frameLog);
-    // The whole loop's wall time, so a test run's speed (MP_TURBO or not) is a
-    // number rather than a guess from the log's timestamps.
     fprintf(stderr, "MP run: %u frames in %.1f s\n", s_frameLog,
             static_cast< double >(SDL_GetTicksNS() - loopBeganNs) / 1e9);
   }
-  // Which audio backend the run actually got, and at what rate. Nothing reported
-  // this, so "is there any sound" was unanswerable from a run: a machine with no
-  // server, a build without a backend and a correctly working setup all look the
-  // same from the outside. On Linux the answer is normally pipewire or pulse,
-  // whichever SDL reached first, and SDL loads them at runtime - so this is also
-  // the only place a missing libpulse shows up.
   if (const char* audioDriver = SDL_GetCurrentAudioDriver(); audioDriver != nullptr) {
     fprintf(stderr, "MP audio: driver %s\n", audioDriver);
   } else {
     fprintf(stderr, "MP audio: no driver; SDL opened no audio device\n");
   }
   }
+  PortRoomGeo::PrepareShutdown();
   ShutdownSubsystems();
   gameGlobalObjects = nullptr;
   CARAMManager::Shutdown();
   return 0;
 }
 
-// Port: the least time the resource loader gets per frame, in microseconds.
 static const uint kPortMinIdleMicros = 2000;
 
 void CMain::AsyncIdle(uint time) {
@@ -1508,11 +1343,6 @@ void CMain::AsyncIdle(uint time) {
     }
   }
   x130_frameTimes[x15c_frameTimeIdx] = time;
-  // Port: retail falls back to 500 us every other frame when a frame has no
-  // idle time, about 30 resources a second: a whole area's dependencies then
-  // take tens of seconds, and its doors stay shut until they are in. A fixed
-  // floor costs nothing when the load list is empty and keeps a slow frame
-  // from stalling streaming.
   if (time < kPortMinIdleMicros) {
     time = kPortMinIdleMicros;
   }
@@ -1531,7 +1361,7 @@ string operator+(const string& a, const string& b) {
   result.append(b);
   return result;
 }
-} // namespace rstl
+}
 
 void CMain::AddWorldPaks() {
   rstl::rmemory_allocator allocator;
@@ -1562,9 +1392,6 @@ void CMain::EnsureWorldPakReady(CAssetId id) {
       }
       if (notInNameList) {
 #ifdef TARGET_PC
-        // Port: the stash frees the PAK's table, which the loader's one-entry
-        // cache may point into (RemovePakFile clears it for the same reason);
-        // a later lookup of that id would read the freed table.
         resLoader.ClearCache();
 #endif
         pakFile->sub_8036742c();
@@ -1606,8 +1433,6 @@ void CMain::RefreshGameState() {
   }
   gpGameState = x128_gameGlobalObjects->GameState().get();
 #ifdef TARGET_PC
-  // The open beam doorways aren't in the buffer (#174: a continue after death
-  // lost them all): back to the ones of the save it holds.
   for (int i = 0; i < PortBeamDoors::kWords; ++i)
     gpGameState->PortBeamDoorBits()[i] = backupBeamDoors[i];
   gpGameState->PortBackUpBeamDoors();
@@ -1640,7 +1465,6 @@ void CMain::PortLoadGameState(CInputStream& in) {
 void CMain::StreamNewGameState(CInputStream& in, int saveIdx) {
   bool hasFusion = gpGameState->SystemState().GetHasFusion();
 #ifdef TARGET_PC
-  // Port: the options are global (the settings file), not the save file's.
   CGameOptions gameOptions = gpGameState->GameOptions();
 #endif
   x128_gameGlobalObjects->GameState() = nullptr;

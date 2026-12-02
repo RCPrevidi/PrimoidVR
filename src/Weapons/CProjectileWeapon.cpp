@@ -9,8 +9,10 @@
 #include <Kyoto/Graphics/CGraphics.hpp>
 #include <Kyoto/Graphics/CModel.hpp>
 #include <Kyoto/Graphics/CModelFlags.hpp>
+#include <Kyoto/Math/CQuaternion.hpp>
 #include <Kyoto/Math/CRelAngle.hpp>
 #include <Kyoto/Math/CTransform4f.hpp>
+#include <Kyoto/Math/CUnitVector3f.hpp>
 #include <Kyoto/Math/CloseEnough.hpp>
 #include <Kyoto/Particles/CElementGen.hpp>
 #include <Kyoto/Particles/CParticleGlobals.hpp>
@@ -25,8 +27,6 @@
 
 uint CProjectileWeapon::skGlobalSeed = 99;
 
-// Weapon descriptions give velocity and gravity per 1/60 s frame, and Update
-// steps the projectile in those frames by elapsed time, at any sim rate.
 float CProjectileWeapon::GetTickPeriod() { return 1.f / 60.f; }
 
 CProjectileWeapon::CProjectileWeapon(const TToken< CWeaponDescription >& description,
@@ -385,7 +385,6 @@ void CProjectileWeapon::UpdateChildParticleSystems(float dt) {
         x120_swoosh3->SetParticleEmission(false);
       } else {
 #ifdef TARGET_PC
-        // Remastered's UpdateChildTransforms (0xb7ba54) reads AS12 for swoosh 3 too.
         const bool portGlobal = PortIsRemastered() ? x124_29_AS12 : x124_30_AS13;
 #else
         const bool portGlobal = x124_30_AS13;
@@ -459,6 +458,34 @@ void CProjectileWeapon::Render() const {
 }
 
 #ifdef TARGET_PC
+bool CProjectileWeapon::PortReflect(const CVector3f& normal) {
+  const CVector3f localMove = x124_31_VMD2 ? x44_localXf.Rotate(xb0_velocity) : xb0_velocity;
+  const CVector3f worldMove = x14_localToWorldXf.Rotate(localMove);
+  if (!worldMove.CanBeNormalized() || !normal.CanBeNormalized()) {
+    return false;
+  }
+  const CVector3f n = normal.AsNormalized();
+  const CVector3f reflected = worldMove - n * (2.f * CVector3f::Dot(worldMove, n));
+  const CVector3f newLocal = x14_localToWorldXf.TransposeRotate(reflected);
+  const CVector3f from = localMove.AsNormalized();
+  const CVector3f to = newLocal.AsNormalized();
+  CQuaternion turn = CQuaternion::NoRotation();
+  if (CVector3f::Dot(from, to) < -0.9999f) {
+    CVector3f axis = CVector3f::Cross(from, CVector3f(0.f, 0.f, 1.f));
+    if (!axis.CanBeNormalized()) {
+      axis = CVector3f::Cross(from, CVector3f(1.f, 0.f, 0.f));
+    }
+    turn = CQuaternion::AxisAngle(CUnitVector3f(axis.AsNormalized()), CRelAngle::FromRadians(3.14159265f));
+  } else {
+    turn = CQuaternion::ShortestRotationArc(from, to);
+  }
+  x44_localXf = turn.BuildTransform4f() * x44_localXf;
+  if (!x124_31_VMD2) {
+    xb0_velocity = newLocal;
+  }
+  return true;
+}
+
 void CProjectileWeapon::PortSetBeamTint(int beam) {
   mPortBeamTint = beam;
   CParticleGen* gens[] = {xfc_APSMGen, x100_APS2Gen, x104_, x118_swoosh1, x11c_swoosh2,
@@ -529,10 +556,6 @@ rstl::optional_object< TLockedToken< CGenDescription > > CProjectileWeapon::Coll
   }
 
   x124_24_active = false;
-  // Remastered's DeactivateProjectile (0xb7bee4) calls ShutdownEffect (vptr+0x98) on the APSM and
-  // APS2 gens (+0x140, +0x148) and the three swooshes (+0x168, +0x170, +0x178): SHTM/SHTT, PSHM/PSHT.
-  // It then calls DestroyParticles(1) on APSM/APS2 if WPSM DP1C/DP2C is set (desc+0xe1 bits 3/6).
-  // Both default to off and no shipped WPSM has either, so that call is not ported.
   if (xfc_APSMGen) {
     xfc_APSMGen->ShutdownEffect();
   }

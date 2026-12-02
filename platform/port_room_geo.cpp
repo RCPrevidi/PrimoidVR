@@ -1,5 +1,3 @@
-// Room geometry at run time: which areas have a file, their models, and the draw. See
-// port_room_geo.h.
 #include "port_env.h"
 #include "port_strings.h"
 #include "port_bytes.h"
@@ -44,6 +42,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <thread>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -58,7 +57,6 @@
 namespace PortRoomGeo {
 namespace {
 
-// What a model keeps on the GPU (GXPortRetainResident): released when the model goes.
 class ResidentKeep {
 public:
   ResidentKeep() = default;
@@ -92,76 +90,85 @@ private:
   std::vector< const void* > mKept;
 };
 
-// A coarser level of detail of a model (kLodFileName), drawn from `distanceSq` on.
 struct Level {
   uint32_t id = 0;
   float distanceSq = 0.f;
+  CToken pending;
   std::unique_ptr< CModelData > data;
-  ResidentKeep resident; // after `data`, as in Model
+  ResidentKeep resident;
   bool loaded = false;
 };
 
 struct Model {
   uint32_t id = 0;
+  CToken pending;
   std::unique_ptr< CModelData > data;
-  // After `data`, so it is released before the model it points into is freed.
   ResidentKeep resident;
   bool loaded = false;
-  bool hidden = false; // by the console, to find which model a surface belongs to
-  int cutout = -1;     // some material alpha-tests (1) or none does (0); -1 until Draw looks
+  bool hidden = false;
+  int cutout = -1;
   CAABox bounds = CAABox::MakeMaxInvertedBox();
-  std::vector< Level > levels; // nearest first
+  std::vector< Level > levels;
 };
+
+CToken RequestModel(uint32_t id) {
+  CToken token = gpSimplePool->GetObj(SObjectTag('CMDL', static_cast< CAssetId >(id)));
+  token.Lock();
+  return token;
+}
+
+bool HasData(std::unique_ptr< CModelData >& data, CToken& pending, uint32_t id) {
+  if (data) {
+    return true;
+  }
+  if (!pending.HasReference() || !pending.IsLoaded()) {
+    return false;
+  }
+  data.reset(new CModelData(CStaticRes(static_cast< CAssetId >(id), CVector3f(1.f, 1.f, 1.f))));
+  pending.Unlock();
+  return true;
+}
 
 struct Area;
 
 struct Placed {
   size_t model;
-  Area* owner = nullptr; // the area it belongs to; areas stay put in Areas() until erased
-  CTransform4f xf = CTransform4f::Identity(); // model -> world
+  Area* owner = nullptr;
+  CTransform4f xf = CTransform4f::Identity();
   CAABox bounds = CAABox::MakeMaxInvertedBox();
   bool bounded = false;
   std::unique_ptr< CActorLights > lights;
-  bool areaLit = false; // `lights` holds the area's lights
-  uint32_t volume = 0;  // the area whose baked ambient lights it, 0 for none
-  uint8_t layer = kEveryLayer; // drawn only while this script layer is on
-  bool shown = true;           // by the area's scripts
-  bool active = true;          // what the file starts it as
-  // A platform's slave (0: none): the platform's editor id, where it stood when its area
-  // was made, and how far from there it was when `xf` was last moved with it.
+  bool areaLit = false;
+  uint32_t volume = 0;
+  uint8_t layer = kEveryLayer;
+  bool shown = true;
+  bool active = true;
   uint32_t platform = 0;
   bool actorTransform = false;
   bool actorVisible = true;
   CTransform4f actorLocal = CTransform4f::Identity();
   CVector3f platformStart = CVector3f::Zero();
   CVector3f dragged = CVector3f::Zero();
-  // A DamageableTrigger's linked actor (kFollow; 0: none): the trigger's editor id, whether
-  // it was last seen active, and the alpha it draws this instance at.
   uint32_t follow = 0;
   bool following = false;
   float alpha = 1.f;
   bool modulated = false;
   CModelFlags modulation = CModelFlags::Normal();
-  size_t cluster = SIZE_MAX; // the Cluster it is drawn in, if any
-  float scaleSq = 1.f; // the largest of its transform's axes, squared: model distances to world ones
-  int level = -1;      // this frame's level of detail (Model::levels), -1 for the model itself
-  bool glows = false;  // Instance::glow
+  size_t cluster = SIZE_MAX;
+  float scaleSq = 1.f;
+  int level = -1;
+  bool glows = false;
   float glow[3] = {};
-  // Instance::anim (empty: it stands still), the clip it is on and the area's animTime it
-  // began at, Instance::animOnShow, whether it was shown at the last Think, and where it
-  // stands before its pose, which `xf` adds each frame.
   std::vector< Instance::AnimClip > anim;
   size_t clip = 0;
   double clipStart = 0.;
   bool animOnShow = false;
   bool wasShown = false;
   CTransform4f base = CTransform4f::Identity();
-  bool sky = false; // Instance::sky: drawn by Sky, not with the room
-  bool worldSky = false; // Instance::worldSky
+  bool sky = false;
+  bool worldSky = false;
   float skyRadiance[3] = {};
-  float lightmap[3] = {}; // Instance::lightmap
-  // Instance::drivers[0]: a float driver of one kind parameter. `value` is the spline at the
-  // area's clock, from `startAt` (infinite until it starts).
+  float lightmap[3] = {};
   bool driven = false;
   int driverSlot = 0;
   double startAt = 1e300;
@@ -169,7 +176,6 @@ struct Placed {
   PortMayaSpline driverSpline;
 };
 
-// A driven instance's driver starting: the delay after `sender` sends `state`.
 struct DriverStart {
   uint32_t sender;
   uint8_t state;
@@ -177,28 +183,26 @@ struct DriverStart {
   float delay;
 };
 
-// Copies of one small model that never move or change, built into one model at their world
-// places: a phone pays for each draw on every screen tile, and a room has hundreds of them.
 struct Cluster {
   size_t model;
-  std::vector< size_t > members; // items
+  std::vector< size_t > members;
   std::unique_ptr< CModel > merged;
-  // After `merged`, so it is released before the model it points into is freed.
   ResidentKeep resident;
   CAABox bounds = CAABox::MakeMaxInvertedBox();
   std::unique_ptr< CActorLights > lights;
   bool areaLit = false;
-  bool split = false; // this frame: some copy is hidden, so the copies are drawn one by one
-  // The model's coarser levels merged the same way, once they are all in (BuildClusterLevels).
+  bool split = false;
   struct MergedLevel {
     std::unique_ptr< CModel > merged;
-    ResidentKeep resident; // after `merged`, as above
+    ResidentKeep resident;
+    bool lightmapBaked = false;
   };
   std::vector< MergedLevel > levels;
-  float scaleSq = 1.f; // the largest of its members' (Placed::scaleSq)
+  float scaleSq = 1.f;
+  bool lightmapBaked = false;
 };
+const float kMergedLookup[3] = {0.f, 0.f, 1.f};
 
-// A script node now (see ScriptNode).
 struct NodeState {
   struct TargetFlags {
     size_t item;
@@ -209,20 +213,18 @@ struct NodeState {
   std::vector<TargetFlags> targetFlags;
   AlphaModulateState modulation;
   bool active = true;
-  bool inside = false; // a camera volume: the camera was in it when last looked at
-  uint32_t count = 0;  // a counter's value
+  bool inside = false;
+  uint32_t count = 0;
 };
 
-// An instance shown or hidden when a script object sends a state.
 struct Trigger {
-  uint32_t sender; // editor id without the layer bits (TEditorId::Value)
+  uint32_t sender;
   uint8_t state;
   uint8_t action;
   size_t item;
-  float delay; // Link::delay
+  float delay;
 };
 
-// A delayed trigger's action, due at the area's `clock`.
 struct Pending {
   double due;
   size_t trigger;
@@ -230,50 +232,38 @@ struct Pending {
 
 struct Area {
   bool hasFile = false;
-  bool skyOnly = false;  // a sky and nothing else: retail still draws the room
-  std::vector< size_t > skyModels; // loaded with the area, not when first drawn (Sky)
-  bool placed = false; // the instances have their world transforms
+  bool skyOnly = false;
+  std::vector< size_t > skyModels;
+  bool placed = false;
   std::vector< Instance > instances;
   std::vector< Model > models;
   std::vector< Placed > items;
-  std::vector< const Placed* > sorted; // this frame's, with blended surfaces still to draw
-  // This frame's drawn models and where (DrawThermalHot): an item's transform, a cluster's
-  // identity.
+  std::vector< const Placed* > sorted;
   std::vector< std::pair< const CModel*, const CTransform4f* > > hot;
-  // The items grouped by model, the order Draw goes in: a model's instances one after another
-  // keep its pipelines and textures bound, which is most of the cost of a draw on a phone.
   std::vector< size_t > drawOrder;
   std::vector< Cluster > clusters;
-  bool clustered = false; // BuildClusters has run
-  size_t levels = 0;       // of all its models
+  bool clustered = false;
+  size_t levels = 0;
   size_t levelsLoaded = 0;
-  bool clusterLevels = false; // BuildClusterLevels has run
+  bool clusterLevels = false;
   std::vector< Trigger > triggers;
   std::vector< DriverStart > driverStarts;
-  bool gated = false; // some instance has a layer
+  bool gated = false;
   size_t loaded = 0;
-  // Remastered's own script objects (Script), what each is now, the items of each group,
-  // and each node's edges out.
   Script script;
   std::vector< NodeState > nodes;
   std::vector< std::vector< size_t > > groups;
-  // What the script last made of each group (1 shown, 0 hidden; -1 or past the end: nothing
-  // yet), which also covers a group with no instances, such as a sun's (GroupShown).
   std::vector< int8_t > groupShown;
   std::vector< std::vector< size_t > > edgesFrom;
-  // Script::hidden, with the item of each instance (one whose model did not load is left out).
   std::vector< std::pair< uint32_t, size_t > > hides;
-  bool retailEdges = false; // some edge starts at a retail object
-  float camera[3] = {};      // where Think last saw the camera, in area space
-  double animTime = 0.;      // seconds its animated instances have played (Think); double, so
-                             // hours in still step evenly
-  bool animated = false;     // some instance is
-  double clock = 0.;         // seconds the area has been thought about (Think), for `pending`
+  bool retailEdges = false;
+  float camera[3] = {};
+  double animTime = 0.;
+  bool animated = false;
+  double clock = 0.;
   std::vector< Pending > pending;
 };
 
-// Areas in memory; one without a file has no instances. Never destroyed: the models' tokens
-// must not outlive the game's resource pool, which static destruction would not respect.
 std::unordered_map< uint32_t, Area >& Areas() {
   static auto* const areas = new std::unordered_map< uint32_t, Area >();
   return *areas;
@@ -281,7 +271,7 @@ std::unordered_map< uint32_t, Area >& Areas() {
 
 int sMode = -1;
 int sAreaLights = -1;
-float sMinPixels = -1.f; // < 0 until MinPixels reads MP_ROOM_GEO_MIN_PX
+float sMinPixels = -1.f;
 bool sMergedDraws = true;
 bool sFrontToBack = true;
 bool sDepthPrepass = false;
@@ -291,33 +281,25 @@ bool sOpaquePrepass = false;
 bool sOpaquePrepass = true;
 #endif
 bool sOffscreenCasters = true;
-// Out-of-view models drawn caster-only, summed over the frame's areas (the last whole frame's in
-// sLastCasterCount), for the console.
 int sCasterFrame = -1;
 uint32_t sCasterCount = 0;
 uint32_t sLastCasterCount = 0;
-float sLodDistance = -1.f; // < 0 until LodDistance reads MP_ROOM_GEO_LOD
+float sLodDistance = -1.f;
 bool sResident = false;
-// The mods' level of detail tables, by model id; read when the first area loads after a Reset.
 std::unordered_map< uint32_t, std::vector< LodLevel > > sLods;
 bool sLodsRead = false;
 int sDrawnCoarse = 0;
 int sDrawnCoarseLast = 0;
-// Counts the times areas left Areas(). The sorted pass hands DrawSorted only the item, so
-// it draws while the areas are the ones they were when AddSorted queued it.
 uint32_t sGeneration = 0;
 uint32_t sQueuedGeneration = 0;
-bool sQueued = false; // AddSorted has queued items since SetLoadedAreas
-bool sQueueStale = false; // areas went between two AddSorted calls
+bool sQueued = false;
+bool sQueueStale = false;
 bool sBuffersReady = false;
 bool sWarned = false;
 int sDrawn = 0;
 int sDrawnLast = 0;
-// Whether any area in memory has triggers, so the script hook costs nothing otherwise.
 bool sTriggers = false;
 
-// The console's material values, by model id; CCubeModel holds them by model, which is
-// only good while the model is in memory, so they are handed over again every frame.
 struct MaterialValue {
   uint32_t id;
   int material;
@@ -330,8 +312,6 @@ const CCubeModel* CubeModel(const Model& model) {
   return model.loaded ? (**model.data->PickStaticModel(CModelData::kWM_Normal)).GetCubeModel() : nullptr;
 }
 
-// A loaded model's arrays and its surfaces' display lists, as SetArraysCurrent and
-// CCubeSurface::CallDisplayList hand them to GX.
 void KeepResident(ResidentKeep& resident, const CCubeModel* cube) {
   if (!sResident || cube == nullptr) {
     return;
@@ -351,9 +331,6 @@ void KeepResident(ResidentKeep& resident, const CCubeModel* cube) {
 
 void KeepResident(Model& model) { KeepResident(model.resident, CubeModel(model)); }
 
-// Clusters (see Cluster). A model is merged once an area places it this many times, while
-// a copy has at most kMergeVertices positions; copies share a cluster within one cell of a
-// kMergeCell grid, and with it one set of lights.
 const size_t kMergeCopies = 4;
 const size_t kMergeVertices = 4096;
 const float kMergeCell = 64.f;
@@ -363,14 +340,13 @@ using port::ReadBE32;
 using port::WriteBE32;
 using port::WriteBEFloat;
 
-// A CMDL's sections, as CModel::CModel reads them.
 struct CmdlSections {
   uint32_t version = 0;
   uint32_t flags = 0;
   size_t matSets = 1;
-  std::vector< std::pair< size_t, size_t > > sections; // offset, size
-  size_t positions = 0; // the index of each array section
-  size_t surfaces = 0;  // of the first surface
+  std::vector< std::pair< size_t, size_t > > sections;
+  size_t positions = 0;
+  size_t surfaces = 0;
   size_t surfaceCount = 0;
 };
 
@@ -405,14 +381,16 @@ bool ReadCmdl(const std::vector< uint8_t >& data, CmdlSections& out) {
   return out.surfaces + out.surfaceCount <= count;
 }
 
-// The copies of `cube`'s CMDL `source` at `places`, as one CMDL in world space: the
-// positions and normals once per copy, the other arrays shared, and each surface's display
-// list once per copy with the copy's position and normal indices. Empty when the model has
-// what this does not handle (a list with more than primitives in it, direct attributes).
 std::vector< uint8_t > MergeCmdl(const std::vector< uint8_t >& source, const CCubeModel& cube,
-                                 const std::vector< const CTransform4f* >& places, const CAABox& bounds) {
+                                 const std::vector< const CTransform4f* >& places, const CAABox& bounds,
+                                 const std::vector< const float* >& lookups, bool& lightmapBaked) {
+  lightmapBaked = false;
   CmdlSections in;
   if (!ReadCmdl(source, in)) {
+    return {};
+  }
+  const bool bakeLightmap = !lookups.empty();
+  if (bakeLightmap && lookups.size() != places.size()) {
     return {};
   }
   const size_t copies = places.size();
@@ -420,13 +398,11 @@ std::vector< uint8_t > MergeCmdl(const std::vector< uint8_t >& source, const CCu
   const auto [normalsAt, normalsSize] = in.sections[in.positions + 1];
   const size_t positionCount = positionsSize / 12;
 
-  // Each surface's list, read once: the vertex layout from its material, the primitives'
-  // vertex format (which tells the normals' size: VTXFMT0 floats, 1 and 2 shorts, 3 the NBT
-  // triples of floats).
   struct Surface {
     size_t stride = 0;
-    size_t normalAt = 0; // in a vertex; SIZE_MAX without normals
-    uint32_t bases[2] = {}; // PBIX position and normal bases
+    size_t normalAt = 0;
+    size_t lightmapAt = SIZE_MAX;
+    uint32_t bases[2] = {};
   };
   std::vector< Surface > surfaces(in.surfaceCount);
   int format = -1;
@@ -452,6 +428,7 @@ std::vector< uint8_t > MergeCmdl(const std::vector< uint8_t >& source, const CCu
     const uint desc = material.GetVertexDesc();
     Surface& surface = surfaces[s];
     surface.normalAt = SIZE_MAX;
+    const int lightmapSlot = bakeLightmap ? cube.PortLightmapSlot(int(ReadBE32(header + 0xc))) : -1;
     for (int a = 0; a < 11; ++a) {
       const uint type = (desc >> (a * 2)) & 3;
       if (type == GX_DIRECT || (a < 2 && type == GX_INDEX8)) {
@@ -460,12 +437,21 @@ std::vector< uint8_t > MergeCmdl(const std::vector< uint8_t >& source, const CCu
       if (a == 1 && type != GX_NONE) {
         surface.normalAt = surface.stride;
       }
+      if (lightmapSlot >= 0 && a == 4 + lightmapSlot && type != GX_NONE) {
+        if (type != GX_INDEX16 || (lightmapSlot == 0 && (in.flags & 4) != 0)) {
+          return {};
+        }
+        surface.lightmapAt = surface.stride;
+      }
       surface.stride += type == GX_INDEX16 ? 2 : type == GX_INDEX8 ? 1 : 0;
+    }
+    if (lightmapSlot > 6) {
+      return {};
     }
     if ((desc & 3) != GX_INDEX16) {
       return {};
     }
-    if (extra >= 0x40 && ReadBE32(header + 0x44) == 0x50424958) { // 'PBIX'
+    if (extra >= 0x40 && ReadBE32(header + 0x44) == 0x50424958) {
       surface.bases[0] = ReadBE32(header + 0x48);
       surface.bases[1] = ReadBE32(header + 0x4c);
     }
@@ -479,8 +465,6 @@ std::vector< uint8_t > MergeCmdl(const std::vector< uint8_t >& source, const CCu
       if ((op & 0x80) == 0 || i + 3 > listSize) {
         return {};
       }
-      // VTXFMT4 (normals of 15 floats) shares its first nine with VTXFMT3: a model's surfaces
-      // may mix them, the entry size being the model's.
       const int fmt = (op & 7) == 4 ? 3 : (op & 7);
       if (format >= 0 && format != fmt) {
         return {};
@@ -493,14 +477,13 @@ std::vector< uint8_t > MergeCmdl(const std::vector< uint8_t >& source, const CCu
     }
   }
   const bool nbt = format == 3;
-  const size_t frames = nbt && (in.flags & 0x10) != 0 ? 2 : 1; // tangent frames per entry
+  const size_t frames = nbt && (in.flags & 0x10) != 0 ? 2 : 1;
   const size_t normalSize = nbt ? 12 + 24 * frames : format > 0 ? 6 : 12;
   const size_t normalCount = normalsSize / normalSize;
   if (std::max(positionCount, normalCount) * copies > 0x10000) {
     return {};
   }
 
-  // The new sections' sizes, 32-byte aligned as the converter writes them.
   const auto aligned = [](size_t n) { return (n + 31) & ~size_t(31); };
   std::vector< size_t > sizes(in.sections.size());
   for (size_t i = 0; i < sizes.size(); ++i) {
@@ -508,6 +491,23 @@ std::vector< uint8_t > MergeCmdl(const std::vector< uint8_t >& source, const CCu
   }
   sizes[in.positions] = aligned(positionCount * 12 * copies);
   sizes[in.positions + 1] = aligned(normalCount * normalSize * copies);
+  const size_t uvSection = in.positions + 3;
+  const size_t uvCount = in.sections[uvSection].second / 8;
+  bool anyLightmap = false;
+  for (const Surface& surface : surfaces) {
+    anyLightmap = anyLightmap || surface.lightmapAt != SIZE_MAX;
+  }
+  if (anyLightmap) {
+    if (uvCount == 0 || uvCount * (copies + 1) > 0x10000) {
+      return {};
+    }
+    for (const float* lookup : lookups) {
+      if (lookup == nullptr || !HasLightmapLookup(lookup)) {
+        return {};
+      }
+    }
+    sizes[uvSection] = aligned(uvCount * 8 * (copies + 1));
+  }
   std::vector< std::vector< uint8_t > > lists(in.surfaceCount);
   for (size_t s = 0; s < in.surfaceCount; ++s) {
     const uint8_t* const header = &source[in.sections[in.surfaces + s].first];
@@ -521,7 +521,8 @@ std::vector< uint8_t > MergeCmdl(const std::vector< uint8_t >& source, const CCu
       const PortRoomGeometryHandedness::PrimitiveLayout layout{
           surface.stride, surface.normalAt,
           size_t(surface.bases[0]) + copy * positionCount,
-          size_t(surface.bases[1]) + copy * normalCount};
+          size_t(surface.bases[1]) + copy * normalCount,
+          surface.lightmapAt, uvCount * (copy + 1)};
       for (size_t i = 0; i < listSize;) {
         if (list[i] == 0) {
           ++i;
@@ -531,7 +532,7 @@ std::vector< uint8_t > MergeCmdl(const std::vector< uint8_t >& source, const CCu
         const uint8_t opcode = list[i];
         const std::span<const uint8_t> vertices(list + i + 3, count * surface.stride);
         if (!PortRoomGeometryHandedness::AppendPrimitive(opcode, count, vertices, layout, mirrored, out)) {
-          return {}; // unsupported primitive or layout: retain the individual draw path
+          return {};
         }
         i += 3 + count * surface.stride;
       }
@@ -572,7 +573,6 @@ std::vector< uint8_t > MergeCmdl(const std::vector< uint8_t >& source, const CCu
       }
     } else if (i == in.positions + 1) {
       for (size_t copy = 0; copy < copies; ++copy) {
-        // Normals go by the inverse transpose, which the cofactors are up to a scale.
         const CTransform4f& m = *places[copy];
         const float c[9] = {
             m.Get11() * m.Get22() - m.Get12() * m.Get21(), m.Get12() * m.Get20() - m.Get10() * m.Get22(),
@@ -580,12 +580,8 @@ std::vector< uint8_t > MergeCmdl(const std::vector< uint8_t >& source, const CCu
             m.Get00() * m.Get22() - m.Get02() * m.Get20(), m.Get01() * m.Get20() - m.Get00() * m.Get21(),
             m.Get01() * m.Get12() - m.Get02() * m.Get11(), m.Get02() * m.Get10() - m.Get00() * m.Get12(),
             m.Get00() * m.Get11() - m.Get01() * m.Get10()};
-        // The cofactors are the inverse transpose times the determinant: a mirrored copy's
-        // would point its normals inward.
         const float sign = m.Get00() * c[0] + m.Get01() * c[1] + m.Get02() * c[2] < 0.f ? -1.f : 1.f;
         for (size_t v = 0; v < normalCount && nbt; ++v) {
-          // N, B, T (then B1, T1): the normal as below, each tangent by the matrix itself and
-          // each bitangent rebuilt from the handedness (B = w * cross(N, T)), which a mirror flips.
           const uint8_t* const p = src + v * normalSize;
           uint8_t* const q = dst + (copy * normalCount + v) * normalSize;
           float n[3], wn[3];
@@ -633,7 +629,6 @@ std::vector< uint8_t > MergeCmdl(const std::vector< uint8_t >& source, const CCu
           for (int k = 0; k < 3; ++k) {
             n[k] = format > 0 ? float(int16_t(p[k * 2] << 8 | p[k * 2 + 1])) / 16384.f : ReadBEFloat(p + k * 4);
           }
-          // Row r of the world matrix's cofactors dotted with the normal.
           float w[3];
           for (int r = 0; r < 3; ++r) {
             w[r] = c[r * 3] * n[0] + c[r * 3 + 1] * n[1] + c[r * 3 + 2] * n[2];
@@ -652,6 +647,16 @@ std::vector< uint8_t > MergeCmdl(const std::vector< uint8_t >& source, const CCu
           }
         }
       }
+    } else if (anyLightmap && i == uvSection) {
+      std::memcpy(dst, src, uvCount * 8);
+      for (size_t copy = 0; copy < copies; ++copy) {
+        const float* const lookup = lookups[copy];
+        uint8_t* const q = dst + uvCount * 8 * (copy + 1);
+        for (size_t v = 0; v < uvCount; ++v) {
+          WriteBEFloat(q + v * 8, lookup[0] + ReadBEFloat(src + v * 8) * lookup[2]);
+          WriteBEFloat(q + v * 8 + 4, lookup[1] + ReadBEFloat(src + v * 8 + 4) * lookup[2]);
+        }
+      }
     } else if (i >= in.surfaces && i < in.surfaces + in.surfaceCount) {
       const size_t s = i - in.surfaces;
       const uint32_t extra = ReadBE32(src + 0x1c);
@@ -668,7 +673,7 @@ std::vector< uint8_t > MergeCmdl(const std::vector< uint8_t >& source, const CCu
         }
       }
       if (surfaces[s].bases[0] != 0 || surfaces[s].bases[1] != 0) {
-        WriteBE32(dst + 0x48, 0); // folded into the indices
+        WriteBE32(dst + 0x48, 0);
         WriteBE32(dst + 0x4c, 0);
       }
       std::memcpy(dst + headerSize, lists[s].data(), lists[s].size());
@@ -677,10 +682,10 @@ std::vector< uint8_t > MergeCmdl(const std::vector< uint8_t >& source, const CCu
     }
     at += sizes[i];
   }
+  lightmapBaked = anyLightmap;
   return out;
 }
 
-// A CMDL's bytes as stored, empty unless it is there uncompressed (as MergeCmdl reads it).
 std::vector< uint8_t > ReadCmdlFile(uint32_t id) {
   std::vector< uint8_t > bytes;
   const SObjectTag tag('CMDL', static_cast< CAssetId >(id));
@@ -698,12 +703,10 @@ std::vector< uint8_t > ReadCmdlFile(uint32_t id) {
   return bytes;
 }
 
-// The area's clusters, once all its models are in. Only what nothing moves, hides or fades
-// goes in one (see Draw for what can still leave a cluster's copies drawn one by one).
 void BuildClusters(Area& area) {
   area.clustered = true;
   if (!port::EnvFlag("MP_ROOM_GEO_MERGE", true)) {
-    return; // to compare against
+    return;
   }
   std::vector< size_t > copies(area.models.size(), 0);
   const auto mergeable = [&](const Placed& item) {
@@ -724,7 +727,7 @@ void BuildClusters(Area& area) {
       ++copies[area.items[i].model];
     }
   }
-  std::unordered_map< uint64_t, std::vector< size_t > > cells; // by model and cell
+  std::unordered_map< uint64_t, std::vector< size_t > > cells;
   std::vector< uint64_t > order;
   for (size_t i = 0; i < area.items.size(); ++i) {
     const Placed& item = area.items[i];
@@ -744,11 +747,17 @@ void BuildClusters(Area& area) {
     members.push_back(i);
   }
   std::unordered_map< size_t, std::vector< uint8_t > > sources;
-  std::unordered_map< size_t, size_t > perCluster; // copies a cluster of the model holds
+  std::unordered_map< size_t, size_t > perCluster;
   size_t built = 0;
   size_t merged = 0;
+  size_t baked = 0;
   for (const uint64_t key : order) {
-    const std::vector< size_t >& members = cells[key];
+   std::vector< size_t > groups[2];
+   for (const size_t i : cells[key]) {
+     groups[HasLightmapLookup(area.items[i].lightmap) ? 1 : 0].push_back(i);
+   }
+   for (int lit = 0; lit < 2; ++lit) {
+    const std::vector< size_t >& members = groups[lit];
     if (members.size() < 2) {
       continue;
     }
@@ -763,11 +772,14 @@ void BuildClusters(Area& area) {
       }
       CmdlSections layout;
       ok = ok && ReadCmdl(sources[index], layout);
-      // As many copies as 16-bit indices reach; normals counted at their smallest, shorts.
       const size_t vertices = ok ? std::max(layout.sections[layout.positions].second / 12,
                                             layout.sections[layout.positions + 1].second / 6) : 0;
       ok = ok && vertices <= kMergeVertices;
       perCluster[index] = ok ? 0x10000 / std::max< size_t >(vertices, 1) : 0;
+      const size_t uvs = ok ? layout.sections[layout.positions + 3].second / 8 : 0;
+      if (uvs != 0) {
+        perCluster[index] = uvs < 0x10000 ? std::min(perCluster[index], 0x10000 / uvs - 1) : 0;
+      }
     }
     if (perCluster[index] < 2) {
       continue;
@@ -780,16 +792,21 @@ void BuildClusters(Area& area) {
       Cluster cluster;
       cluster.model = index;
       std::vector< const CTransform4f* > places;
+      std::vector< const float* > lookups;
       for (size_t m = first; m < last; ++m) {
         Placed& item = area.items[members[m]];
         cluster.members.push_back(members[m]);
         places.push_back(&item.xf);
-        item.bounds = model.bounds.GetTransformedAABox(item.xf); // for roomgeo at and pick
+        if (lit != 0) {
+          lookups.push_back(item.lightmap);
+        }
+        item.bounds = model.bounds.GetTransformedAABox(item.xf);
         item.bounded = true;
         cluster.bounds.Include(item.bounds);
         cluster.scaleSq = std::max(cluster.scaleSq, item.scaleSq);
       }
-      std::vector< uint8_t > bytes = MergeCmdl(sources[index], *cube, places, cluster.bounds);
+      std::vector< uint8_t > bytes =
+          MergeCmdl(sources[index], *cube, places, cluster.bounds, lookups, cluster.lightmapBaked);
       if (bytes.empty()) {
         perCluster[index] = 0;
         break;
@@ -804,18 +821,18 @@ void BuildClusters(Area& area) {
         area.items[i].cluster = area.clusters.size();
       }
       merged += cluster.members.size();
+      baked += cluster.lightmapBaked ? cluster.members.size() : 0;
       ++built;
       area.clusters.push_back(std::move(cluster));
     }
+   }
   }
   if (built != 0) {
-    PortLog::Write("room geo: %zu copies merged into %zu models\n", merged, built);
+    PortLog::Write("room geo: %zu copies merged into %zu models (%zu with their lightmap lookups baked in)\n",
+                   merged, built, baked);
   }
 }
 
-// Each cluster's coarser levels, once the area's are all in: a cluster spans a whole cell,
-// and without them a far one is drawn at full detail. A level that cannot be merged ends
-// the cluster's list there, as the levels must run without gaps.
 void BuildClusterLevels(Area& area) {
   area.clusterLevels = true;
   std::unordered_map< uint32_t, std::vector< uint8_t > > sources;
@@ -823,8 +840,15 @@ void BuildClusterLevels(Area& area) {
   for (Cluster& cluster : area.clusters) {
     const Model& model = area.models[cluster.model];
     std::vector< const CTransform4f* > places;
+    std::vector< const float* > lookups;
     for (const size_t i : cluster.members) {
       places.push_back(&area.items[i].xf);
+      if (HasLightmapLookup(area.items[i].lightmap)) {
+        lookups.push_back(area.items[i].lightmap);
+      }
+    }
+    if (lookups.size() != places.size()) {
+      lookups.clear();
     }
     for (const Level& level : model.levels) {
       if (!level.loaded) {
@@ -837,13 +861,16 @@ void BuildClusterLevels(Area& area) {
       if (!sources.count(level.id)) {
         sources[level.id] = ReadCmdlFile(level.id);
       }
-      std::vector< uint8_t > bytes = MergeCmdl(sources[level.id], *cmodel.GetCubeModel(), places, cluster.bounds);
+      bool levelBaked = false;
+      std::vector< uint8_t > bytes =
+          MergeCmdl(sources[level.id], *cmodel.GetCubeModel(), places, cluster.bounds, lookups, levelBaked);
       if (bytes.empty()) {
         break;
       }
       rstl::auto_ptr< uchar[] > data(rs_new uchar[bytes.size()]);
       std::memcpy(data.get(), bytes.data(), bytes.size());
       Cluster::MergedLevel merged;
+      merged.lightmapBaked = levelBaked;
       merged.merged.reset(rs_new CModel(data, int(bytes.size()), *gpSimplePool));
       const_cast< CCubeModel* >(merged.merged->GetCubeModel())->PortSetAssetId(level.id);
       merged.merged->Touch(0);
@@ -870,24 +897,17 @@ void BindMaterialValues() {
       }
     }
     if (!area) {
-      // Not room geometry: whichever model of that id has drawn lately (needs the draw log).
       CCubeModel::PortOverridePBR(CCubeModel::PortFindModel(value.id), value.material, value.field, value.value);
     }
   }
 }
 
-// The whole file, in one read when its size is known. The stream is left as a read
-// through istreambuf_iterator leaves it: failed only when the file did not open.
 using port::ReadAll;
 
-// The seconds a clip takes to play once, first frame to last.
 float ClipLength(const Instance::AnimClip& clip) {
   return float(clip.keys.size() / 7 - 1) / clip.fps;
 }
 
-// A clip's pose `seconds` in: the frames either side blended, the turn the shorter way
-// round. A looping clip comes back from the last frame to the first; any other holds the
-// last.
 CTransform4f Pose(const Instance::AnimClip& clip, double seconds) {
   const size_t frames = clip.keys.size() / 7;
   const float length = ClipLength(clip);
@@ -915,7 +935,6 @@ CTransform4f Pose(const Instance::AnimClip& clip, double seconds) {
                 2.f * (x * y + s * z), 1.f - 2.f * (x * x + z * z), 2.f * (y * z - s * x),
                 2.f * (x * z - s * y), 2.f * (y * z + s * x), 1.f - 2.f * (x * x + y * y)};
   if (clip.stretch.size() == frames * 9) {
-    // A scaling joint: the pose is rotation * stretch, the stretch blended frame to frame.
     const float* const ua = clip.stretch.data() + 9 * i;
     float u[9], m[9];
     for (int k = 0; k < 9; ++k) {
@@ -934,7 +953,6 @@ CTransform4f Pose(const Instance::AnimClip& clip, double seconds) {
 
 void RegisterNodes(Area& area);
 
-// The script objects as the file has them: a counter at 0, the camera in no volume.
 void ResetNodes(Area& area) {
   area.nodes.assign(area.script.nodes.size(), NodeState());
   area.groupShown.clear();
@@ -942,8 +960,6 @@ void ResetNodes(Area& area) {
     area.nodes[i].active = area.script.nodes[i].active;
   }
   RegisterNodes(area);
-  // CacheTargetFlags (0xd5f1bc), at InitializedInArea: each modulator owns
-  // a copy of the actual target state, not an inferred Normal endpoint.
   for (const ScriptEdge& edge : area.script.edges) {
     if (edge.retail || edge.action != kGroupModulate || edge.from >= area.nodes.size() ||
         edge.to >= area.groups.size()) continue;
@@ -972,8 +988,6 @@ void ReadLods() {
   }
 }
 
-// An area's file, read and parsed: all of the load that needs nothing of the game's, so
-// it can run on a worker while the game streams the area in (Prefetch).
 struct Parsed {
   bool ok = false;
   std::string error;
@@ -989,7 +1003,6 @@ Parsed ReadAndParse(const std::string& path) {
   return parsed;
 }
 
-// Prefetches by MREA, with the path each was read from: the main thread only.
 struct Prefetched {
   std::string path;
   std::future< Parsed > parsed;
@@ -997,7 +1010,24 @@ struct Prefetched {
 std::unordered_map< uint32_t, Prefetched > sPrefetched;
 constexpr size_t kMaxPrefetched = 16;
 
+bool sTearingDown = false;
+
+struct LoadTimer {
+  uint32_t mrea;
+  std::chrono::steady_clock::time_point from = std::chrono::steady_clock::now();
+  ~LoadTimer() {
+    const double ms = std::chrono::duration< double, std::milli >(std::chrono::steady_clock::now() - from).count();
+    if (ms >= 10.0) {
+      PortLog::Write("[load] room geo %08X: Load itself took %.0f ms\n", mrea, ms);
+    }
+  }
+};
+
 void Load(uint32_t mrea, Area& area) {
+  const LoadTimer timer{mrea};
+  if (sTearingDown) {
+    return;
+  }
   const std::string path = PortMods::RoomGeoPath(mrea);
   if (path.empty() || gpResourceFactory == nullptr) {
     return;
@@ -1008,7 +1038,7 @@ void Load(uint32_t mrea, Area& area) {
   Parsed parsed;
   const auto prefetched = sPrefetched.find(mrea);
   if (prefetched != sPrefetched.end() && prefetched->second.path == path && prefetched->second.parsed.valid()) {
-    parsed = prefetched->second.parsed.get(); // waits only if the worker is not done yet
+    parsed = prefetched->second.parsed.get();
   } else {
     parsed = ReadAndParse(path);
   }
@@ -1023,7 +1053,6 @@ void Load(uint32_t mrea, Area& area) {
   }
   area.instances = std::move(parsed.instances);
   area.script = std::move(parsed.script);
-  // A model the import could not convert leaves its instances behind.
   std::unordered_map< uint32_t, size_t > index;
   size_t missing = 0;
   std::vector< size_t > itemOf(area.instances.size(), size_t(-1));
@@ -1035,19 +1064,17 @@ void Load(uint32_t mrea, Area& area) {
         slot = area.models.size();
         Model& model = area.models.emplace_back();
         model.id = instance.model;
-        model.data.reset(new CModelData(
-            CStaticRes(static_cast< CAssetId >(instance.model), CVector3f(1.f, 1.f, 1.f))));
+        model.pending = RequestModel(instance.model);
         const auto lods = sLods.find(instance.model);
         if (lods != sLods.end()) {
           for (const LodLevel& lod : lods->second) {
             if (gpResourceFactory->GetResourceTypeById(static_cast< CAssetId >(lod.model)) != 'CMDL') {
-              break; // a coarser one would be drawn where this one should
+              break;
             }
             Level& level = model.levels.emplace_back();
             level.id = lod.model;
             level.distanceSq = lod.distanceSq;
-            level.data.reset(
-                new CModelData(CStaticRes(static_cast< CAssetId >(lod.model), CVector3f(1.f, 1.f, 1.f))));
+            level.pending = RequestModel(lod.model);
           }
           area.levels += model.levels.size();
         }
@@ -1109,7 +1136,6 @@ void Load(uint32_t mrea, Area& area) {
         continue;
       }
       if (link.action == kFollow) {
-        // GetIdForScript wants the layer bits too.
         item.follow = link.sender;
         continue;
       }
@@ -1165,17 +1191,11 @@ void Act(uint32_t mrea, Area& area, const Trigger& trigger) {
   item.shown = shown;
 }
 
-// Edges one outside event may set off. A loop that fans out would otherwise take
-// exponential time before the depth limit stops it.
 constexpr int kApplyBudget = 4096;
 int sApplyBudget = kApplyBudget;
 bool sBudgetLogged = false;
 
-// A node sends an event: every edge out of it with that event acts, in the file's order,
-// each before the next as retail's SendScriptMsgs does.
 void Send(Area& area, uint32_t node, uint8_t event, int depth) {
-  // Remastered's objects can be wired in a loop; retail's would recurse until the stack
-  // ran out, which no room depends on.
   if (depth > 32) {
     return;
   }
@@ -1195,8 +1215,6 @@ void Send(Area& area, uint32_t node, uint8_t event, int depth) {
 }
 
 void RegisterNodes(Area& area) {
-  // Registered precedes InitializedInArea's target snapshot. Use the same
-  // Decrement state transition and target writes as AcceptScriptMsg0xd5fdb8.
   for (size_t i = 0; i < area.nodes.size(); ++i) {
     const ScriptNode& node = area.script.nodes[i];
     NodeState& state = area.nodes[i];
@@ -1285,8 +1303,6 @@ void Apply(Area& area, const ScriptEdge& edge, int depth) {
     node.active = true;
     return;
   case kNodeDeactivate:
-    // A trigger told to stop forgets what is inside it (CScriptTrigger::AcceptScriptMsg),
-    // so it sends Entered again once it is back on and the camera is still in it.
     node.active = false;
     node.inside = false;
     return;
@@ -1322,7 +1338,7 @@ void Apply(Area& area, const ScriptEdge& edge, int depth) {
   }
 }
 
-} // namespace
+}
 
 void Prefetch(uint32_t mrea) {
   if (GetMode() == Mode::Off || Areas().count(mrea) != 0 || sPrefetched.count(mrea) != 0) {
@@ -1332,7 +1348,6 @@ void Prefetch(uint32_t mrea) {
   if (path.empty()) {
     return;
   }
-  // Areas streamed in and dropped again before they loaded: the finished ones go first.
   for (auto it = sPrefetched.begin(); sPrefetched.size() >= kMaxPrefetched && it != sPrefetched.end();) {
     if (it->second.parsed.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
       it = sPrefetched.erase(it);
@@ -1347,7 +1362,6 @@ void Prefetch(uint32_t mrea) {
     std::future< Parsed > parsed = std::async(std::launch::async, ReadAndParse, path);
     sPrefetched.emplace(mrea, Prefetched{std::move(path), std::move(parsed)});
   } catch (...) {
-    // No thread to spare: Load reads the file itself.
   }
 }
 
@@ -1383,17 +1397,14 @@ void SetLoadedAreas(const uint32_t* mreas, size_t count) {
       Load(mreas[i], areas[mreas[i]]);
     }
   }
-  // A sky waits for the area to be the one drawing it otherwise, and retail's world sky
-  // shows meanwhile: the Frigate's planet changed under the player a moment after entering.
   for (auto& [mrea, area] : areas) {
     for (const size_t index : area.skyModels) {
-      const Model& model = area.models[index];
-      if (!model.hidden && !model.data->IsLoaded(0)) {
+      Model& model = area.models[index];
+      if (!model.hidden && HasData(model.data, model.pending, model.id) && !model.data->IsLoaded(0)) {
         model.data->Touch(CModelData::kWM_Normal, 0);
       }
     }
   }
-  // A frame Draw sits out (the thermal and X-ray visors) must not queue the last one's.
   for (auto& [mrea, area] : areas) {
     area.sorted.clear();
   }
@@ -1415,7 +1426,7 @@ struct ShadowReceiver {
   CAABox bounds;
 };
 std::vector< ShadowReceiver > sShadowReceivers;
-} // namespace
+}
 
 void ClearShadowReceivers() { sShadowReceivers.clear(); }
 
@@ -1466,9 +1477,6 @@ bool Draw(const CStateManager& mgr, const CGameArea& gameArea, const CFrustumPla
     }
     area.placed = true;
   }
-  // Slaves go where the platform has taken them (CScriptPlatform::DragSlaves adds each
-  // translation the platform makes, never its turns). One whose platform is gone stays
-  // where it was last taken.
   for (Placed& item : area.items) {
     if (item.platform == 0) {
       continue;
@@ -1476,7 +1484,6 @@ bool Draw(const CStateManager& mgr, const CGameArea& gameArea, const CFrustumPla
     const CActor* const platform =
         TCastToConstPtr< CActor >(mgr.GetObjectById(mgr.GetIdForScript(TEditorId(item.platform))));
     if (item.actorTransform) {
-      // A shared transform does not replace this entity's script activation.
       item.actorVisible = platform != nullptr && platform->GetActive();
       if (platform != nullptr) {
         item.xf = item.base = platform->GetTransform() * item.actorLocal;
@@ -1508,7 +1515,6 @@ bool Draw(const CStateManager& mgr, const CGameArea& gameArea, const CFrustumPla
       if (!item.shown) {
         continue;
       }
-      // A clip that has run out hands over to the next, from where it ended.
       while (item.clip + 1 < item.anim.size() && !item.anim[item.clip].loop &&
              area.animTime - item.clipStart >= double(ClipLength(item.anim[item.clip]))) {
         item.clipStart += double(ClipLength(item.anim[item.clip]));
@@ -1522,6 +1528,9 @@ bool Draw(const CStateManager& mgr, const CGameArea& gameArea, const CFrustumPla
     area.loaded = 0;
     for (Model& model : area.models) {
       if (!model.loaded) {
+        if (!HasData(model.data, model.pending, model.id)) {
+          continue;
+        }
         if (!model.data->IsLoaded(0)) {
           model.data->Touch(CModelData::kWM_Normal, 0);
           continue;
@@ -1532,7 +1541,6 @@ bool Draw(const CStateManager& mgr, const CGameArea& gameArea, const CFrustumPla
       }
       ++area.loaded;
     }
-    // The area's own geometry stays until the last model is in, so no frame has holes.
     if (area.loaded != area.models.size() && GetMode() == Mode::Replace) {
       return false;
     }
@@ -1540,13 +1548,14 @@ bool Draw(const CStateManager& mgr, const CGameArea& gameArea, const CFrustumPla
   if (!area.clustered && area.loaded == area.models.size()) {
     BuildClusters(area);
   }
-  // The coarser levels come in behind the full models and hold nothing up: until one is
-  // in, the level before it is drawn in its place.
   if (area.loaded == area.models.size() && area.levelsLoaded != area.levels && LodDistance() > 0.f) {
     area.levelsLoaded = 0;
     for (Model& model : area.models) {
       for (Level& level : model.levels) {
         if (!level.loaded) {
+          if (!HasData(level.data, level.pending, level.id)) {
+            continue;
+          }
           if (!level.data->IsLoaded(0)) {
             level.data->Touch(CModelData::kWM_Normal, 0);
             continue;
@@ -1561,9 +1570,6 @@ bool Draw(const CStateManager& mgr, const CGameArea& gameArea, const CFrustumPla
   if (area.clustered && !area.clusterLevels && area.levelsLoaded == area.levels && LodDistance() > 0.f) {
     BuildClusterLevels(area);
   }
-  // A trigger's linked actors are made active and given its alpha every frame it is active
-  // (CScriptDamageableTrigger::Think); when it goes inactive, after its death fade or by a
-  // Deactivate at alpha 0, they are not seen again until it is.
   for (Placed& item : area.items) {
     if (item.follow == 0) {
       continue;
@@ -1580,9 +1586,6 @@ bool Draw(const CStateManager& mgr, const CGameArea& gameArea, const CFrustumPla
     }
   }
   const bool volumes = !AreaLights() && PortRoomEnv::HasVolume(gameArea.GetAreaAssetId());
-  // A room with a lightmap and no grid: what has a lookup into the lightmap is lit by it, as
-  // Remastered's world models are; the rest (a merged cluster, an instance without a lookup)
-  // keeps the area's lights, there being no grid to light it.
   const bool lightmapOnly = !AreaLights() && !volumes && PortRoomEnv::HasLightmapOnly(gameArea.GetAreaAssetId());
   const auto bakes = [&](const float* lookup) {
     return volumes || (lightmapOnly && lookup != nullptr && HasLightmapLookup(lookup));
@@ -1597,8 +1600,6 @@ bool Draw(const CStateManager& mgr, const CGameArea& gameArea, const CFrustumPla
     std::stable_sort(area.drawOrder.begin(), area.drawOrder.end(),
                      [&](size_t a, size_t b) { return area.items[a].model < area.items[b].model; });
   }
-  // MinPixels: an item is left out while its bounds' diagonal over its distance, roughly
-  // the angle it spans, is under that many pixels' worth of the projection's height.
   float minSpan = 0.f;
   const CGraphics::CProjectionState& projection = CGraphics::GetProjectionState();
   if (MinPixels() > 0.f && projection.IsPerspective() && projection.GetNear() > 0.f &&
@@ -1607,7 +1608,6 @@ bool Draw(const CStateManager& mgr, const CGameArea& gameArea, const CFrustumPla
               (projection.GetNear() * float(CGraphics::GetViewportHeight()));
   }
   const CVector3f eye = CGraphics::GetViewPoint();
-  // From the eye to the nearest point of the box, squared: 0 inside it.
   const auto distanceSq = [&](const CAABox& bounds) {
     const CVector3f& lo = bounds.GetMinPoint();
     const CVector3f& hi = bounds.GetMaxPoint();
@@ -1622,13 +1622,9 @@ bool Draw(const CStateManager& mgr, const CGameArea& gameArea, const CFrustumPla
     }
     return (bounds.GetMaxPoint() - bounds.GetMinPoint()).Magnitude() < minSpan * std::sqrt(distanceSq(bounds));
   };
-  // Remastered's switch distances are the model's own, so a scaled item's are scaled with it.
-  // Performance mode switches at half the distance.
   const float lodScale =
       LodDistance() * ((GXPortGetPerformance() & GX_PORT_PERF_COARSE_LOD) != 0 ? 0.5f : 1.f);
   const float lodScaleSq = lodScale * lodScale;
-  // The last level loaded whose distance the bounds are past, -1 for the full model. `usable`
-  // caps it, for a cluster's merged levels.
   const auto pickLevel = [&](const Model& model, size_t usable, const CAABox& bounds, float scaleSq) {
     int picked = -1;
     if (usable == 0 || lodScaleSq <= 0.f) {
@@ -1644,9 +1640,6 @@ bool Draw(const CStateManager& mgr, const CGameArea& gameArea, const CFrustumPla
   };
   const auto light = [&](std::unique_ptr< CActorLights >& lights, bool& areaLit, const CAABox& bounds, bool baked) {
     if (lights == nullptr || areaLit == baked) {
-      // The baked ambient already holds the area's lights, so that set has room for none:
-      // one that expects area lights and has none drops its dynamic lights too. Its
-      // ambient is what a material outside PBR is drawn at.
       lights.reset(new CActorLights(8, CVector3f(0.f, 0.f, 0.f), 4, baked ? 0 : 4));
       if (baked) {
         lights->SetAmbientColor(CColor::White());
@@ -1671,24 +1664,20 @@ bool Draw(const CStateManager& mgr, const CGameArea& gameArea, const CFrustumPla
     }
     return model.cutout == 1;
   };
-  // What is drawn this frame, gathered first so it can go nearest first.
   struct Visible {
-    bool cutout; // after every opaque one
+    bool cutout;
     float distanceSq;
     const CModel* model;
     const CTransform4f* xf;
     CActorLights* lights;
     const CAABox* bounds;
-    const float* glow; // null for none
-    // Placed::lightmap; null for a cluster, whose members each have their own (it takes the
-    // volume instead)
+    const float* glow;
     const float* lightmap;
-    const Placed* driven; // its float driver's instance, or null
+    const Placed* driven;
     const CModelFlags* flags;
   };
   static std::vector< Visible > visible;
   visible.clear();
-  // Out of view but in the sun's shadow map: these only cast (a roof over the floor in view).
   static std::vector< Visible > casters;
   casters.clear();
   static const CTransform4f kIdentity = CTransform4f::Identity();
@@ -1701,15 +1690,12 @@ bool Draw(const CStateManager& mgr, const CGameArea& gameArea, const CFrustumPla
       sShadowReceivers.push_back({&drawn, &xf, bounds});
     }
   };
-  // In view, or else whether it can cast into view: an opaque model in the shadow map's box.
   const auto inView = [&](Model& model, const CAABox& bounds, bool& casts) {
     if (frustum.BoxInFrustumPlanes(bounds)) {
       return true;
     }
     const float lo[3] = {bounds.GetMinPoint().GetX(), bounds.GetMinPoint().GetY(), bounds.GetMinPoint().GetZ()};
     const float hi[3] = {bounds.GetMaxPoint().GetX(), bounds.GetMaxPoint().GetY(), bounds.GetMaxPoint().GetZ()};
-    // A cutout casts too: aurora gives a draw a caster only when it can discard like the colour pass does
-    // (a Remastered cut bit); a retail alpha-tested draw (alphaCompare) still gets none.
     casts = sOffscreenCasters && GXPortShadowBoxCasts(lo, hi);
     return false;
   };
@@ -1723,10 +1709,12 @@ bool Draw(const CStateManager& mgr, const CGameArea& gameArea, const CFrustumPla
         (!inView(area.models[cluster.model], cluster.bounds, casts) && !casts)) {
       continue;
     }
-    light(cluster.lights, cluster.areaLit, cluster.bounds, bakes(nullptr));
     const int level = pickLevel(area.models[cluster.model], cluster.levels.size(), cluster.bounds, cluster.scaleSq);
+    const bool baked = level < 0 ? cluster.lightmapBaked : cluster.levels[level].lightmapBaked;
+    const float* const lookup = baked ? kMergedLookup : nullptr;
+    light(cluster.lights, cluster.areaLit, cluster.bounds, bakes(lookup));
     add(area.models[cluster.model], level < 0 ? *cluster.merged : *cluster.levels[level].merged, kIdentity,
-        cluster.lights.get(), cluster.bounds, nullptr, nullptr, !casts);
+        cluster.lights.get(), cluster.bounds, nullptr, lookup, !casts);
     if (casts) {
       continue;
     }
@@ -1757,9 +1745,6 @@ bool Draw(const CStateManager& mgr, const CGameArea& gameArea, const CFrustumPla
     const bool baked = bakes(item.lightmap);
     light(item.lights, item.areaLit, item.bounds, baked);
     item.volume = baked ? gameArea.GetAreaAssetId() : 0;
-    // Blended surfaces (glass, decals) wait for the sorted pass, where they are drawn
-    // back to front among the actors.
-    // A faded one is drawn whole among them, as retail's CActor with blend flags is.
     item.level = pickLevel(model, model.levels.size(), item.bounds, item.scaleSq);
     const CModelData& data = item.level < 0 ? *model.data : *model.levels[item.level].data;
     const CModel& cmodel = **data.PickStaticModel(CModelData::kWM_Normal);
@@ -1793,8 +1778,6 @@ bool Draw(const CStateManager& mgr, const CGameArea& gameArea, const CFrustumPla
     ++sDrawn;
   }
   if (sFrontToBack) {
-    // Nearest first, so the GPU's depth test rejects the pixels behind before they are shaded;
-    // cut-outs last, since a shader that can discard keeps the hardware from testing early.
     std::stable_sort(visible.begin(), visible.end(), [](const Visible& a, const Visible& b) {
       return a.cutout != b.cutout ? b.cutout : a.distanceSq < b.distanceSq;
     });
@@ -1827,9 +1810,6 @@ bool Draw(const CStateManager& mgr, const CGameArea& gameArea, const CFrustumPla
       CCubeModel::PortSetGlow(nullptr);
     }
   };
-  // With the sort, the cut-outs come last, after every opaque model: they go twice, depth only
-  // and then shaded where the depth is equal, so the grass hidden behind grass isn't shaded. The
-  // opaque pre-pass does the same with every model.
   auto firstPrepass = visible.end();
   if (sOpaquePrepass) {
     firstPrepass = visible.begin();
@@ -1868,9 +1848,6 @@ void DrawThermalHot(const CStateManager&, const CGameArea& gameArea, const CFrus
   if (found == Areas().end()) {
     return;
   }
-  // Remastered's hot pass (RenderPrimaryPass, 0xfb11f0): the meshes with bit 19 and without
-  // 22, unsorted and depth-sorted, through the thermal override at the world's global
-  // (1.0, 0.2509804), taken as they are (no actor data to scale them).
   CCubeModel::PortSetThermalPass(PortVisorMesh::kTP_Hot);
   CCubeModel::PortSetThermalOverrideConstants(1.f, 0.2509804f);
   CGraphics::DisableAllLights();
@@ -1904,9 +1881,6 @@ void AddSorted(const CGameArea& gameArea) {
 }
 
 void DrawSorted(const void* drawable) {
-  // The models of the area it was added for are still there: the list is rebuilt by Draw
-  // every frame, and an area's models only go between frames. Should one go mid-frame
-  // all the same (the console turning room geometry off), the item is not touched.
   if (sQueueStale || sQueuedGeneration != sGeneration) {
     return;
   }
@@ -1938,8 +1912,6 @@ void DrawSorted(const void* drawable) {
   }
   if (item.modulated) {
     const auto plan = PlanAlphaRender(item.alpha, (item.modulation.GetOtherFlags() & CModelFlags::kF_DrawNormal) != 0);
-    // The retail wrappers interpret DrawNormal as an extra colour draw. The
-    // Remastered state (0xb42074) instead requests a depth-only opaque group.
     const CModelFlags flags(item.modulation, item.modulation.GetOtherFlags() & ~CModelFlags::kF_DrawNormal);
     if (plan.depthOpaque) {
       GXPortSetDepthPrepass(1);
@@ -1990,8 +1962,6 @@ bool Hides(const CGameArea& gameArea, uint32_t editorId) {
   return false;
 }
 
-// The room's sky instances that are shown and on a layer that is on: its own, or (`world`)
-// the world's (Instance::worldSky).
 template < typename Fn >
 void ForEachSky(const CGameArea& gameArea, bool world, Fn&& fn) {
   if (GetMode() == Mode::Off || gpGameState == nullptr) {
@@ -2021,9 +1991,12 @@ int Skies(const CGameArea& gameArea, SkyLayer (&out)[kMaxSkyLayers], bool world)
   float corners[kMaxSkyLayers];
   float largest = 0.f;
   ForEachSky(gameArea, world, [&](const Area& area, const Placed& item) {
-    const Model& model = area.models[item.model];
+    Model& model = const_cast< Model& >(area.models[item.model]);
+    if (!HasData(model.data, model.pending, model.id)) {
+      loading = true;
+      return true;
+    }
     if (!model.data->IsLoaded(0)) {
-      // Draw loads the area's models, but only while the area is drawn.
       model.data->Touch(CModelData::kWM_Normal, 0);
       loading = true;
       return true;
@@ -2033,7 +2006,6 @@ int Skies(const CGameArea& gameArea, SkyLayer (&out)[kMaxSkyLayers], bool world)
     }
     SkyLayer& layer = out[count];
     layer.model = &**model.data->PickStaticModel(CModelData::kWM_Normal);
-    // Until Draw places the area, `xf` is still in area space.
     layer.orient = area.placed ? item.xf : gameArea.GetTM() * item.xf;
     layer.orient.SetTranslation(CVector3f::Zero());
     std::copy(item.skyRadiance, item.skyRadiance + 3, layer.radiance);
@@ -2048,9 +2020,6 @@ int Skies(const CGameArea& gameArea, SkyLayer (&out)[kMaxSkyLayers], bool world)
   if (loading) {
     return 0;
   }
-  // Remastered's skies are thousands of units across, past the far plane. Centred on the
-  // camera, a sky looks the same at any size, so all of them are scaled alike to fit inside it,
-  // and drawn outermost first: Landing Site's cloud layers sit one inside the other.
   for (int i = 0; i < count; ++i) {
     for (int j = i; j > 0 && corners[j] > corners[j - 1]; --j) {
       std::swap(corners[j], corners[j - 1]);
@@ -2078,10 +2047,6 @@ bool HasSky(const CGameArea& gameArea) {
 uint32_t sSkyDrawnFor = 0;
 
 bool HidesSky(const CGameArea& gameArea, const CActor& actor) {
-  // Retail's sky domes are 314 to 1867 units across (scaled); the next largest actor in a room
-  // with a sky of its own is 139 (Artifact Temple's bird eyes). A dome is that big across two
-  // axes at least; a box long in one only is no dome (Sun Tower's spiked door cover F6EAE8D8
-  // reaches 5000 units down and is 4 across).
   constexpr float kDomeSize = 250.f;
   if (sSkyDrawnFor == 0 || TCastToConstPtr< CScriptActor >(&actor) == nullptr || !actor.HasModelData()) {
     return false;
@@ -2096,13 +2061,10 @@ bool HidesSky(const CGameArea& gameArea, const CActor& actor) {
 void OnScriptState(CStateManager& mgr, uint32_t editorId, int state) {
   const TAreaId areaId(int((editorId >> 16) & 0x3ff));
   const CWorld* const world = mgr.GetWorld();
-  // An area's objects are made after it counts as loaded (CGameArea::PostConstructArea), so
-  // a state from elsewhere (editor id 0 reads as area 0) loads nothing.
   if (world == nullptr || areaId.Value() >= world->GetNumAreas() || !world->GetArea(areaId)->IsLoaded()) {
     return;
   }
   const uint32_t mrea = world->GetArea(areaId)->GetAreaAssetId();
-  // The room's colour grade hints follow the scripts too, room geometry or not.
   PortRoomEnv::OnScriptState(mrea, editorId & 0x3ffffff, state);
   if (GetMode() == Mode::Off) {
     return;
@@ -2110,8 +2072,6 @@ void OnScriptState(CStateManager& mgr, uint32_t editorId, int state) {
   auto& areas = Areas();
   auto found = areas.find(mrea);
   if (found == areas.end()) {
-    // Script objects are made, and some send states, before the next SetLoadedAreas, which
-    // keeps the area (an area without a file stays in as an empty one).
     found = areas.emplace(mrea, Area()).first;
     Load(mrea, found->second);
   }
@@ -2126,14 +2086,12 @@ void OnScriptState(CStateManager& mgr, uint32_t editorId, int state) {
       continue;
     }
     if (trigger.delay > 0.f) {
-      // As the timer it stands for, sent again before it is up: started over.
       std::erase_if(area.pending, [&](const Pending& p) { return p.trigger == i; });
       area.pending.push_back({area.clock + trigger.delay, i});
       continue;
     }
     Act(mrea, area, trigger);
   }
-  // A driver's ResetAndStart: started over, the delay after the state.
   for (const DriverStart& start : area.driverStarts) {
     if (start.sender == sender && start.state == state) {
       area.items[start.item].startAt = area.clock + start.delay;
@@ -2162,7 +2120,6 @@ void Think(CStateManager& mgr, float dt) {
       area.animTime += dt;
     }
     area.clock += dt;
-    // In the order they fall due, each one's action before the next.
     while (!area.pending.empty()) {
       const auto next = std::min_element(area.pending.begin(), area.pending.end(),
                                          [](const Pending& a, const Pending& b) { return a.due < b.due; });
@@ -2176,7 +2133,6 @@ void Think(CStateManager& mgr, float dt) {
     for (const DriverStart& start : area.driverStarts) {
       Placed& item = area.items[start.item];
       item.startAt = DriverStartAt(item.shown, item.startAt, area.clock);
-      // Before it starts the parameter is the first key; after the last it holds that key.
       item.driverValue = item.driverSpline.Eval(
           item.driverSpline.FirstTime() + float(std::max(0., area.clock - item.startAt)));
     }
@@ -2195,7 +2151,6 @@ void Think(CStateManager& mgr, float dt) {
       continue;
     }
     Area& area = found->second;
-    // Volumes are in the area's own space, as its script objects are.
     const CVector3f local = gameArea->GetInverseTransform() * camera;
     const float at[3] = {local.GetX(), local.GetY(), local.GetZ()};
     std::memcpy(area.camera, at, sizeof(at));
@@ -2208,7 +2163,6 @@ void Think(CStateManager& mgr, float dt) {
         Send(area, uint32_t(n), 3, 0);
         if (ended) Send(area, uint32_t(n), 2, 0);
       }
-      // An inactive trigger does not think (CScriptTrigger::Think), so it sees nothing.
       if (node.kind != kCameraVolume || !state.active) {
         continue;
       }
@@ -2322,8 +2276,6 @@ std::string At(const CVector3f& point, float margin) {
   for (const auto& [mrea, area] : Areas()) {
     for (const Placed& item : area.items) {
       const Model& model = area.models[item.model];
-      // Bounds are worked out as items are drawn: one that is not (hidden, off its layer, or
-      // posed again since) gets them here, once its area is placed and its model loaded.
       if (!item.bounded && (!area.placed || !model.loaded)) {
         continue;
       }
@@ -2359,7 +2311,7 @@ int SetHidden(uint32_t id, bool hidden) {
 
 uint32_t Pick(const CVector3f& origin, const CVector3f& direction, std::string& out) {
   struct Hit {
-    float key; // distance to the box, or its volume when the origin is inside
+    float key;
     bool inside;
     uint32_t mrea;
     const Placed* item;
@@ -2441,7 +2393,6 @@ std::string MaterialLine(const CCubeModel* cube, uint32_t id, int i) {
   const bool wraps = wrap != 0x55555555;
   const bool scaled = lightScale[0] != 1.f || lightScale[1] != 1.f;
   const char* const tag = CCubeModel::PortRecordTag(floats, wrap, scaled, cubeMap);
-  // What the console's `roomgeo mat` put in place is what gets drawn, so show that.
   int shown = floats;
   bool overridden = false;
   for (const MaterialValue& value : sMaterialValues) {
@@ -2467,7 +2418,6 @@ std::string MaterialLine(const CCubeModel* cube, uint32_t id, int i) {
                           v[14], v[15], v[16], v[17], v[18]);
   }
   if (wraps && used < int(sizeof(line))) {
-    // Map i's S and T modes: 0 clamp, 1 repeat, 2 mirror.
     used += std::snprintf(line + used, sizeof(line) - used, ", wrap");
     for (int m = 0; m < 8 && used < int(sizeof(line)); ++m) {
       used += std::snprintf(line + used, sizeof(line) - used, " %u%u", (wrap >> (m * 4)) & 3,
@@ -2485,8 +2435,6 @@ std::string MaterialLine(const CCubeModel* cube, uint32_t id, int i) {
 
 namespace {
 
-// The loaded model with this file id: an area's (room geometry), else one that has drawn
-// since the draw log went on (an actor's, a character's, the viewmodel's).
 const CCubeModel* FindCube(uint32_t id) {
   for (const auto& [mrea, area] : Areas()) {
     for (const Model& model : area.models) {
@@ -2499,7 +2447,7 @@ const CCubeModel* FindCube(uint32_t id) {
   return CCubeModel::PortFindModel(id);
 }
 
-} // namespace
+}
 
 std::string Owner(const CCubeModel* cube) {
   for (const auto& [mrea, area] : Areas()) {
@@ -2557,11 +2505,49 @@ int ClearMaterialValues() {
 
 void Reset() {
   CCubeModel::PortClearPBROverrides();
-  sPrefetched.clear(); // waits for any still reading: the files are about to change
+  sPrefetched.clear();
   Areas().clear();
   sLods.clear();
   sLodsRead = false;
   ++sGeneration;
+}
+
+void PrepareShutdown() {
+  sTearingDown = true;
+  if (gpResourceFactory == nullptr) {
+    return;
+  }
+  const auto pendingAny = [] {
+    const auto pending = [](CToken& token) { return token.HasReference() && token.IsLocked() && !token.IsLoaded(); };
+    for (auto& [mrea, area] : Areas()) {
+      for (Model& model : area.models) {
+        if (!model.data && pending(model.pending)) {
+          return true;
+        }
+        for (Level& level : model.levels) {
+          if (!level.data && pending(level.pending)) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+  const auto start = std::chrono::steady_clock::now();
+  bool waited = false;
+  while (pendingAny()) {
+    if (std::chrono::steady_clock::now() - start > std::chrono::seconds(3)) {
+      PortLog::Write("room geo: quit: model reads still pending after 3 s\n");
+      return;
+    }
+    waited = true;
+    gpResourceFactory->AsyncIdle(2000);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  if (waited) {
+    PortLog::Write("room geo: quit: waited %.0f ms for model reads\n",
+                   std::chrono::duration< double, std::milli >(std::chrono::steady_clock::now() - start).count());
+  }
 }
 
 bool AreaLights() {
@@ -2663,4 +2649,4 @@ void Stats(int& areaCount, int& instances, int& models, int& loaded, int& drawn)
   drawn = sDrawnLast;
 }
 
-} // namespace PortRoomGeo
+}

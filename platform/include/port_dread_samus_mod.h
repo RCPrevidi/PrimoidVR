@@ -1,50 +1,91 @@
 #pragma once
 
+#include <cmath>
 #include <cstdint>
 #include "port_model_variant.h"
 
-// What the game and the mod loader need to know of the "dread-samus" mod (port_dread_samus.h, the
-// import that makes it), without the import's headers.
 namespace PortDreadSamus {
 
-// The mod's folder in the mods folder, and its stamp: kVersion, then the build's commit. Its own
-// number, kept out of PortRemastered::kImportVersion, so a change here never asks for a Remastered
-// re-import. Bump it when the output changes.
 inline constexpr const char* kModName = "dread-samus";
 inline constexpr const char* kStampName = ".dread-samus-version";
-// 1: Power/Varia/Gravity, cutscene (CINF 19C53902) and in-game (A496DA02) bodies.
-// 2: suit materials carry REFL (env specular on the metal plates).
-// 3: shoulder pads skinned to the chest, not voted from Prime's collar.
-// 4: Dread proportions: meshes keep their own bind, with Dread-proportioned CINFs (D7EAD001-006).
-// 5: Phazon = Dread's Metroid Suit (samushyper), skeletons D7EAD007-008.
-// 6: all four suit Morph Balls, normal/Spider and low-poly, with rigid animated skins.
-// 7: the pause-screen doll's four suit bodies (CINF F76E70A6), skeletons D7EAD009-00C.
-// 8: the first-person cannon: suit-arm variants carrying Dread's cannon, one material set per beam.
-// 9: cannon tip at the model origin (drawn on the live LBEAM), saturated beam lights at peak 4,
-//    Phazon on Gravity's cannon.
-// 10: the cannon's glowing core pushed out onto the inside of its shell.
-// 11: the shoulder pads in Dread's idle pose rather than its T-pose bind (#221).
-// 12: both pads from the hanging-arm idle; the aiming one turned the cannon-side disc forward (#226).
-// 13: dread-suits.txt, each suit's BCLR textures, for the suit colours (#221).
-inline constexpr int kVersion = 13;
-// In the mod folder: lines "<suit> <texture id>", the BCLR .dds files PortSuitColours
-// recolours for that CPlayerState::EPlayerSuit ('#' starts a comment). The mod loader skips .txt.
+inline constexpr int kVersion = 16;
 inline constexpr const char* kSuitColoursName = "dread-suits.txt";
 
-// The first-person suit arms (CGunWeapon::skSuitArmNames PowerArm, GravityArm, VariaArm,
-// PhazonArm) by CPlayerState::EPlayerSuit. The import writes a variant of each holding the suit's
-// Dread cannon, in the arm's own space (the gun's elbow locator), unskinned, with one material set
-// per beam (CPlayerState::EBeamId, the gun's shader set) differing only in the glow's colour.
+inline constexpr const char* kCannonFitName = "dread-cannon-fit.txt";
+struct CannonFit {
+  float tip[3] = {};
+  float axis[3] = {};
+  float scale = 0.f;
+  float elbow[3] = {};
+};
+bool FirstPersonCannonFit(int suit, CannonFit& out);
+inline void CannonFitBasis(const CannonFit& f, float up[3], float side[3]) {
+  const float* a = f.axis;
+  up[0] = -a[2] * a[0];
+  up[1] = -a[2] * a[1];
+  up[2] = 1.f - a[2] * a[2];
+  float len = up[0] * up[0] + up[1] * up[1] + up[2] * up[2];
+  len = len > 1e-12f ? 1.f / std::sqrt(len) : 0.f;
+  up[0] *= len;
+  up[1] *= len;
+  up[2] *= len;
+  side[0] = a[1] * up[2] - a[2] * up[1];
+  side[1] = a[2] * up[0] - a[0] * up[2];
+  side[2] = a[0] * up[1] - a[1] * up[0];
+}
+inline void CannonFitLocal(const CannonFit& f, const float p[3], float out[3]) {
+  float up[3], side[3];
+  CannonFitBasis(f, up, side);
+  const float d[3] = {p[0] - f.tip[0], p[1] - f.tip[1], p[2] - f.tip[2]};
+  out[0] = f.scale * (d[0] * up[0] + d[1] * up[1] + d[2] * up[2]);
+  out[1] = f.scale * (d[0] * f.axis[0] + d[1] * f.axis[1] + d[2] * f.axis[2]);
+  out[2] = -f.scale * (d[0] * side[0] + d[1] * side[1] + d[2] * side[2]);
+}
+
 inline constexpr uint32_t kSuitArms[4] = {0x07111AA7, 0x81856809, 0x4AD9BBAC, 0x57DC8B14};
 inline uint32_t FirstPersonCannon(int suit) {
   return suit >= 0 && suit < 4 ? PortModelVariant::Id(kSuitArms[suit], suit) : 0;
 }
-// Whether the mod serves FirstPersonCannon(suit) now: the gun then draws it at the elbow locator in
-// place of both Prime's gun model and its suit arm. Never while the setting
-// dread_first_person_cannon (SetFirstPersonCannonShown, Mods > Metroid Dread) is off.
 bool ReplacesFirstPersonCannon(int suit);
 void SetFirstPersonCannonShown(bool shown);
 bool FirstPersonCannonShown();
+
+enum class SuitOverride {
+  Auto,
+  AsImported,
+  Power,
+  Varia,
+  Gravity,
+  Metroid,
+  PrimeRemastered,
+  Fusion,
+};
+inline constexpr int kSuitOverrideCount = 8;
+const char* SuitOverrideName(SuitOverride o);
+bool ParseSuitOverride(const char* text, SuitOverride& out);
+void SetSuitOverride(SuitOverride o);
+SuitOverride GetSuitOverride();
+inline bool SuitOverridePlaceholder(SuitOverride o) {
+  return o == SuitOverride::PrimeRemastered || o == SuitOverride::Fusion;
+}
+inline int SuitModelFor(SuitOverride o, int suit) {
+  if (suit < 0 || suit >= 4) return suit;
+  switch (o) {
+  case SuitOverride::AsImported:
+    return suit;
+  case SuitOverride::Power:
+    return 0;
+  case SuitOverride::Gravity:
+    return 1;
+  case SuitOverride::Varia:
+    return 2;
+  case SuitOverride::Metroid:
+    return 3;
+  default:
+    return suit == 0 ? 2 : suit == 2 ? 0 : suit;
+  }
+}
+int ServedSuitModel(int suit);
 
 struct BallTarget {
   int suit;
@@ -69,9 +110,6 @@ inline uint32_t BallModel(int suit, bool spider) {
   }
   return 0;
 }
-// The runtime selects ANCS and low CMDL variants independently, falling back to
-// retail when absent. A Dread-owned ANCS has the importer's exact main binding.
-// Query the final winning resources, never just the enabled mod list.
 struct BallOwnership {
   bool main = false;
   bool low = false;
@@ -86,12 +124,9 @@ template <class Owns> BallOwnership ResolveBallOwnership(int suit, bool spider, 
   }
   return {};
 }
-// Main requires the winning variant ANCS AND its referenced main CMDL.
 bool ReplacesBall(int suit, bool spider);
 bool ReplacesLowBall(int suit, bool spider);
 
-// The in-game body CMDL of a CPlayerState::EPlayerSuit (0 Power, 1 Gravity, 2 Varia, 3 Phazon;
-// also BallTransitionsANCS's character index), 0 for the suits the mod leaves alone (Fusion).
 inline uint32_t InGameBody(int suit) {
   switch (suit) {
   case 0:
@@ -107,8 +142,6 @@ inline uint32_t InGameBody(int suit) {
   }
 }
 
-// The cutscene body CMDL of a cutscene ANCS character (0 Power, 1 Gravity, 2 Varia, 3 Phazon, as every
-// cutscene ANCS and the elevator's order them), 0 for the others.
 inline uint32_t CutsceneBody(int charIdx) {
   switch (charIdx) {
   case 0:
@@ -124,8 +157,6 @@ inline uint32_t CutsceneBody(int charIdx) {
   }
 }
 
-// The pause-screen doll's body CMDL of a CPlayerState::EPlayerSuit (ANCS_ItemScreenSamus's first
-// part of the suit), 0 for the others.
 inline uint32_t DollBody(int suit) {
   switch (suit) {
   case 0:
@@ -141,19 +172,10 @@ inline uint32_t DollBody(int suit) {
   }
 }
 
-// Whether a one-piece body with its own boots and visor stands in for a retail body CMDL now: the
-// dread-samus or echoes-suits mod is loaded and serves that id (PortMods). Prime's suit parts, boots
-// and visor are then not drawn.
 bool Replaces(uint32_t bodyCmdl);
-// Whether that body is Dread's: it alone has its muzzle at Charge_LCTR and its own skeleton.
 bool ReplacesWithDread(uint32_t bodyCmdl);
-// Whether that body also carries its own cannon (Dread's, or Echoes' Dark Samus; the Echoes suits'
-// bodies end in a bare forearm): Prime's separate cannon is then not drawn on it.
 bool HasOwnCannon(uint32_t bodyCmdl);
 
-// The skin the mod ships for a cutscene body CMDL it serves (CINF 19C53902), 0 for any other. A
-// Remastered install replaces the Samus ANCS and with it the skin ids, so a character's own skin id
-// may be Remastered's, whose weights belong to Remastered's mesh, not the Dread one.
 inline uint32_t CutsceneSkin(uint32_t bodyCmdl) {
   switch (bodyCmdl) {
   case 0xF39476F2:
@@ -163,16 +185,13 @@ inline uint32_t CutsceneSkin(uint32_t bodyCmdl) {
   case 0x57F5C930:
     return 0x3CDA66E6;
   case 0x2782648E:
-  case 0xB333E1D7: // the Phazon body of one Tallon ANCS (BAD39B59): the same skin, served as a copy
+  case 0xB333E1D7:
     return 0x4CADCB58;
   default:
     return 0;
   }
 }
 
-// The Dread-proportioned skeleton the mod ships for a body CMDL it serves: the retail CINF's joints
-// with their heads moved to the Dread body's (one per suit and skeleton), 0 for any other. New ids,
-// none of them on the disc.
 inline uint32_t DreadCinf(uint32_t bodyCmdl) {
   switch (bodyCmdl) {
   case 0x4A1A8FD3:
@@ -207,9 +226,6 @@ inline uint32_t DreadCinf(uint32_t bodyCmdl) {
 
 inline bool IsBody(uint32_t id) { return DreadCinf(id) != 0; }
 
-// The Dread skeleton a body CMDL is skinned and posed on now: DreadCinf(bodyCmdl) when the mod serves
-// the body and that CINF (an import from before the skeletons shipped has none), 0 otherwise.
-// Animations still sample against the retail CINF; CAnimData::RecalcPoseBuilder retargets them.
 uint32_t Skeleton(uint32_t bodyCmdl);
 
-}  // namespace PortDreadSamus
+}

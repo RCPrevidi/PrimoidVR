@@ -49,6 +49,17 @@ void CBomb::SetAttractEffect(TToken< CGenDescription > attract) {
   mParticle3->SetGlobalTranslation(GetTranslation());
 }
 
+#ifdef TARGET_PC
+void CBomb::PortSetEffectScale(float scale) {
+  const CVector3f s(scale, scale, scale);
+  mParticle1->SetGlobalScale(s);
+  mParticle2->SetGlobalScale(s);
+  if (mParticle3.get()) {
+    mParticle3->SetGlobalScale(s);
+  }
+}
+#endif
+
 void CBomb::Explode(const CVector3f& pos, CStateManager& mgr) {
   mgr.ApplyDamageToWorld(GetOwnerId(), *this, pos, x12c_curDamageInfo, GetFilter());
   CSfxManager::AddEmitter(SFXsam_misl_expl_01, GetTranslation(), CVector3f::Zero(), true);
@@ -56,8 +67,6 @@ void CBomb::Explode(const CVector3f& pos, CStateManager& mgr) {
   mgr.RemoveWeaponId(GetOwnerId(), GetType());
   mIsNotDetonated = false;
   if (mParticle3.get()) {
-    // Remastered calls CParticleGen::ShutdownEffect (vtable +0x98): stop emitting, and with
-    // SHTM/SHTT (PSHM/PSHT) destroy the particles or wait first.
     mParticle3->ShutdownEffect();
   }
 }
@@ -78,7 +87,6 @@ void CBomb::AddToRenderer(const CFrustumPlanes& frustum, const CStateManager& mg
   CVector3f closestPoint = aabox.ClosestPointAlongVector(forward);
 
   if (mParticle3.get()) {
-    // Remastered adds all three generators every frame.
     gpRender->AddParticleGen(*mParticle1, closestPoint, aabox);
     gpRender->AddParticleGen(*mParticle2, closestPoint, aabox);
     gpRender->AddParticleGen(*mParticle3, closestPoint, aabox);
@@ -159,8 +167,6 @@ void CBomb::Think(float dt, CStateManager& mgr) {
   mParticle2->SetGlobalTranslation(GetTranslation());
 }
 
-// Remastered's CBomb::Think (0x100dab0): BombSet updates every frame, BombAttract from the first
-// frame the bomb is attracted on, BombExplo once detonated or in the last half second.
 void CBomb::ThinkRemastered(float dt, CStateManager& mgr) {
   mParticle1->Update(dt);
   if (mDisableFuse) {
@@ -179,7 +185,6 @@ void CBomb::ThinkRemastered(float dt, CStateManager& mgr) {
     if (mFuseTime <= 0.f) {
       Explode(GetTranslation(), mgr);
     }
-    // Explode cleared the armed bit: Remastered's test is !(armed && attracted).
     if (mFuseTime <= 0.5f && !(mIsNotDetonated && mDisableFuse)) {
       mParticle2->Update(dt);
     }

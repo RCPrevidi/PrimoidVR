@@ -8,6 +8,7 @@
 #include "port_mouse.h"
 #include "port_freecam.h"
 #ifdef TARGET_PC
+#include "port_vr_helmet.h"
 #include "vr/vr_pad.h"
 #include "vr/vr_view.h"
 #endif
@@ -92,6 +93,16 @@
 #include "rstl/auto_ptr.hpp"
 #include "rstl/math.hpp"
 #include "rstl/vector.hpp"
+
+#ifdef TARGET_PC
+bool PortVrDashVelocity(CVector3f& velocity);
+bool PortVrClimbHanging();
+bool PortVrClimbVelocity(CVector3f& velocity);
+void PortVrClimbJumpLetGo();
+void PortVrClimbJumpFling(CVector3f& velocity);
+int PortVrWallKickAir();
+void PortVrWallKickAirEnd(const char* why);
+#endif
 
 const bool gkAutoAim = false;
 const bool gkAutoAimAtOrbitedObject = false;
@@ -711,10 +722,10 @@ void CPlayer::UpdateAssistedAiming(const CTransform4f& xf, CStateManager& mgr) {
 }
 
 #ifdef TARGET_PC
-// Port: below 4:3 the first-person view gets extra height (Vert+) on both sides of its centre,
-// which would lift the arm cannon off the bottom edge and show the forearm. Move it down in the
-// world instead, so it keeps its 4:3 place against the bottom edge while it still points at the
-// crosshair and its shots still leave from its muzzle.
+ushort CPlayer::PortHardLandSfx(CStateManager& mgr) {
+  return GetMaterialSoundUnderPlayer(mgr, skPlayerLandSfxHard, ARRAY_SIZE(skPlayerLandSfxHard), 0xffff);
+}
+
 CVector3f CPlayer::PortAnchorGunDown(const CVector3f& pos, CStateManager& mgr) const {
   const CCameraManager* camMgr = mgr.GetCameraManager();
   if (!camMgr->IsInFPCamera()) {
@@ -729,9 +740,6 @@ CVector3f CPlayer::PortAnchorGunDown(const CVector3f& pos, CStateManager& mgr) c
   const CTransform4f camXf = camMgr->GetCurrentCameraTransform(mgr);
   const CVector3f forward = camXf.GetColumn(kDY);
   const float depth = CVector3f::Dot(pos - camXf.GetTranslation(), forward);
-  // A translation moves near points further on screen than far ones. Fit it at about the barrel's
-  // depth (3x the gun origin's), so the barrel lands near its 4:3 place; the gun body and the
-  // grapple arm go further below the edge.
   const float kBarrelDepth = 3.f;
   return depth > 0.f ? pos - camXf.GetColumn(kDZ) * (drop * depth * kBarrelDepth) : pos;
 }
@@ -794,29 +802,17 @@ void CPlayer::UpdateGunTransform(const CVector3f& gunPos, CStateManager& mgr) {
   }
 
 #ifdef TARGET_PC
-  // PortVr: the arm cannon follows the tracked controller (6DOF), holster lift
-  // included; the aim prediction and assist below then work from that pose.
-  // Without one (a gamepad), an L lock turns the cannon to the target and R's
-  // free look tilts it, as the TV camera did; the level headset view does not.
   CTransform4f portVrPadTurn = CTransform4f::Identity();
   if (!PortVr::VrCannonTransform(mgr, *this, camXf, gunXf) &&
       PortVr::VrPadAimTurn(mgr, *this, camXf, portVrPadTurn)) {
     gunXf = portVrPadTurn * gunXf;
   }
-  // Port: pointer aim. The gun sits off to the side of the eye, so a shot parallel to the
-  // ray through the pointer would miss what the pointer is on. Shots and the gun model aim
-  // from the gun at the point the ray hits instead (or a far point when it hits nothing);
-  // the model turns only so far, so it stays in view. No assist bends the shot off the
-  // pointer (a lock re-centres the pointer and aims as usual; under lock-on free aim, with
-  // or without pointer aim, a centred pointer still does).
   float pointerX = 0.f;
   float pointerY = 0.f;
   x490_gun->PortSetPointerAimPoint(false, CVector3f::Zero());
   if (!PortVr::VrImmersive() && x498_gunHolsterState == kGH_Drawn && PortDebug::PointerAimPosition(pointerX, pointerY) &&
       (pointerX != 0.f || pointerY != 0.f)) {
     const CGameCamera& cam = mgr.GetCameraManager()->GetCurrentCamera(mgr);
-    // The view's own transform: the crosshair is drawn from it, and the gun-follow camera
-    // can trail it by a few degrees.
     const CTransform4f viewXf = cam.GetTransform();
     float yaw = 0.f;
     float pitch = 0.f;
@@ -846,9 +842,6 @@ void CPlayer::UpdateGunTransform(const CVector3f& gunPos, CStateManager& mgr) {
     }
     CTransform4f aimXf = CTransform4f::LookAt(CVector3f::Zero(), toAim);
     aimXf.SetTranslation(viewGunPos);
-    // With the gun at its own FOV, unlike the view's, it is drawn at that FOV (CStateManager's
-    // RenderGun pass), so the model aims where the point sits under that projection: the
-    // same screen spot as the crosshair at the same depth.
     CVector3f toModelAim = toAim;
     if (mgr.GetCameraManager()->IsInFPCamera() && PortDebug::GunOwnFov(cam.GetFov())) {
       const float gunTan =
@@ -862,7 +855,6 @@ void CPlayer::UpdateGunTransform(const CVector3f& gunPos, CStateManager& mgr) {
         toModelAim = toAim;
       }
     }
-    // The same direction as camera-space yaw (+right) and pitch (+up), for the clamp.
     const CVector3f local = viewXf.TransposeRotate(toModelAim.AsNormalized());
     yaw = atan2f(local.GetX(), local.GetY());
     pitch = atan2f(local.GetZ(), sqrtf(local.GetX() * local.GetX() + local.GetY() * local.GetY()));
@@ -901,8 +893,6 @@ void CPlayer::UpdateArmAndGunTransforms(float dt, CStateManager& mgr) {
                         ? CVector3f::Zero()
                         : gpTweakPlayerGun->x64_grapplingArmPosition;
 #ifdef TARGET_PC
-    // Port: the user's arm cannon offset (issue #72). It moves the real gun, so shots leave from
-    // the moved muzzle; the grapple arm follows so the two stay together.
     float userOffset[3];
     PortDebug::GunOffset(userOffset);
     const CVector3f userGunOffset(userOffset[0], userOffset[1], userOffset[2]);
@@ -930,10 +920,6 @@ CPlayer::~CPlayer() { PortDebug::ResetMouseAim(); }
 
 bool CPlayer::MouseControlsAllowed(const CStateManager& mgr) const {
   const CCameraManager* cameras = mgr.GetCameraManager();
-  // kGS_SoftPaused is the scan-freeze state: the game is frozen while the scan
-  // text is shown, but input must keep flowing so the held lock is not dropped
-  // (dropping it would immediately cancel the scan). Aim stays locked to the
-  // scanned object, so free-look is unaffected.
   const bool inputState = mgr.GetGameState() == CStateManager::kGS_Running ||
                           mgr.GetGameState() == CStateManager::kGS_SoftPaused;
   return PortDebug::DirectAim() && inputState &&
@@ -948,13 +934,10 @@ bool CPlayer::MouseLookIsFree(const CStateManager& mgr) const {
 }
 
 bool CPlayer::PortLockFreeAim(const CStateManager& mgr) const {
-  // Scan locks and grapples still aim through the centre.
   if (!MouseControlsAllowed(mgr) ||
       mgr.GetPlayerState()->GetCurrentVisor() == CPlayerState::kPV_Scan) {
     return false;
   }
-  // Under pointer aim an empty lock always frees the pointer: Trilogy's Z with nothing
-  // targeted holds the view and leaves the cursor free. A target lock follows the setting.
   if (x304_orbitState == kOS_OrbitPoint && PortDebug::PointerAim()) {
     return true;
   }
@@ -963,11 +946,6 @@ bool CPlayer::PortLockFreeAim(const CStateManager& mgr) const {
           x304_orbitState == kOS_OrbitCarcass || x304_orbitState == kOS_ForcedOrbitObject);
 }
 
-// The port's free-aim crosshair. On a Trilogy disc with the Classic style, Trilogy's aiming
-// cursor marks the aim and the retained GC crosshair, drawn at the view centre (fn_80238C88 at
-// +0xF0, the pointer ray at distance 0), would be a second one (issue #219): there only the
-// show-crosshairs input opens it, as on the Wii. The GameCube and Remastered styles draw from
-// the open crosshair in place of Trilogy's cursor.
 bool CPlayer::PortAimCrosshairsOpen(const CStateManager& mgr) const {
   if (PortDisc::IsTrilogy(PortDisc::Current()) &&
       PortDebug::CrosshairStyle() == PortDebug::kCrosshairStyle_Classic) {
@@ -989,18 +967,10 @@ void CPlayer::UpdateMouseAim(CStateManager& mgr) {
   if (active) {
     forward = mgr.GetCameraManager()->GetFirstPersonCamera()->GetGunFollowTransform().GetForward();
   }
-  // A rotating platform's rider carry turned the player this tick (Remastered movers only).
-  // Free look turns with it, or the SetTransform below would put the old heading back. Taken
-  // every call, so a turn under a lock or without mouse aim (which keeps it on the player's
-  // transform) is never applied later.
   const float carriedYaw = PortTakeCarriedYaw();
   if (carriedYaw != 0.f && active && MouseLookIsFree(mgr)) {
     PortDebug::TurnMouseAim(carriedYaw);
   }
-  // An analog L's travel starts a point orbit a tick or more before its click locks on
-  // (UpdateOrbitInput). In the Scan Visor the pointer holds still through it, so the click
-  // picks the scan point under the pointer's window rather than the one at the centre
-  // (issue #190).
   const bool scanPointHold = x304_orbitState == kOS_OrbitPoint &&
                              mgr.GetPlayerState()->GetCurrentVisor() == CPlayerState::kPV_Scan;
   const bool lockFree = PortLockFreeAim(mgr);
@@ -1012,25 +982,16 @@ void CPlayer::UpdateMouseAim(CStateManager& mgr) {
                      .BuildTransform4f(GetTransform().GetTranslation()));
   }
   if (active) {
-    // Keep native consumers of player aim coherent without pretending that R
-    // is held (which changes movement, gun animations, and controller input).
-    // The jump and fall camera timers stay: the camera already skips their
-    // pitch-down under free mouse look, and CheckPostGrapple reads a zero jump
-    // timer in the air as a grapple jump, which blocked the sideways dash.
     x3ec_freeLookPitchAngle = PortDebug::AimPitch();
     x9c4_25_showCrosshairs = PortAimCrosshairsOpen(mgr);
   }
 }
 
-// port: what the touch overlay's beam and visor wheels read (see
-// PortDebug::SetWheelState for the bit layout).
 static void PublishWheelState(const CPlayer& player, CStateManager& mgr) {
   const CPlayerState* ps = mgr.GetPlayerState();
   if (ps == nullptr) {
     return;
   }
-  // Visors and beams only switch in first person, unmorphed; elsewhere the
-  // overlay hides its wheel buttons.
   const bool usable = player.GetMorphballTransitionState() == CPlayer::kMS_Unmorphed &&
                       player.GetCameraState() == CPlayer::kCS_FirstPerson;
   static const CPlayerState::EItemType visorItems[4] = {
@@ -1040,8 +1001,6 @@ static void PublishWheelState(const CPlayer& player, CStateManager& mgr) {
       CPlayerState::kIT_PowerBeam, CPlayerState::kIT_IceBeam, CPlayerState::kIT_WaveBeam,
       CPlayerState::kIT_PlasmaBeam};
   uint mask = usable ? 1u << 12 : 0u;
-  // The overlay shows its R button while morphed, for the Spider Ball, and
-  // relabels its buttons with the morph ball's actions.
   if (player.GetMorphballTransitionState() != CPlayer::kMS_Unmorphed) {
     mask |= 1u << 13;
   }
@@ -1059,9 +1018,6 @@ static void PublishWheelState(const CPlayer& player, CStateManager& mgr) {
   PortDebug::SetWheelState(mask);
 }
 
-// Classic GameCube scheme only (not on the direct aim path): a dragged finger
-// turns Samus by the distance and, while it is down, holds a free-look pitch
-// that eases back to level once it lifts.
 void CPlayer::UpdateTouchLook(float dt, CStateManager& mgr) {
   float dyaw = 0.f;
   float dpitch = 0.f;
@@ -1087,7 +1043,6 @@ void CPlayer::UpdateTouchLook(float dt, CStateManager& mgr) {
     SetTransform(CQuaternion::ZRotation(CRelAngle(yaw)).BuildTransform4f(GetTransform().GetTranslation()));
   }
   if (x3dd_lookButtonHeld) {
-    // R free look owns the pitch.
     mTouchLookPitch = 0.f;
     mTouchLookActive = false;
     return;
@@ -1095,8 +1050,6 @@ void CPlayer::UpdateTouchLook(float dt, CStateManager& mgr) {
   const float limit = gpTweakPlayer->GetVerticalFreeLookAngleVel();
   if (PortDebug::TouchAimDown()) {
     if (!mTouchLookActive) {
-      // Start from the camera's current pitch, as R does, so the view doesn't
-      // jump (it may still be easing back from the last drag).
       CVector3f lookDir = cameras->GetFirstPersonCamera()->GetTransform().GetColumn(kDY);
       CVector3f lookDirFlat = lookDir;
       lookDirFlat.SetZ(0.f);
@@ -1118,9 +1071,6 @@ void CPlayer::UpdateTouchLook(float dt, CStateManager& mgr) {
     x3dc_inFreeLook = true;
     x3e0_curFreeLookCenteredTime = 0.f;
   } else if (mTouchLookActive) {
-    // Released: leave free look at once, as when R is let go. The first-person
-    // camera levels the view out by itself; holding free look until it had
-    // done so kept Samus rooted for that long.
     mTouchLookPitch = 0.f;
     mTouchLookActive = false;
     x3f0_vertFreeLookAngleVel = 0.f;
@@ -1129,12 +1079,6 @@ void CPlayer::UpdateTouchLook(float dt, CStateManager& mgr) {
   }
 }
 
-// PortVr: the player steers Samus on foot in first person, with no orbit lock
-// and nothing holding the controls. The headset's own movement (the snap turn,
-// directional movement) reads the controllers directly rather than the pad,
-// which CStateManager::ProcessInput blanks for a disabled input, so it checks
-// the same things itself. Mouse aim owns the facing and the strafe when it is
-// on (UpdateMouseAim, ComputeMovement); the debug free camera takes the pad.
 bool CPlayer::PortVrPlayerSteers(const CStateManager& mgr) const {
 #ifdef TARGET_PC
   const CCameraManager* cameras = mgr.GetCameraManager();
@@ -1149,11 +1093,48 @@ bool CPlayer::PortVrPlayerSteers(const CStateManager& mgr) const {
 #endif
 }
 
-// PortVr: PrimedGun's snap turn. A flick of the look stick (vr/vr_pad.cpp)
-// turns Samus by the snap turn angle at once, where PrimedGun rotated the
-// player's transform in memory. The camera's frame blend and the cannon's
-// smoothing are cut so the view jumps rather than sweeps. Only when she could
-// turn by hand: in an orbit lock or a grapple the game sets her facing.
+bool CPlayer::PortVrClimbHold(const CFinalInput& input, CStateManager& mgr) {
+#ifdef TARGET_PC
+  static bool sValid = false;
+  static NPlayer::EPlayerMovementState sState = NPlayer::kMS_OnGround;
+  static float sStartTimeout = 0.f;
+  static float sSjTimer = 0.f;
+  static float sMinTimeout = 0.f;
+  static float sFallingTime = 0.f;
+  if (!PortVrClimbHanging()) {
+    sValid = false;
+    return false;
+  }
+  if (!sValid) {
+    sValid = true;
+    sState = x258_movementState;
+    sStartTimeout = x288_startingJumpTimeout;
+    sSjTimer = x28c_sjTimer;
+    sMinTimeout = x290_minJumpTimeout;
+    sFallingTime = x300_fallingTime;
+    if (sState != NPlayer::kMS_OnGround &&
+        mgr.GetPlayerState()->GetItemAmount(CPlayerState::kIT_SpaceJumpBoots) != 0) {
+      const float window = gpTweakPlayer->GetMaxDoubleJumpWindow() - gpTweakPlayer->GetMinDoubleJumpWindow();
+      sState = NPlayer::kMS_ApplyJump;
+      sSjTimer = window > 0.01f ? window : 0.01f;
+      sStartTimeout = 0.f;
+      sMinTimeout = 0.f;
+    }
+  }
+  x258_movementState = sState;
+  x288_startingJumpTimeout = sStartTimeout;
+  x28c_sjTimer = sSjTimer;
+  x290_minJumpTimeout = sMinTimeout;
+  x300_fallingTime = sFallingTime;
+  if (ControlMapper::GetPressInput(ControlMapper::kC_JumpOrBoost, input)) {
+    PortVrClimbJumpLetGo();
+    sValid = false;
+    return true;
+  }
+#endif
+  return false;
+}
+
 void CPlayer::PortVrSnapTurn(CStateManager& mgr) {
 #ifdef TARGET_PC
   const float degrees = PortVr::VrTakeSnapTurn();
@@ -1163,7 +1144,6 @@ void CPlayer::PortVrSnapTurn(CStateManager& mgr) {
   if (!PortVrPlayerSteers(mgr) || (x3b8_grappleState != kGS_None && x3b8_grappleState != kGS_Firing)) {
     return;
   }
-  // A positive yaw turns left; the snap's positive degrees turn right.
   const CVector3f forward = GetTransform().GetForward();
   const float yaw = atan2f(-forward.GetX(), forward.GetY()) - degrees * (M_PIF / 180.f);
   SetTransform(CQuaternion::ZRotation(CRelAngle(yaw)).BuildTransform4f(GetTransform().GetTranslation()));
@@ -1266,7 +1246,6 @@ void CPlayer::Update(float dt, CStateManager& mgr) {
   }
 }
 
-// TODO nonmatching
 bool CPlayer::ShouldSampleFailsafe(CStateManager& mgr) const {
   const CCinematicCamera* cineCam =
       TCastToConstPtr< CCinematicCamera >(mgr.GetCameraManager()->GetCurrentCamera(mgr));
@@ -1279,7 +1258,6 @@ bool CPlayer::ShouldSampleFailsafe(CStateManager& mgr) const {
 
 void CPlayer::UpdateVisorState(const CFinalInput& input, float dt, CStateManager& mgr) {
 #ifdef TARGET_PC
-  // CPlayerMP1::UpdateVisorState updates the Remastered visor steam first.
   PortUpdateVisorSteamShip1(dt, mgr);
 #endif
   x7a0_visorSteam.Update(dt);
@@ -1304,8 +1282,6 @@ void CPlayer::UpdateVisorState(const CFinalInput& input, float dt, CStateManager
 #endif
     const CPlayerState::EPlayerVisor currentVisor = playerState->GetTransitioningVisor();
 #ifdef TARGET_PC
-    // scan_shoot: the Scan Visor keeps the arm cannon out, so a shot fires from it
-    // rather than switching to the Combat Visor.
     const bool scanHolsters = !PortDebug::ScanShoot();
 #else
     const bool scanHolsters = true;
@@ -1369,7 +1345,6 @@ int CPlayer::SfxIdFromMaterial(const CMaterialList& mat, const ushort* idList, i
       id = idList[i];
     }
   }
-  // Odd issue with return value, should be ushort
   return ushort(id);
 }
 
@@ -1571,7 +1546,6 @@ void CPlayer::SetMorphBallState(EPlayerMorphBallState state, CStateManager& mgr)
               CHUDBillboardEffect::GetScaleForPOV(mgr), CColor(1.f, 1.f, 1.f, 1.f),
               CVector3f(1.f, 1.f, 1.f), CVector3f(0.f, 0.f, 0.f));
 #ifdef TARGET_PC
-          // CPlayerMP1::SetMorphBallState 0xc6b988: scale type 0.
           effect->PortSetScaleType(0);
 #endif
           mgr.AddObject(effect);
@@ -1721,10 +1695,6 @@ void CPlayer::SetCameraState(EPlayerCameraState camState, CStateManager& mgr) {
 void CPlayer::UpdateFreeLookState(const CFinalInput& input, float dt, CStateManager& mgr) {
   mMouseLookButtonHeld = false;
   if (MouseControlsAllowed(mgr)) {
-    // Port: the mouse owns the view, but R still does what holding it does to the
-    // camera timers (UpdateCameraTimers). That zeroes the jump camera timer, so a
-    // later L in the air keeps Samus's momentum (CheckPostGrapple skips ComputeDash):
-    // the R-jump (issue #252).
     const bool hold1 = ControlMapper::GetDigitalInput(ControlMapper::kC_LookHold1, input);
     const bool hold2 = ControlMapper::GetDigitalInput(ControlMapper::kC_LookHold2, input);
     mMouseLookButtonHeld =
@@ -2049,7 +2019,6 @@ void CPlayer::AdjustEyeOffset(CStateManager& mgr) {
 void CPlayer::Think(float dt, CStateManager& mgr) {
   PortVrSnapTurn(mgr);
 #ifdef TARGET_PC
-  // Include physical step-up/down in the normal eye-height smoothing below.
   PortVr::VrRoomScaleUpdate(mgr, *this, dt);
 #endif
   UpdateStepCameraZBias(dt);
@@ -2184,8 +2153,6 @@ void CPlayer::SetFrozenState(CStateManager& stateMgr, CAssetId steamTxtr, const 
     xa08_steamTextureId = steamTxtr;
     xa0c_iceTextureId = iceTxtr;
 #ifdef TARGET_PC
-    // CPlayerMP1::SetFrozenState 0xc6f834 copies the frozen state data, then
-    // CreateFrozenVFXShip1.
     xPortFrozenFxId = portFrozenFx;
     PortCreateFrozenFx(stateMgr);
 #endif
@@ -2219,8 +2186,6 @@ void CPlayer::BreakFrozenState(CStateManager& stateMgr) {
 
   x768_morphball->ResetMorphBallIceBreak();
 #ifdef TARGET_PC
-  // CPlayerMP1::BreakFrozenState 0xc6fc34 sets no visor steam: the frozen VFX fades out in
-  // TickFrozenVFXShip1.
   if (xPortFrozenFxId != kInvalidAssetId) {
     return;
   }
@@ -2230,7 +2195,6 @@ void CPlayer::BreakFrozenState(CStateManager& stateMgr) {
 
 #ifdef TARGET_PC
 namespace {
-// The frozen VFX's amount, real de3a3b53-9c80-43d7-9ff4-48291f47306a (0x1d20730), bytes_le.
 const PortGuid& PortFrozenFxAmountGuid() {
   static const PortGuid g = [] {
     static const u8 b[16] = {0x53, 0x3b, 0x3a, 0xde, 0x80, 0x9c, 0xd7, 0x43,
@@ -2243,10 +2207,8 @@ const PortGuid& PortFrozenFxAmountGuid() {
   }();
   return g;
 }
-}  // namespace
+}
 
-// CPlayerMP1::CreateFrozenVFXShip1 0xc6fad8: replace the effect with one built from the frozen
-// VFX (HUD billboard, white, scale type 0) and bind the current amount.
 void CPlayer::PortCreateFrozenFx(CStateManager& mgr) {
   if (xPortFrozenFx != kInvalidUniqueId) {
     mgr.DeleteObjectRequest(xPortFrozenFx);
@@ -2267,7 +2229,6 @@ void CPlayer::PortCreateFrozenFx(CStateManager& mgr) {
   PortBindFrozenFx(mgr);
 }
 
-// CPlayerMP1::PushFrozenVFXShip1Variables 0xc701fc.
 void CPlayer::PortBindFrozenFx(CStateManager& mgr) {
   if (CHUDBillboardEffect* effect =
           TCastToPtr< CHUDBillboardEffect >(mgr.ObjectById(xPortFrozenFx))) {
@@ -2278,8 +2239,6 @@ void CPlayer::PortBindFrozenFx(CStateManager& mgr) {
   }
 }
 
-// CPlayerMP1::TickFrozenVFXShip1 0xc70088: the amount rises to 0.7 over 0.3 s while frozen and
-// falls to 0 over 0.05 s after; the effect goes once it has faded.
 void CPlayer::PortTickFrozenFx(CStateManager& mgr, float dt) {
   const bool frozen = GetFrozenState();
   if (frozen) {
@@ -2298,7 +2257,6 @@ void CPlayer::PortTickFrozenFx(CStateManager& mgr, float dt) {
 
 namespace {
 PortGuid PortSteamGuid(const char* uuid) {
-  // Textual UUID -> bytes_le, as the PVRT stores them.
   u8 raw[16];
   int n = 0;
   for (const char* p = uuid; *p != '\0' && n < 16; ++p) {
@@ -2317,34 +2275,29 @@ PortGuid PortSteamGuid(const char* uuid) {
   return g;
 }
 
-// CVisorSteamShip1::Initialize 0xc6b220's handles (0x1d206bc..0x1d2071c).
 const PortGuid& PortSteamVar(int i) {
   static const PortGuid g[7] = {
-      PortSteamGuid("adaa0e6e-adc2-4798-8256-5bad55a79b51"),  // real: amount
-      PortSteamGuid("42cb395e-7a3a-4842-8b77-96779420664e"),  // real: time
-      PortSteamGuid("bbc89d9c-fb0b-4ba6-a621-7b7100ce24c3"),  // real: active
-      PortSteamGuid("78453678-edc6-4311-96b7-b37621aedb25"),  // vec3: direction
-      PortSteamGuid("8e03e6e6-a4cf-412b-9f04-41a92158214e"),  // vec3: first direction
-      PortSteamGuid("5722cee3-18b0-4f50-8130-36c400f16744"),  // real: i
-      PortSteamGuid("061627ff-4637-42e9-9daf-a634f4877128"),  // colour
+      PortSteamGuid("adaa0e6e-adc2-4798-8256-5bad55a79b51"),
+      PortSteamGuid("42cb395e-7a3a-4842-8b77-96779420664e"),
+      PortSteamGuid("bbc89d9c-fb0b-4ba6-a621-7b7100ce24c3"),
+      PortSteamGuid("78453678-edc6-4311-96b7-b37621aedb25"),
+      PortSteamGuid("8e03e6e6-a4cf-412b-9f04-41a92158214e"),
+      PortSteamGuid("5722cee3-18b0-4f50-8130-36c400f16744"),
+      PortSteamGuid("061627ff-4637-42e9-9daf-a634f4877128"),
   };
   return g[i];
 }
 
-// The per-float step of CVisorSteamShip1::Update: move a dt fraction of the way, or snap.
 float PortSteamApproach(float cur, float tgt, float dt) {
   return 0.001f <= CMath::AbsF(cur - tgt) ? cur + (tgt - cur) * dt : tgt;
 }
-}  // namespace
+}
 
-// CPlayerMP1::SetVisorSteamShip1 0xc6b3cc (with no effect yet) and CScriptSteamMP1::Think's
-// copy into the running one's target parameters.
 void CPlayer::PortSetVisorSteamShip1(CAssetId part, const SPortVisorSteamShip1Params& params,
                                      CStateManager& mgr) {
   if (xPortSteamFx != kInvalidUniqueId) {
     xPortSteamTgt = params;
   } else if (part != kInvalidAssetId && gpResourceFactory->GetResourceTypeById(part) != 0) {
-    // CreateHUDBillboardEffect(part, white, scale type 0), then CVisorSteamShip1::Initialize.
     xPortSteamFx = mgr.AllocateUniqueId();
     CHUDBillboardEffect* effect = rs_new CHUDBillboardEffect(
         rstl::optional_object< TToken< CGenDescription > >(
@@ -2367,9 +2320,6 @@ void CPlayer::PortSetVisorSteamShip1(CAssetId part, const SPortVisorSteamShip1Pa
   xPortSteamActive = true;
 }
 
-// CPlayerMP1::CVisorSteamShip1::Update 0xc6a4cc. Not ported: the reset when visor managed
-// effect 3 is active (the port has no visor effect manager) and the post-FX scale it writes
-// from s2 and the second amount (PostFXManager +0xaa0), which no port pass reads.
 void CPlayer::PortUpdateVisorSteamShip1(float dt, CStateManager& mgr) {
   if (xPortSteamFx == kInvalidUniqueId) {
     return;
@@ -2450,7 +2400,6 @@ void CPlayer::UpdateFrozenState(const CFinalInput& input, CStateManager& mgr) {
   x750_frozenTimeout -= input.Time();
   if (x750_frozenTimeout > 0.f) {
 #ifdef TARGET_PC
-    // CPlayerMP1::UpdateFrozenState 0xc6fe48 ticks the frozen VFX instead.
     if (xPortFrozenFxId != kInvalidAssetId) {
       PortTickFrozenFx(mgr, input.Time());
     } else
@@ -2476,10 +2425,8 @@ void CPlayer::UpdateFrozenState(const CFinalInput& input, CStateManager& mgr) {
   case kMS_Unmorphing:
     if (ControlMapper::GetPressInput(ControlMapper::kC_JumpOrBoost, input)) {
       if (x754_iceBreakJumps != 0) {
-        /* Subsequent Breaks */
         DoSfxEffects(CSfxManager::SfxStart(SFXtha_b_samcrack_00));
       } else {
-        /* Initial Break */
         DoSfxEffects(CSfxManager::SfxStart(SFXtha_b_samcrack_01));
       }
       int max = gpTweakPlayer->mIceBreakJumpCount;
@@ -2533,7 +2480,6 @@ void CPlayer::ProcessInput(const CFinalInput& input, CStateManager& mgr) {
   }
 
 #ifdef TARGET_PC
-  // CPlayerMP1::UpdateFrozenState runs every frame: thawed, it fades the frozen VFX out.
   if (!GetFrozenState() && xPortFrozenFx != kInvalidUniqueId) {
     PortTickFrozenFx(mgr, input.Time());
   }
@@ -2561,9 +2507,6 @@ void CPlayer::ProcessInput(const CFinalInput& input, CStateManager& mgr) {
     return;
   }
 
-  // Establish this tick's mouse-relative basis before applying movement forces.
-  // The later Think call revalidates camera ownership but cannot consume the
-  // same mouse delta twice.
   if (MouseControlsAllowed(mgr)) {
     UpdateFreeLookState(input, dt, mgr);
     UpdateMouseAim(mgr);
@@ -2608,7 +2551,50 @@ void CPlayer::ProcessInput(const CFinalInput& input, CStateManager& mgr) {
     } else {
       const CFinalInput scaledInput =
           input.ScaleAnalogueSticks(IsUnderBetaMetroidAttack(mgr) ? 3.f : 1.f, 1.f);
+#ifdef TARGET_PC
+      const bool portClimbJumped = PortVrClimbHold(scaledInput, mgr);
+      const bool portHanging = PortVrClimbHanging();
+      const int portWallKick = portHanging ? 0 : PortVrWallKickAir();
+      if (portWallKick != 0) {
+        if (x258_movementState == NPlayer::kMS_Jump) {
+          PortVrWallKickAirEnd("the space jump was used");
+        } else if (portWallKick == 2 && x258_movementState == NPlayer::kMS_OnGround) {
+          PortVrWallKickAirEnd("she landed");
+        } else if (mgr.GetPlayerState()->GetItemAmount(CPlayerState::kIT_SpaceJumpBoots) != 0) {
+          const float window = gpTweakPlayer->GetMaxDoubleJumpWindow() - gpTweakPlayer->GetMinDoubleJumpWindow();
+          x258_movementState = NPlayer::kMS_ApplyJump;
+          x28c_sjTimer = window > 0.01f ? window : 0.01f;
+          x288_startingJumpTimeout = 0.f;
+          x290_minJumpTimeout = 0.f;
+        }
+      }
+#endif
       ComputeMovement(scaledInput, mgr, dt);
+#ifdef TARGET_PC
+      CVector3f portDashVelocity = CVector3f::Zero();
+      if (PortVrDashVelocity(portDashVelocity)) {
+        SetVelocityWR(portDashVelocity);
+      }
+      CVector3f portClimbVelocity = CVector3f::Zero();
+      if (PortVrClimbVelocity(portClimbVelocity)) {
+        SetVelocityWR(portClimbVelocity);
+        if (portHanging) {
+          ClearForcesAndTorques();
+          SetConstantForceWR(CVector3f::Zero());
+          SetMomentumWR(CVector3f::Zero());
+        }
+      }
+      if (portClimbJumped) {
+        CVector3f fling = CVector3f::Zero();
+        PortVrClimbJumpFling(fling);
+        const CVector3f now = GetVelocityWR();
+        const CVector3f flat(fling.GetX(), fling.GetY(), 0.f);
+        const CVector3f nowFlat(now.GetX(), now.GetY(), 0.f);
+        const CVector3f useFlat = flat.Magnitude() > nowFlat.Magnitude() ? flat : nowFlat;
+        SetVelocityWR(CVector3f(useFlat.GetX(), useFlat.GetY(),
+                                now.GetZ() + (fling.GetZ() > 0.f ? fling.GetZ() : 0.f)));
+      }
+#endif
     }
 
     if (ShouldSampleFailsafe(mgr)) {
@@ -2623,8 +2609,6 @@ void CPlayer::ProcessInput(const CFinalInput& input, CStateManager& mgr) {
     }
 
 #ifdef TARGET_PC
-    // The moon jump cheat: Jump held in the air rises at a steady speed. In the ball Jump is the
-    // boost, so only on foot.
     static const float kMoonJumpSpeed = 12.f;
     if (PortDebug::MoonJump() && x304_orbitState != CPlayer::kOS_Grapple &&
         x258_movementState != NPlayer::kMS_OnGround &&
@@ -2687,8 +2671,6 @@ void CPlayer::ProcessInput(const CFinalInput& input, CStateManager& mgr) {
 }
 
 #ifdef TARGET_PC
-// Fast Morph's transition time (retail takes 1 s). CPlayerDynamics treats any
-// duration under 1 s as a Fast Morph transition.
 static const float kFastMorphDuration = .2f;
 static float MorphTransitionDuration() {
   return PortDebug::FastMorph() ? kFastMorphDuration : 1.f;
@@ -2926,7 +2908,8 @@ void CPlayer::PreRender(CStateManager& mgr, const CFrustumPlanes& frustum) {
 
   if (x2f4_cameraState != kCS_FirstPerson
 #ifdef TARGET_PC
-      || PortFreeCam::ShowPlayer() || PortThirdPerson::Active()
+      || PortFreeCam::ShowPlayer() || PortThirdPerson::Active() || PortThirdPersonBody::StompLegShown() ||
+      PortThirdPersonBody::VrBodyShown()
 #endif
   ) {
     CActor::PreRender(mgr, frustum);
@@ -2975,7 +2958,6 @@ void CPlayer::Render(const CStateManager& mgr) const {
 
   bool firstPerson = x2f4_cameraState == kCS_FirstPerson;
 #ifdef TARGET_PC
-  // Port: the free and third-person cameras show the body the first-person view leaves out.
   if (PortFreeCam::ShowPlayer() || PortThirdPerson::Active()) {
     firstPerson = false;
   }
@@ -2986,9 +2968,7 @@ void CPlayer::Render(const CStateManager& mgr) const {
     switch (x2f8_morphBallState) {
     case kMS_Unmorphed:
 #ifdef TARGET_PC
-      // Third person: the cutscene body that walks, when its pak has it.
       if (PortThirdPerson::Active()) {
-        // The cutscene body stands on the origin, the player's origin is the middle of its box.
         CTransform4f bodyXf = GetTransform();
         CVector3f origin = bodyXf.GetTranslation();
         origin.SetZ(GetBoundingBox().GetMinPoint().GetZ());
@@ -3023,8 +3003,6 @@ void CPlayer::Render(const CStateManager& mgr) const {
     }
 
 #ifdef TARGET_PC
-    // A fast morph shows only the ball forming in its flash, with the ball
-    // effects retail plays over the second half spread over the whole of it.
     const bool fastMorph = doTransitionRender && IsFastMorphTransition();
 #else
     const bool fastMorph = false;
@@ -3226,7 +3204,6 @@ void CPlayer::SetScanningState(EPlayerScanState state, CStateManager& mgr) {
   x3a8_scanState = state;
 }
 
-// TODO nonmatching
 bool CPlayer::ValidateScanning(const CFinalInput& input, CStateManager& mgr) const {
   if (ControlMapper::GetDigitalInput(ControlMapper::kC_ScanItem, input)) {
     CActor* act = TCastToPtr< CActor >(mgr.ObjectById(GetOrbitTargetId()));
@@ -3277,7 +3254,6 @@ void CPlayer::UpdateScanningState(const CFinalInput& input, CStateManager& mgr, 
       if (const CActor* act = TCastToConstPtr< CActor >(mgr.ObjectById(GetOrbitTargetId()))) {
         if (const CScannableObjectInfo* scanInfo = act->GetScannableObjectInfo()) {
           float totalTime = scanInfo->GetTotalDownloadTime();
-          // Port: F1 Scan speed runs the bar and the scan's minimum time faster.
           const float scanDt = dt * PortDebug::ScanSpeed();
           x3ac_scanningTime = rstl::min_val(x3ac_scanningTime + scanDt, totalTime);
           x3b0_curScanTime += scanDt;
@@ -3429,6 +3405,9 @@ void CPlayer::TakeDamage(bool significant, const CVector3f& location, float dama
   }
 
   if (damage >= 0.f) {
+#ifdef TARGET_PC
+    PortVrHelmet::PlayerHit(int(type), damage);
+#endif
     x570_immuneTimer = 0.5f;
     x55c_damageAmt = damage;
     x560_prevDamageAmt = (type == kWT_AI && damage == 0.00002f) ? 10.f : damage;
@@ -3601,7 +3580,6 @@ void CPlayer::FluidFXThink(EFluidState state, CScriptWater& water, CStateManager
   }
 }
 
-// TODO nonmatching
 bool CPlayer::ObjectInScanningRange(TUniqueId id, const CStateManager& mgr) {
   if (const CActor* act = TCastToConstPtr< CActor >(mgr.GetObjectById(id))) {
     CVector3f delta = act->GetTranslation() - GetTranslation();
@@ -3657,7 +3635,6 @@ const CDamageVulnerability* CPlayer::GetDamageVulnerability() const {
 bool CPlayer::CanRenderUnsorted(const CStateManager& mgr) const { return false; }
 
 bool CPlayer::HasTransitionBeamModel() const {
-  // The Dread Samus body (port_dread_samus_mod.h) carries its own cannon: Prime's is not drawn on it.
   return !x7f0_ballTransitionBeamModel.null() && !x7f0_ballTransitionBeamModel->IsNull() &&
          !PortDreadSamus::HasOwnCannon(PortDreadSamus::InGameBody(x7cc_transitionSuit));
 }
@@ -3746,7 +3723,6 @@ void CPlayer::UpdateEnvironmentDamageCameraShake(float dt, CStateManager& mgr) {
   }
 }
 
-// TODO nonmatching
 void CPlayer::UpdatePhazonDamage(float dt, CStateManager& mgr) {
   const TAreaId areaId = GetCurrentAreaId();
   if (areaId == kInvalidAreaId || !mgr.GetWorld()->GetAreaAlways(areaId).IsPostConstructed()) {
@@ -3833,7 +3809,6 @@ void CPlayer::SetPlayerHitWallDuringMove() {
 }
 
 void CPlayer::DoPostCameraStuff(float dt, CStateManager& mgr) {
-  // Camera scripts can take ownership after the player Think for this tick.
   if (!MouseControlsAllowed(mgr)) {
     if (PortDebug::MouseAim() && PortDebug::MouseGameplayActive()) x490_gun->CancelMouseInput(mgr);
     PortDebug::SetMouseGameplayActive(false);
@@ -3909,7 +3884,7 @@ void CPlayer::UpdateSlideShowUnlocking(CStateManager& mgr) {
   if (mgr.PlayerState()->GetScanTime(scanInfo->GetScannableObjectId()) >= 1.f &&
       IsDataLoreResearchScan(scanInfo->GetScannableObjectId())) {
     rstl::pair< int, int > scanCompletion = mgr.CalculateScanCompletionRate();
-    extern CAssetId UpdatePersistentScanPercent(int, int, int); // TODO: CSlideShow
+    extern CAssetId UpdatePersistentScanPercent(int, int, int);
     CAssetId message = UpdatePersistentScanPercent(mgr.PlayerState()->GetLogScans(),
                                                    scanCompletion.first, scanCompletion.second);
     if (message != kInvalidAssetId) {
@@ -3930,9 +3905,6 @@ bool CPlayer::IsEnergyLow(const CStateManager& mgr) const {
 bool CPlayer::IsTransparent() const { return x588_alpha < 1.f; }
 
 #ifdef TARGET_PC
-// CScriptPlatform::MoveRiders' player move, held until the tick's mover is known
-// (PortRemasteredGroundRider::PlanCarry). More platforms than slots: the extra carry is
-// applied at once, as retail does.
 void CPlayer::PortDeferRiderCarry(const CVector3f& delta, const CQuaternion& rotDelta, bool rotate,
                                   uint tick) {
   if (xa50_deferredCarryTick != tick) {
@@ -3953,7 +3925,6 @@ void CPlayer::PortDeferRiderCarry(const CVector3f& delta, const CQuaternion& rot
   carry.rotate = rotate;
 }
 
-// The deferred moves, in MoveRiders order, exactly as MoveRiders would have made them.
 void CPlayer::PortApplyDeferredRiderCarry(uint tick) {
   if (xa50_deferredCarryTick == tick) {
     for (int i = 0; i < xa4c_deferredCarryCount; ++i) {
@@ -3972,7 +3943,6 @@ void CPlayer::PortApplyDeferredRiderCarry(uint tick) {
 
 void CPlayer::PortEndMovementTick(uint tick) {
   PortApplyDeferredRiderCarry(tick);
-  // DecayRiderFrameCount (PostSimulation): a rider set this tick carries next tick.
   xa3c_rider.Decay(PortDebug::TickPeriod() * 60.f);
 }
 #endif

@@ -398,6 +398,23 @@ int OpenShared(const std::string& path, std::string& opened) {
 #endif
 } // namespace
 
+const std::string& BaseName() {
+  static const std::string name = [] {
+#if defined(_WIN32)
+    wchar_t exe[4096] = {};
+    const DWORD size = GetModuleFileNameW(nullptr, exe, 4096);
+    if (size > 0 && size < 4096) {
+      const std::wstring stem = std::filesystem::path(exe).stem().wstring();
+      if (_wcsicmp(stem.c_str(), L"primoid_vr") == 0) {
+        return std::string("primoid_vr");
+      }
+    }
+#endif
+    return std::string("metroid_prime_port");
+  }();
+  return name;
+}
+
 std::string Path() {
 #if defined(__ANDROID__)
   // The app's private folder is out of reach without root, so unless the data
@@ -416,7 +433,7 @@ std::string Path() {
   }
 #endif
   const std::string& folder = PortPaths::UserFolder();
-  return folder.empty() ? std::string() : folder + "metroid_prime_port.log";
+  return folder.empty() ? std::string() : folder + BaseName() + ".log";
 }
 
 std::string SharedPath() {

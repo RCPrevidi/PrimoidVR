@@ -16,6 +16,9 @@ public:
   explicit CFaceplateDecoration(const CStateManager& stateMgr);
   void Update(float dt, const CStateManager& stateMgr);
   void Draw(const CStateManager& stateMgr) const;
+#ifdef TARGET_PC
+  const CTexture* PortTexture() const;
+#endif
 };
 
-#endif // _CFACEPLATEDECORATION
+#endif

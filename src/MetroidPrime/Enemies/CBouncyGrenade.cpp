@@ -13,6 +13,12 @@
 #include "MetroidPrime/Player/CPlayerState.hpp"
 #include "MetroidPrime/TCastTo.hpp"
 
+#ifdef TARGET_PC
+#include "port_log.h"
+bool PortVrShieldCovers(const CVector3f& from, const CVector3f& to);
+static bool sPortHarmless = false;
+#endif
+
 static CElementGen* CreateElementGen(CAssetId id) {
   TLockedToken< CGenDescription > desc = gpSimplePool->GetObj(SObjectTag('PART', id));
   return rs_new CElementGen(desc);
@@ -190,6 +196,11 @@ void CBouncyGrenade::Explode(CStateManager& mgr, const TUniqueId uid) {
     isParent = actor->GetOwnerId() == x298_parentId;
   }
   const CDamageInfo& dInfo = x258_data.GetDamageInfo();
+#ifdef TARGET_PC
+  if (sPortHarmless) {
+    return;
+  }
+#endif
   if (uid != kInvalidUniqueId && !isParent) {
     mgr.ApplyDamage(
         GetUniqueId(), uid, GetUniqueId(), dInfo,
@@ -213,6 +224,13 @@ void CBouncyGrenade::Explode(CStateManager& mgr, const TUniqueId uid) {
       if (isParent) {
         continue;
       }
+#ifdef TARGET_PC
+      if (*it == mgr.GetPlayer()->GetUniqueId() &&
+          PortVrShieldCovers(GetTranslation(), mgr.GetPlayer()->GetAimPosition(mgr, 0.f))) {
+        PortLog::Write("[vr] shield: a grenade's blast kept off Samus\n");
+        continue;
+      }
+#endif
       CActor* actor = static_cast< CActor* >(mgr.ObjectById(*it));
       if (actor != nullptr) {
         const CVector3f delta = actor->GetTranslation() - GetTranslation();
@@ -232,3 +250,15 @@ void CBouncyGrenade::Explode(CStateManager& mgr, const TUniqueId uid) {
 }
 
 CBouncyGrenade::~CBouncyGrenade() {}
+
+#ifdef TARGET_PC
+bool CBouncyGrenade::PortExplodeHarmless(CStateManager& mgr) {
+  if (x2b4_24_exploded) {
+    return false;
+  }
+  sPortHarmless = true;
+  Explode(mgr, kInvalidUniqueId);
+  sPortHarmless = false;
+  return true;
+}
+#endif

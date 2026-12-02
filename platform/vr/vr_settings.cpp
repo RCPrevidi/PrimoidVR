@@ -3,6 +3,7 @@
 #include "vr/vr_settings.h"
 
 #include "port_debug.h"
+#include "port_room_geo.h"
 #if defined(MP_ENABLE_OPENXR)
 #include "vr/openxr_diagnostics.h"
 #endif
@@ -131,7 +132,6 @@ const char* FoveationName(FoveationLevel level) {
     return "off";
 }
 
-// Names, or aurora's level numbers.
 bool ParseFoveation(const std::string& value, FoveationLevel& out) {
     const std::string name = Lower(value);
     if (name == "off" || name == "0") out = FoveationLevel::Off;
@@ -142,8 +142,6 @@ bool ParseFoveation(const std::string& value, FoveationLevel& out) {
     return true;
 }
 
-// One row per field: its key in port_settings.ini (vr_<field>), how to parse a
-// value into the struct and how to print the struct's value.
 struct Field {
     const char* key;
     void (*apply)(PortVrSettings&, const std::string&);
@@ -191,7 +189,6 @@ const Field kFields[] = {
 #include "vr/vr_controller_bindings.inc"
 #undef VR_BIND
 
-    // headset renderer
     VR_BOOL(enabled),
     VR_BOOL(required),
     Field{"vr_mirror_view", [](PortVrSettings& s, const std::string& v) { ParseMirrorView(v, s.mirror_view); },
@@ -228,7 +225,6 @@ const Field kFields[] = {
     VR_BOOL(game_menu_screen_enabled),
     VR_BOOL(message_box_immersive),
     VR_BOOL(floating_hud),
-    // PrimedGun runtime settings
     VR_BOOL(builtin_patches_enabled),
     VR_BOOL(patch_no_idle_sway),
     VR_BOOL(patch_disable_arm_cannon_idle_fidget),
@@ -307,7 +303,7 @@ const Field kFields[] = {
 #undef VR_INT
 #undef VR_UINT
 
-} // namespace
+}
 
 PortVrSettings GetVrSettings() noexcept {
     std::lock_guard lock(Mutex());
@@ -334,22 +330,27 @@ AuroraStereoMirrorView AuroraMirrorView(MirrorView view) noexcept {
     }
     return AURORA_STEREO_MIRROR_NORMAL;
 }
-} // namespace
+}
+
+float VrVisorEyeOffsetScaleSetting() noexcept {
+    const PortVrSettings settings = GetVrSettings();
+    constexpr float kVisorEffectDistance = 0.21f;
+    constexpr float kHudBodyDistance = 20.f;
+    const float hudDistance = kHudBodyDistance * settings.metroid_hud_distance;
+    return hudDistance > kVisorEffectDistance ? kVisorEffectDistance / hudDistance : 1.f;
+}
 
 void PushVrSettingsToAurora() noexcept {
     const PortVrSettings settings = GetVrSettings();
     aurora_set_stereo_immersive_replay(settings.immersive_replay);
     aurora_set_stereo_multiview(settings.multiview);
     aurora_set_stereo_foveation(static_cast<uint32_t>(settings.foveation));
-    aurora_set_gx_deindex_vertices(settings.deindex_vertices);
+    aurora_set_gx_deindex_vertices(settings.deindex_vertices && !PortRoomGeo::Resident());
     aurora_set_stereo_mirror_view(AuroraMirrorView(settings.mirror_view));
 #if defined(MP_ENABLE_OPENXR)
-    // [xr-diag] follows the toggle at once, with Aurora's stereo frame statistics.
     PortVr::diagnostics::SetEnabled(settings.diagnostics_logging);
     aurora_set_stereo_motion_logging(settings.diagnostics_logging);
 #endif
-    // The presentation policy's half of the same settings; whether the headset
-    // is enabled stays whatever the session set.
     PrimeVRPolicyConfig policy = PrimeVRPolicyGetSnapshot().config;
     policy.immersive = settings.immersive_replay;
     policy.cinematic_screen = settings.cinematic_screen_enabled;
@@ -359,31 +360,13 @@ void PushVrSettingsToAurora() noexcept {
     policy.screen_distance_meters = settings.screen_distance_meters;
     policy.screen_width_meters = settings.screen_width_meters;
     PrimeVRPolicyConfigure(policy);
-    // PrimedGun's HUD distance and size: in the native build both are factors
-    // of the HUD frame's authored distance and size (0.75 each by default).
     aurora_set_stereo_head_locked(settings.metroid_hud_size, settings.metroid_hud_distance);
-    {
-        // Visor effects (AURORA_STEREO_ROUTE_VISOR: water off the visor, rain splashes, goo) are
-        // drawn 0.21 units out (the first-person near plane 0.2, CCameraManager::sNearPlane, plus
-        // CHUDBillboardEffect's 0.01), some 14 cm from the eyes: too near to fuse. Their eye
-        // offset is scaled so they read at the HUD's distance, the HUD being shown on the same
-        // visor: the combat HUD's body at ~20 units (DolphinXR's measure) times its factor.
-        constexpr float kVisorEffectDistance = 0.21f;
-        constexpr float kHudBodyDistance = 20.f;
-        const float hudDistance = kHudBodyDistance * settings.metroid_hud_distance;
-        aurora_set_stereo_visor(hudDistance > kVisorEffectDistance ? kVisorEffectDistance / hudDistance : 1.f);
-    }
-    // The floating morph-ball HUD uses the menu screen's size and distance,
-    // with its own delayed headset pose (AURORA_STEREO_ROUTE_FLOATING_HUD).
+    aurora_set_stereo_visor(VrVisorEyeOffsetScaleSetting());
     aurora_set_stereo_screen_2d(settings.screen_width_meters, settings.screen_distance_meters, settings.world_scale);
-    // The pacing thread asks the runtime again when this changes.
     OpenXRSetDisplayRefreshRate(settings.display_refresh_rate);
     OpenXRSetLeanBackDegrees(settings.lean_back_degrees);
-    // The eyes are rebuilt at a new scale as the backend next prepares them, so the
-    // headset's VR menu can change it in play.
     OpenXRSetRenderScale(settings.render_scale);
     {
-        // Asked for again only when it changed, not with every other setting.
         static std::string pushed_level;
         std::lock_guard lock(Mutex());
         if (settings.performance_level != pushed_level) {
@@ -394,8 +377,6 @@ void PushVrSettingsToAurora() noexcept {
             }
         }
     }
-    // The session's copy was taken when it was built, which can be before the
-    // settings file's vr_passthrough line was read; nothing else passes it on.
     OpenXRSetPassthrough(settings.passthrough);
 }
 
@@ -464,4 +445,4 @@ void ApplyVrEnvironmentOverrides() noexcept {
     }
 }
 
-} // namespace PortVr
+}

@@ -62,12 +62,40 @@
 #include "port_debug.h"
 #include "port_disc.h"
 #include "port_radial.h"
+#include "port_vr_helmet.h"
+#include "vr/vr_pad.h"
+#include <string>
+#include <utility>
+#include <vector>
 #endif
 
 #include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+
+#ifdef TARGET_PC
+namespace {
+struct PortHiddenWidgets {
+  std::vector< std::pair< CGuiWidget*, bool > > saved;
+  void Hide(CGuiWidget* w) {
+    if (w == nullptr) return;
+    saved.emplace_back(w, w->GetIsVisible());
+    w->SetVisibility(false, kTM_Single);
+    for (CGuiWidget* c = static_cast< CGuiWidget* >(w->ChildObject()); c != nullptr;
+         c = static_cast< CGuiWidget* >(c->NextSibling())) {
+      Hide(c);
+    }
+  }
+  void Restore() {
+    for (auto it = saved.rbegin(); it != saved.rend(); ++it) {
+      it->first->SetVisibility(it->second, kTM_Single);
+    }
+    saved.clear();
+  }
+};
+}
+#endif
 
 static const char sBaseHudName[] = "FRME_BaseHud";
 static const char sHelmetName[] = "FRME_Helmet";
@@ -121,6 +149,9 @@ void CSamusHud::InitializeFrameGluePermanent(const CStateManager& mgr) {
   x594_base_textpane_counter->TextSupport().SetOutlineColor(
       gpTweakGuiColors->GetHudCounterOutline());
   x598_base_basewidget_message = x274_loadedFrmeBaseHud->FindWidget("basewidget_message");
+#ifdef TARGET_PC
+  xPortBaseRadarStuff = x274_loadedFrmeBaseHud->FindWidget(rstl::string_l("BaseWidget_RadarStuff"));
+#endif
   for (CGuiWidget* child = static_cast< CGuiWidget* >(x598_base_basewidget_message->ChildObject());
        child != nullptr; child = static_cast< CGuiWidget* >(child->NextSibling())) {
     child->SetDepthTest(false);
@@ -257,7 +288,6 @@ void CSamusHud::InitializeFrameGlueMutable(const CStateManager& mgr) {
     const CPlayerState& state = *mgr.GetPlayerState();
     const CPlayerGun& ballGun = *mgr.GetPlayer()->GetPlayerGun();
 #ifdef TARGET_PC
-    // Port: with infinite ammo the readout shows the capacity's worth (infinity as text).
     const int powerBombs = state.PortUsableAmount(CPlayerState::kIT_PowerBombs);
 #else
     const int powerBombs = state.GetItemAmount(CPlayerState::kIT_PowerBombs);
@@ -422,7 +452,17 @@ void CSamusHud::UpdateThreatAssessment(float dt, const CStateManager& mgr) {
   if (!x290_threatIntf.null()) {
     x290_threatIntf->SetThreatDistance(threatDistance);
   }
+#ifdef TARGET_PC
+  xPortThreatDistance = threatDistance;
+#endif
 }
+
+#ifdef TARGET_PC
+float CSamusHud::PortThreatLevel() const {
+  const float range = gpTweakGui->GetThreatRange();
+  return range > 0.f ? CMath::Clamp(0.f, 1.f - xPortThreatDistance / range, 1.f) : 0.f;
+}
+#endif
 
 CSamusHud::CSamusHud(const CStateManager& mgr)
 : x4_loadPhase(kLP_Zero)
@@ -500,9 +540,7 @@ CSamusHud::CSamusHud(const CStateManager& mgr)
 , x5d8_guiLights(4, nullptr)
 , x7ac_profileInfo(15, SProfileInfo()) {
 #ifdef TARGET_PC
-  // @ fn_801C5694: Trilogy's HUD panes read their text from STRG_Hud. It takes
-  // STRG_HudEngOnly instead when bit 4 of lbl_805C2768+0x20 is set (fn_800C9DEC). That flag is
-  // set outside the HUD and is not ported. Loaded before UpdateStateTransition builds the HUD.
+  PortVrHelmet::ClearMessage();
   if (PortDisc::IsTrilogy(PortDisc::Current())) {
     xPortHudStrings = rs_new TLockedToken< CStringTable >(gpSimplePool->GetObj("STRG_Hud"));
     sPortHudStrings = **xPortHudStrings;
@@ -521,7 +559,6 @@ CSamusHud::CSamusHud(const CStateManager& mgr)
   }
   x264_loadedFrmeHelmet = *x258_frmeHelmet;
   x274_loadedFrmeBaseHud = *x268_frmeBaseHud;
-  // In-game HUD frames opt into widescreen aspect matching (see CGuiCamera).
   if (x264_loadedFrmeHelmet->GetFrameCamera() != nullptr) {
     x264_loadedFrmeHelmet->GetFrameCamera()->SetAspectMatch(true);
   }
@@ -558,8 +595,6 @@ CSamusHud::~CSamusHud() {
   if (x3a4_damageSfx) {
     CSfxManager::RemoveEmitter(x3a4_damageSfx);
   }
-  // The looping HUD sounds keep playing after the HUD is gone unless they are
-  // stopped here, which leaves them droning across area and game transitions.
   if (x564_freeLookSfx) {
     CSfxManager::SfxStop(x564_freeLookSfx);
   }
@@ -635,7 +670,6 @@ void CSamusHud::UpdateVisorAndBeamMenus(float dt, const CStateManager& mgr) {
     x2a8_beamMenu->SetSelection(currentBeam, nextBeam, beamInterp);
     x2a8_beamMenu->SetPlayerHas(BuildPlayerHasBeams(mgr));
 #ifdef TARGET_PC
-    // PortVr: the VR beam wheel's hover lights that beam's box.
     x2a8_beamMenu->PortVrSetHighlight(PortVr::VrBeamWheelHoverBeam());
 #endif
   }
@@ -661,11 +695,6 @@ void CSamusHud::UpdateFreeLook(float dt, const CStateManager& mgr) {
     }
     x2e0_24_inFreeLook = inFreeLook;
   }
-  // The rotation loop is gated on this dot threshold. It is a cosine, so it
-  // must stay within [-1, 1]: 60 * 0.99999 * dt exceeds 1 whenever the frame
-  // time is over 16.67 ms, which makes the still camera look like it is
-  // rotating and latches the loop on forever. Mouse aim pins the dot at 1, so
-  // an unclamped threshold leaves the loop stuck.
   const float deltaFrames = rstl::min_val(1.f, 60.f * (0.99999f * dt));
   const float oldDot = x574_lookDeltaDot;
   const CVector3f direction = !fpCam ? x568_fpCamDir : fpCam->GetTransform().GetForward();
@@ -808,7 +837,6 @@ void CSamusHud::UpdateEnergy(float dt, const CStateManager& mgr, bool init) {
         const rstl::wstring name =
             rstl::wstring_l(gpStringTable->GetString(mgr.GetBossStringIdx()));
 #ifdef TARGET_PC
-        // @ fn_801C95A0: Trilogy hides the boss bar while a radial menu is open.
         x2b4_bossEnergyIntf->SetBossParams(PortRadialOpen() <= 0.f, name, bossEnergy, maxEnergy);
 #else
         x2b4_bossEnergyIntf->SetBossParams(true, name, bossEnergy, maxEnergy);
@@ -827,8 +855,6 @@ void CSamusHud::UpdateMissile(float dt, const CStateManager& mgr, bool init) {
   const CPlayerState& state = *mgr.GetPlayerState();
   const CPlayerGun::EMissileMode mode = gun.GetMissileMode();
 #ifdef TARGET_PC
-  // Port: infinite ammo reads as a full meter (CHudMissileInterface writes infinity), so
-  // no low-ammo warning; a toggle redraws the text even when the number stays.
   static bool sMissilesInfinite = false;
   const bool infinite = CPlayerState::PortInfiniteAmmo(CPlayerState::kIT_Missiles);
   if (infinite != sMissilesInfinite) {
@@ -870,8 +896,6 @@ void CSamusHud::UpdateBallMode(const CStateManager& mgr, bool init) {
   const CPlayerState& state = *mgr.GetPlayerState();
   const CPlayerGun& gun = *mgr.GetPlayer()->GetPlayerGun();
 #ifdef TARGET_PC
-  // Port: infinite ammo reads as the capacity's worth (CHudBallInterface writes infinity);
-  // a toggle redraws the text even when the number stays.
   static bool sPowerBombsInfinite = false;
   const bool infinite = CPlayerState::PortInfiniteAmmo(CPlayerState::kIT_PowerBombs);
   const bool redraw = infinite != sPowerBombsInfinite;
@@ -1144,16 +1168,11 @@ void CSamusHud::UpdateHudDamage(float dt, const CStateManager& mgr, uint helmetV
           ? (x3f0_damageFilterAmtInit - x3f4_damageFilterAmt) / (x3f0_damageFilterAmtInit - peak)
           : x3f4_damageFilterAmt / peak;
 #ifdef TARGET_PC
-  // Remastered's s10: the ramp before the gain, capped at 0.05 (fcsel 0xcad8a4).
   const float overrideMix = rstl::min_val(colorGain, 0.05f);
 #endif
   colorGain *= x3f8_damageFilterAmtGain;
   colorGain = CMath::Clamp(0.f, colorGain, 1.f);
 #ifdef TARGET_PC
-  // Remastered's UpdateHudDamage (0xcad714) takes the tint from its own colour tables (LDTA
-  // TweakGuiColorsMP1: foot 0x398 = (1, 0x3ececedd, 0x3ca0a0f5, 0x3e4ccccd), ball 0x3a8 =
-  // (1, 0x3ececedd, 0, 1), pulse 0x428 = (1, 0.25, 0, 1) x alpha 1), scales the tail of a short
-  // flash by 0.25, tests the summed alpha as a float and has no 0.75 ball factor.
   const bool remasteredTint =
       (x274_loadedFrmeBaseHud != nullptr && x274_loadedFrmeBaseHud->PortHasHudInterference()) ||
       (x288_loadedSelectedHud != nullptr && x288_loadedSelectedHud->PortHasHudInterference());
@@ -1186,9 +1205,6 @@ void CSamusHud::UpdateHudDamage(float dt, const CStateManager& mgr, uint helmetV
     }
 #endif
 #ifdef TARGET_PC
-    // Remastered: a visor effect override (steam, goo, Burrower...) turns the damage filter into
-    // the radial fan, its colours mixed towards the damage colour by s10. s11 adds the pulser
-    // (hud+0x234, read as x3ec (unverified)) to the clamped gain.
     const PortVisorOverrides::State& vo = mgr.PortVisorOverrideManager();
     const float s11 = CMath::Clamp(0.f, colorGain + x3ec_damageLightPulser, 1.f);
     if (remasteredTint && s11 != 1.f && PortVisorOverrides::HasDamageTintOverride(vo)) {
@@ -1209,7 +1225,6 @@ void CSamusHud::UpdateHudDamage(float dt, const CStateManager& mgr, uint helmetV
 #ifdef TARGET_PC
   } else if (remasteredTint &&
              PortVisorOverrides::HasDamageTintOverride(mgr.PortVisorOverrideManager())) {
-    // Not damaged: the override alone, as a Multiply fan {c0 VEMC, c1 VESC, c2 VETC}.
     const PortVisorOverrides::State& vo = mgr.PortVisorOverrideManager();
     x3a8_camFilter.PortSetRadialFilter(CCameraFilterPass::kFT_Multiply, CColor::White(),
                                        vo.live[1], vo.live[0], vo.live[2]);
@@ -1341,6 +1356,10 @@ void CSamusHud::UpdateStateTransition(float dt, const CStateManager& mgr) {
     if (x278_selectedHud.valid()) {
       if (x278_selectedHud->TryCache() && x278_selectedHud->GetObject()->GetIsFinishedLoading()) {
         x288_loadedSelectedHud = x278_selectedHud->GetObject();
+#ifdef TARGET_PC
+        xPortScanEnergyStuff = x288_loadedSelectedHud->FindWidget("basewidget_energystuff");
+        xPortScanEnergyWord = x288_loadedSelectedHud->FindWidget("textpane_energyword");
+#endif
         if (x288_loadedSelectedHud->GetFrameCamera() != nullptr) {
           x288_loadedSelectedHud->GetFrameCamera()->SetAspectMatch(true);
           x288_loadedSelectedHud->GetFrameCamera()->SetHudScaled(true);
@@ -1415,8 +1434,6 @@ void CSamusHud::Update(float dt, const CStateManager& mgr, uint helmetVis, bool 
     morphFactor = 1.f - mgr.GetPlayer()->GetMorphBallTransitionFactor();
     break;
   }
-  // The ball view's letterbox is a 4:3 design; below 4:3 (where the HUD spreads over the full
-  // height) or with PortDebug::BallBars off, the world keeps filling the screen.
   const float vpWidth = static_cast< float >(CGraphics::GetViewportWidth());
   const float vpHeight = static_cast< float >(CGraphics::GetViewportHeight());
   const bool narrow = vpHeight > 0.f && vpWidth < vpHeight * (4.f / 3.f) * 0.999f;
@@ -1520,9 +1537,6 @@ void CSamusHud::Update(float dt, const CStateManager& mgr, uint helmetVis, bool 
     x2b4_bossEnergyIntf->SetAlpha(1.f - messageTextAlpha);
   }
 #ifdef TARGET_PC
-  // @ fn_801C95A0 801C9BA8..801C9CBC: Trilogy also fades the energy warning under a message,
-  // by min(1 - message alpha, deco text alpha - radial menu alpha), the radial alpha being the
-  // larger open fraction of the two menus.
   if (!x28c_energyIntf.null()) {
     x28c_energyIntf->SetAlpha(PortDisc::IsTrilogy(PortDisc::Current())
                                   ? rstl::min_val(1.f - messageTextAlpha,
@@ -1630,22 +1644,29 @@ void CSamusHud::Update(float dt, const CStateManager& mgr, uint helmetVis, bool 
     }
   }
 #ifdef TARGET_PC
-  // Issue #144: the X-Ray, Thermal and Scan HUDs can have their own Visor Opacity, read every
-  // frame so a change in the port's settings shows at once.
   if (!x29c_decoIntf.null()) {
     x29c_decoIntf->UpdateHudAlpha();
   }
   const float hudAlpha = gpGameState->GameOptions().GetActiveHudAlpha(mgr);
+  PortVr::VrPadState vrPad;
+  if (PortVr::VrPadOwnsPort0()) vrPad = PortVr::GetVrPadState();
+  xPortVrMenuFade = vrPad.visor_zone ? rstl::min_val(1.f, xPortVrMenuFade + 6.f * dt)
+                                     : rstl::max_val(0.f, xPortVrMenuFade - 6.f * dt);
+  xPortVrBeamFade = vrPad.weapon_panel ? rstl::min_val(1.f, xPortVrBeamFade + 6.f * dt)
+                                       : rstl::max_val(0.f, xPortVrBeamFade - 6.f * dt);
+  const bool vrHelmetHud = PortVrHelmet::HudShown();
+  const float vrMenu = vrHelmetHud ? xPortVrMenuFade : 1.f;
+  const float vrBeam = vrHelmetHud ? xPortVrBeamFade : 1.f;
   if (!x2a4_visorMenu.null()) {
-    x2a4_visorMenu->UpdateHudAlpha(hudAlpha * (gpGameState->GameOptions().GetSwapBeamControls()
-                                                   ? transitionFactor
-                                                   : x2f0_visorBeamMenuAlpha));
+    x2a4_visorMenu->UpdateHudAlpha(hudAlpha * vrMenu *
+                                   (gpGameState->GameOptions().GetSwapBeamControls() ? transitionFactor
+                                                                                    : x2f0_visorBeamMenuAlpha));
     x2a4_visorMenu->Update(dt, false);
   }
   if (!x2a8_beamMenu.null()) {
-    x2a8_beamMenu->UpdateHudAlpha(hudAlpha * (gpGameState->GameOptions().GetSwapBeamControls()
-                                                  ? x2f0_visorBeamMenuAlpha
-                                                  : transitionFactor));
+    x2a8_beamMenu->UpdateHudAlpha(hudAlpha * vrBeam *
+                                  (gpGameState->GameOptions().GetSwapBeamControls() ? x2f0_visorBeamMenuAlpha
+                                                                                   : transitionFactor));
     x2a8_beamMenu->Update(dt, false);
   }
 #else
@@ -1663,7 +1684,6 @@ void CSamusHud::Update(float dt, const CStateManager& mgr, uint helmetVis, bool 
   }
 #endif
 #ifdef TARGET_PC
-  // Trilogy: the radial menus update after the other HUD parts, visor then beam (fn_801C95A0).
   {
     const bool radial = PortDisc::IsTrilogy(PortDisc::Current()) && PortDebug::RadialMenus();
     if (radial) {
@@ -1679,8 +1699,6 @@ void CSamusHud::Update(float dt, const CStateManager& mgr, uint helmetVis, bool 
     }
     PortRadial::SetState(radial, radial && xPortRadial[0]->IsOpen(),
                          radial && xPortRadial[1]->IsOpen());
-    // fn_80075B58 (running, first-person camera) + fn_801878D4. The input tick reads this one
-    // HUD update late; the retail check runs in the same frame.
     const CPlayer& player = *mgr.GetPlayer();
     const bool ready = radial && mgr.GetGameState() == CStateManager::kGS_Running &&
                        mgr.GetCameraManager()->IsInFPCamera() &&
@@ -1781,7 +1799,6 @@ bool CSamusHud::sPortTintFolded = false;
 void CSamusHud::PortSetTintFolded(bool folded) { sPortTintFolded = folded; }
 
 bool CSamusHud::PortCompositeRemastered() const {
-  // The Remastered HUD frames are the "Remastered mode" test (see UpdateHudDamage).
   const bool remastered =
       (x274_loadedFrmeBaseHud != nullptr && x274_loadedFrmeBaseHud->PortHasHudInterference()) ||
       (x288_loadedSelectedHud != nullptr && x288_loadedSelectedHud->PortHasHudInterference());
@@ -1793,9 +1810,6 @@ bool CSamusHud::PortCompositeTint(float rgba[4]) const {
   if (!PortCompositeRemastered() || !x3a8_camFilter.PortAddColor(color)) {
     return false;
   }
-  // Slot A: UberPost material 0007259 adds clamp(c).rgb * clamp(c).a in the composite (kb:
-  // build/mpr/kb/topic/visorfx-damage-tint-steam-overrides.md). Slot B, the radial fan, is
-  // PortCompositeRadial.
   rgba[0] = color.GetRed();
   rgba[1] = color.GetGreen();
   rgba[2] = color.GetBlue();
@@ -1804,8 +1818,6 @@ bool CSamusHud::PortCompositeTint(float rgba[4]) const {
 }
 
 bool CSamusHud::PortCompositeRadial(float c0[4], float c1[4], float c2[4]) const {
-  // Slot B: the radial filter (shape 0xd, the VE overrides' gradient) is always consumed by the
-  // UberPost composite (shader 00075d2); Remastered never draws it on its own.
   return PortCompositeRemastered() && x3a8_camFilter.PortRadialGradient(c0, c1, c2);
 }
 #endif
@@ -1816,7 +1828,6 @@ void CSamusHud::Draw(const CStateManager& mgr, float alpha, uint helmetVis, bool
     return;
   }
 #ifdef TARGET_PC
-  // DYIN is set below, for this draw only.
   struct PortDyinReset {
     ~PortDyinReset() { CCubeMaterial::sPortHudDyin[0] = CCubeMaterial::sPortHudDyin[1] = 0.f; }
   } portDyinReset;
@@ -1839,7 +1850,6 @@ void CSamusHud::Draw(const CStateManager& mgr, float alpha, uint helmetVis, bool
     x51c_camFilter2.Draw();
     if (targetingManager) {
 #ifdef TARGET_PC
-      // PortVr: the reticle sits on its target in the world, not on the helmet.
       AuroraSetStereoDrawRoute(AURORA_STEREO_ROUTE_WORLD);
 #endif
       x8_targetingMgr.Draw(mgr, false);
@@ -1860,12 +1870,7 @@ void CSamusHud::Draw(const CStateManager& mgr, float alpha, uint helmetVis, bool
     if (helmetVis < 5) {
       if (alpha < 1.f) {
 #ifdef TARGET_PC
-        // Remastered's HUD fades in through its interference material, driven by DYIN = (1 -
-        // alpha, random), not by a full-screen filter; the random is the display's own so the
-        // simulation's stays untouched. Retail's HUD keeps the filter.
         static CRandom16 sPortStaticRandom(0x4455);
-        // Scanned on every fade frame (no cache), so a frame whose models are still loading,
-        // a reloaded frame or a HUD type switch is never judged stale.
         const bool remasteredHud =
             (x274_loadedFrmeBaseHud != nullptr && x274_loadedFrmeBaseHud->PortHasHudInterference()) ||
             (x288_loadedSelectedHud != nullptr && x288_loadedSelectedHud->PortHasHudInterference());
@@ -1880,21 +1885,24 @@ void CSamusHud::Draw(const CStateManager& mgr, float alpha, uint helmetVis, bool
                                       CColor::White(), nullptr, 1.f - alpha);
       }
 #ifdef TARGET_PC
-      // PortVr: the morph ball's HUD is laid out for the whole picture (its
-      // frame camera is orthographic), so head-locked it would cover each
-      // eye's image and put its gauges at the edges of the lenses. The headset
-      // lays it, and the base frame drawn with it (hint messages), on a
-      // screen ahead instead: placed where the head faces when the ball's
-      // HUD comes up and then held with the ball's camera (held by
-      // CInGameGuiManager::PortVrRefreshPausedScreens), or with vr_floating_hud
-      // a detached plane that eases toward the headset's full pose.
       const bool vrBallScreen = PortVrBallHudShown();
       if (vrBallScreen) {
         AuroraSetStereoDrawRoute(PortVr::VrFloatingHud() ? AURORA_STEREO_ROUTE_FLOATING_HUD
                                                          : AURORA_STEREO_ROUTE_ANCHORED_SCREEN);
       }
 #endif
+#ifdef TARGET_PC
+      const bool helmetOn = PortVrHelmet::HudShown();
+      const bool helmetHud = helmetOn && x2bc_nextState != kHS_Scan;
+      static PortHiddenWidgets hidden;
+      if (helmetOn && !helmetHud && x288_loadedSelectedHud != nullptr) {
+        hidden.Hide(xPortScanEnergyStuff);
+        hidden.Hide(xPortScanEnergyWord);
+      }
+      if (x288_loadedSelectedHud != nullptr && !helmetHud) {
+#else
       if (x288_loadedSelectedHud != nullptr) {
+#endif
         if (mgr.GetPlayer()->GetDeathTime() > 0.f) {
           if (mgr.GetPlayer()->GetMorphballTransitionState() != CPlayer::kMS_Unmorphed) {
             const CGuiWidgetDrawParms parms(
@@ -1914,12 +1922,25 @@ void CSamusHud::Draw(const CStateManager& mgr, float alpha, uint helmetVis, bool
         currentTime = timer.GetElapsedMicros();
         x7ac_profileInfo[5].x8_drawUsec = currentTime - previousTime;
       }
+#ifdef TARGET_PC
+      hidden.Restore();
+      const bool baseFrame = !helmetOn || xPortVrMenuFade > 0.f || xPortVrBeamFade > 0.f;
+      if (helmetOn && baseFrame && x274_loadedFrmeBaseHud != nullptr) {
+        hidden.Hide(x598_base_basewidget_message);
+        hidden.Hide(xPortBaseRadarStuff);
+      }
+      if (x274_loadedFrmeBaseHud != nullptr && baseFrame) {
+#else
       if (x274_loadedFrmeBaseHud != nullptr) {
+#endif
         x274_loadedFrmeBaseHud->Draw(CGuiWidgetDrawParms::sDefaultDrawParms);
         const u64 previousTime = currentTime;
         currentTime = timer.GetElapsedMicros();
         x7ac_profileInfo[6].x8_drawUsec = currentTime - previousTime;
       }
+#ifdef TARGET_PC
+      hidden.Restore();
+#endif
 #ifdef TARGET_PC
       if (vrBallScreen) {
         AuroraSetStereoDrawRoute(AURORA_STEREO_ROUTE_HEAD_LOCKED);
@@ -1927,7 +1948,12 @@ void CSamusHud::Draw(const CStateManager& mgr, float alpha, uint helmetVis, bool
 #endif
     }
   }
-  if (!x29c_decoIntf.null() && x2cc_preLoadCountdown == 0) {
+#ifdef TARGET_PC
+  const bool helmetHudShown = PortVrHelmet::HudShown();
+#else
+  const bool helmetHudShown = false;
+#endif
+  if (!x29c_decoIntf.null() && x2cc_preLoadCountdown == 0 && (!helmetHudShown || x2bc_nextState == kHS_Scan)) {
     x29c_decoIntf->Draw();
     const u64 previousTime = currentTime;
     currentTime = timer.GetElapsedMicros();
@@ -1935,7 +1961,7 @@ void CSamusHud::Draw(const CStateManager& mgr, float alpha, uint helmetVis, bool
   }
   bool firstPerson = x2bc_nextState >= kHS_Combat && x2bc_nextState <= kHS_Scan;
   if (firstPerson) {
-    if (hudVis && helmetVis != 0 && helmetVis < 5) {
+    if (hudVis && helmetVis != 0 && helmetVis < 5 && !helmetHudShown) {
       float t = mgr.GetPlayerState()->GetCurrentVisor() == CPlayerState::kPV_Combat
                     ? mgr.GetPlayerState()->GetVisorTransitionFactor()
                     : 0.f;
@@ -1947,7 +1973,6 @@ void CSamusHud::Draw(const CStateManager& mgr, float alpha, uint helmetVis, bool
     gpRender->SetDepthReadWrite(true, true);
   }
 #ifdef TARGET_PC
-  // Trilogy draws the radial menus last.
   for (int i = 0; i < 2; ++i) {
     if (!xPortRadial[i].null()) {
       xPortRadial[i]->Draw();
@@ -2203,17 +2228,12 @@ void CSamusHud::PortPresentHudLag(bool present, bool mouseLookFree) const {
   }
   SPortHudLag blend = cur;
   if (cur.lag) {
-    // #97: with mouse look free the world camera keeps this tick's rotation
-    // (CCameraManager::GetCurrentCameraTransform), so the X-ray and thermal
-    // reticle's lag rotation must not be slerped toward the previous tick or
-    // it moves against the world at every sim step.
     if (!mouseLookFree) {
       blend.rotation = CQuaternion::Slerp(prev.rotation, cur.rotation, t);
       blend.inverse = CQuaternion::Slerp(prev.inverse, cur.inverse, t);
     }
     blend.offset = prev.offset + (cur.offset - prev.offset) * t;
   }
-  // A turn of more than ~30 degrees in a tick is a snap (respawn, warp): keep it.
   float dyaw = cur.yaw - prev.yaw;
   if (dyaw > M_PIF) {
     dyaw -= 2.f * M_PIF;
@@ -2269,6 +2289,16 @@ void CSamusHud::UpdateCameraDebugSettings() {
 }
 
 void CSamusHud::SetMessage(const rstl::wstring& text, const CHUDMemoParms& info) {
+#ifdef TARGET_PC
+  {
+    const std::string line = PortVrHelmet::AtlasText(text.data(), static_cast< size_t >(text.size()));
+    float seconds = info.GetDisplayTime();
+    if (info.IsHintMemo() && seconds <= 0.f) {
+      seconds = 1.0e6f;
+    }
+    PortVrHelmet::ShowMessage(info.IsFadeOutOnly() ? nullptr : line.c_str(), seconds, !info.IsClearMemoWindow());
+  }
+#endif
   bool visible = x598_base_basewidget_message->GetIsVisible();
   if (!visible || info.IsHintMemo()) {
     if (info.IsFadeOutOnly()) {

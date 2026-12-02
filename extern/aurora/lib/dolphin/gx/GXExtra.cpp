@@ -18,21 +18,13 @@
 #include <vector>
 
 namespace {
-// GXPortSetDrawIdMode: the frame must reach the screen as the draws made it, so the post-processing and
-// the volumetric fog are left out.
 bool sDrawIdMode = false;
 
-// Port: a PBR draw sets all of its probe, cube, ambient, volume, tone and material state
-// per surface, and neighbouring surfaces almost always repeat it. The processor already
-// ignores a repeat, so a repeat is not written at all; that saves a few hundred FIFO bytes
-// per surface. These are only ever written from the game thread, and never recorded into a
-// display list (which a skipped write would leave out).
 template <typename T>
 struct LastPBRWrite {
   T value{};
   bool valid = false;
 
-  // True when `now` is what was written last; otherwise remembers it.
   bool repeats(const T& now) {
     if (valid && std::memcmp(&value, &now, sizeof(T)) == 0) {
       return true;
@@ -98,23 +90,18 @@ struct PBRMaterialWrite {
   f32 bareGain;
   u32 debugView;
 };
-} // namespace
+}
 
 namespace {
-// GXPortPostCompositeAdd's colour, for the next HDR scene post only (game thread).
 f32 sPostAdd[4] = {};
-// GXPortPostCompositeRadial's c0, c1, c2, likewise; sPostRadialOn false: none.
 f32 sPostRadial[3][4] = {};
 bool sPostRadialOn = false;
-// GXPortPostCompositeMultiply's colour; sPostMultiply[3] 0: none.
 f32 sPostMultiply[4] = {};
 
 aurora::gfx::bloom::Params post_process_params(GXBool bloom, f32 threshold, const f32 tints[5][3],
                                                const f32 tone[3][4], u32 gradeA, u32 gradeB, f32 gradeWeight,
                                                f32 exposure) {
   aurora::gfx::bloom::Params params{};
-  // Cost tests 12 and 14 price the bloom and the depth reload after the break; 15 always reloads
-  // the depth, to price clearing it when the HUD doesn't need it.
   const u32 costTest = GXGetPBRCostTest();
   params.bloom = bloom && costTest != 12 ? 1 : 0;
   if (costTest == 14) {
@@ -132,7 +119,6 @@ aurora::gfx::bloom::Params post_process_params(GXBool bloom, f32 threshold, cons
   params.gradeA = gradeA;
   params.gradeB = gradeB;
   params.gradeWeight = gradeWeight;
-  // Row 0's w is unused: the exposure it carried went to GXPortMeasureScene, so `exposure` is ignored.
   params.tone[0][3] = 0.f;
   return params;
 }
@@ -141,8 +127,6 @@ bool write_post_process(const aurora::gfx::bloom::Params& params) {
   if (!aurora::gfx::bloom::ensure_task()) {
     return false;
   }
-  // Through the FIFO: recording it directly would first wait for the FIFO thread to finish
-  // everything the frame has drawn so far.
   static_assert(sizeof(params) == 53 * sizeof(u32));
   u32 words[53];
   std::memcpy(words, &params, sizeof(words));
@@ -152,7 +136,7 @@ bool write_post_process(const aurora::gfx::bloom::Params& params) {
   }
   return true;
 }
-} // namespace
+}
 
 extern "C" {
 void GXPortPostCompositeAdd(const f32 rgba[4]) {
@@ -186,7 +170,6 @@ void GXPortPostCompositeMultiply(const f32 rgb[3]) {
 
 GXBool GXPortPostProcessScene(GXBool bloom, f32 threshold, const f32 tints[5][3], const f32 tone[3][4], u32 gradeA,
                               u32 gradeB, f32 gradeWeight, f32 exposure) {
-  // The EFB the copies saw is about to change target (the HDR scene ends here).
   __GXPortInvalidateCopySerial();
   f32 add[4];
   std::memcpy(add, sPostAdd, sizeof(add));
@@ -201,7 +184,6 @@ GXBool GXPortPostProcessScene(GXBool bloom, f32 threshold, const f32 tints[5][3]
   if (sDrawIdMode) {
     return true;
   }
-  // Cost test 10 skips the post's work, not the scene's conversion: bloom and grades off.
   const bool noPost = GXGetPBRCostTest() == 10;
   auto params = noPost ? post_process_params(false, threshold, tints, tone, 0, 0, 0.f, 0.f)
                        : post_process_params(bloom, threshold, tints, tone, gradeA, gradeB, gradeWeight, exposure);
@@ -216,7 +198,6 @@ GXBool GXPortVolumetricFog(const GXPortFogParams* fog) {
   if (fog == nullptr || GXGetPBRCostTest() == 10 || sDrawIdMode || fog->fog[0] <= 0.f) {
     return true;
   }
-  // No density anywhere: the fog or a region must add some.
   bool dense = fog->fog[3] > 0.f;
   for (u32 i = 0; i < fog->regionCount && i < 8; ++i) {
     dense = dense || fog->regions[i][6][0] > 0.f;
@@ -269,8 +250,10 @@ GXBool GXPortXRayPass(const f32 p[8][4], const f32 tone[3][4], const f32 depthRa
 
 GXBool GXPortSetThermalLut(const u8* rgba, u32 size) { return aurora::gfx::thermal::set_lut(rgba, size); }
 
+GXBool GXPortThermalPostAvailable() { return aurora::gfx::thermal::post_available(); }
+
 GXBool GXPortThermalPass(const f32 tone[3][4], const f32 v[4], const f32 r[4]) {
-  if (!aurora::gfx::thermal::ensure_task()) {
+  if (!aurora::gfx::thermal::post_available() || !aurora::gfx::thermal::ensure_task()) {
     return false;
   }
   aurora::gfx::thermal::Params params{};
@@ -287,10 +270,6 @@ GXBool GXPortThermalPass(const f32 tone[3][4], const f32 v[4], const f32 r[4]) {
 }
 
 GXBool GXPortSceneHdr(GXBool on) {
-  // A switch changes what an EFB copy holds (the HDR scene's light or the display EFB) without one being
-  // made, so the game thread's copy caches must not take an earlier copy for this one. Every request
-  // counts, refused or not, and whatever the FIFO later makes of it: a spare recopy is only a copy.
-  // (The switch back to the display EFB at the post, GXPortPostProcessScene, invalidates it the same way.)
   __GXPortInvalidateCopySerial();
   if (on && (sDrawIdMode || !aurora::webgpu::scene_hdr_supported())) {
     return false;
@@ -300,7 +279,6 @@ GXBool GXPortSceneHdr(GXBool on) {
   return true;
 }
 
-// The mode last written, for the game thread (the FIFO state is read on the render thread).
 static u8 sShadowCasterMode = 0;
 
 GXBool GXPortPauseSceneHdr(void) {
@@ -325,7 +303,6 @@ void GXPortSetShadowCasterOnly(GXBool on) {
 
 u8 GXPortGetShadowCasterMode() { return sShadowCasterMode; }
 
-// The last shadow frame, for GXPortShadowBoxCasts and GXPortGetShadowInfo on the game thread.
 static struct {
   f32 worldToView[3][4];
   aurora::gfx::shadow::cascade::Frustum frustum{};
@@ -508,7 +485,6 @@ u32 GXGetPBRCostTest() { return sPBRCostTest; }
 
 void GXSetPBR(GXBool enable) {
   GX_WRITE_AURORA(GX_AURORA_SET_PBR);
-  // Tests 10 to 15 are outside the shading.
   const bool shading = sPBRCostTest <= 9 || sPBRCostTest == 16;
   GX_WRITE_U8(enable ? static_cast<u8>(1 + (shading ? sPBRCostTest : 0)) : 0);
 }
@@ -652,7 +628,6 @@ void GXSetPBRMaterial(const f32 emissive[3], const f32 backlight[3], f32 heightB
 }
 
 void GXCreatePBRCube(u32 id, u32 size, u32 mipCount, const void* texels, u32 length) {
-  // The processor frees the copy.
   auto* copy = new std::vector<u8>(static_cast<const u8*>(texels), static_cast<const u8*>(texels) + length);
   GX_WRITE_AURORA(GX_AURORA_CREATE_PBR_CUBE);
   GX_WRITE_U32(id);
@@ -702,7 +677,6 @@ void GXSetPBRAmbient(const f32 rows[6][3], f32 mode) {
 }
 
 void GXCreatePBRVolume(u32 id, u32 sizeX, u32 sizeY, u32 sizeZ, const void* texels, u32 length) {
-  // The processor frees the copy.
   auto* copy = new std::vector<u8>(static_cast<const u8*>(texels), static_cast<const u8*>(texels) + length);
   GX_WRITE_AURORA(GX_AURORA_CREATE_PBR_VOLUME);
   GX_WRITE_U32(id);
@@ -764,7 +738,6 @@ u32 GXCreatePBRLightmap(u32 width, u32 height, u32 layers, GXPBRLightmapFormat f
   }
   static std::atomic<u32> sNextLightmap{1};
   const u32 id = sNextLightmap.fetch_add(1);
-  // The processor frees the copy.
   auto* copy = new std::vector<u8>(static_cast<const u8*>(data), static_cast<const u8*>(data) + bytes);
   GX_WRITE_AURORA(GX_AURORA_CREATE_PBR_LIGHTMAP);
   GX_WRITE_U32(id);
@@ -815,7 +788,6 @@ void GXSetPBRLightmapAttr(GXAttr attr) {
 }
 
 void GXSetPBRBrdfLut(const void* texels, u32 length) {
-  // The processor frees the copy.
   auto* copy = new std::vector<u8>;
   if (texels != nullptr && length == 256) {
     copy->assign(static_cast<const u8*>(texels), static_cast<const u8*>(texels) + length);

@@ -49,7 +49,6 @@ using webgpu::g_device;
 using webgpu::g_instance;
 using webgpu::g_queue;
 
-// Set once when the device is created (webgpu::initialize); see resources.hpp.
 bool g_noCompute = false;
 bool g_vertexFetchTexture = false;
 
@@ -66,9 +65,7 @@ enum class BufferMapState {
 
 FrameBufferSizes g_bufferSizes;
 std::array<std::atomic<uint64_t>, 4> g_stagingGrowthWant{};
-// aurora_reserve_frame_buffers() asked for the held limits; begin_frame takes them.
 std::atomic<bool> g_reserveHeldFrameBuffers{false};
-// They were taken: a re-initialisation (device loss) keeps them.
 bool g_heldFrameBuffersTaken = false;
 constexpr uint32_t StorageGrowthCapScale = 6;
 std::array<wgpu::Buffer, StagingBufferCount> g_stagingBuffers;
@@ -80,7 +77,6 @@ uint64_t g_nextFrameId = 1;
 render_worker::FrameSlotPool g_frameSlots{FrameSlotCount};
 render_worker::FrameSlotPool g_stagingSlots{StagingBufferCount};
 
-// The uniform buffer is bound as a MaxUniformSize window, and some passes bind more of it.
 constexpr uint64_t MinDeviceUniformSize = 64u << 10;
 
 struct SharedBuffer {
@@ -105,12 +101,8 @@ const std::array<SharedBuffer, 4> SharedBuffers{{
      "storage"},
 }};
 
-// Texture vertex fetch: one fetch texture row is 4096 R32Uint texels (16 KiB), so a buffer's
-// bytes are its size / 16 KiB rows of the texture the shaders read it through.
 constexpr uint32_t FetchTextureWidth = 4096;
 
-// The allocation size a shared buffer needs: whole fetch texture rows for the kinds the shaders
-// read as textures, so its texture covers it exactly.
 uint64_t fetch_aligned_buffer_size(StagingKind kind, uint64_t bytes) noexcept {
   if (!g_vertexFetchTexture || (kind != StagingKind::Vertex && kind != StagingKind::Storage)) {
     return bytes;
@@ -118,7 +110,6 @@ uint64_t fetch_aligned_buffer_size(StagingKind kind, uint64_t bytes) noexcept {
   return AURORA_ALIGN(bytes, FetchTextureRowBytes);
 }
 
-// Creates the fetch texture mirroring `kind`'s device buffer of `bytes` bytes.
 void create_fetch_texture(StagingKind kind, uint64_t bytes) {
   const bool vertex = kind == StagingKind::Vertex;
   wgpu::Texture& texture = vertex ? g_resources.vertexFetchTexture : g_resources.storageFetchTexture;
@@ -127,7 +118,6 @@ void create_fetch_texture(StagingKind kind, uint64_t bytes) {
   const uint64_t rows = AURORA_ALIGN(bytes, FetchTextureRowBytes) / FetchTextureRowBytes;
   const uint32_t maxRows = g_resources.limits.maxTextureDimension2D;
   if (maxRows != 0 && rows > maxRows) {
-    // The shaders address the data by row, so it cannot go in a smaller texture.
     FATAL("{} needs {} rows of {} bytes, more than this device's maxTextureDimension2D of {}; "
           "lower frameBufferScale or leave AURORA_VERTEX_FETCH_TEXTURE unset",
           label, rows, FetchTextureRowBytes, maxRows);
@@ -182,8 +172,6 @@ void create_uniform_bind_group() {
   };
   g_resources.uniformBindGroup = g_device.CreateBindGroup(&bindGroupDescriptor);
   {
-    // The uniform with the eye clips after it (gx::MultiviewClip, EyeClipImmediate),
-    // or the eye pair under multiview.
     const std::array multiviewEntries{
         wgpu::BindGroupEntry{
             .binding = 0,
@@ -205,6 +193,7 @@ struct RuntimeDrawType {
   std::string label;
   DrawCallback draw = nullptr;
   void* userdata = nullptr;
+  bool replayPerEye = false;
   uint32_t generation = 1;
 };
 
@@ -228,7 +217,6 @@ std::vector<RuntimeEncoderTaskType> g_runtimeEncoderTaskTypes;
 std::vector<uint32_t> g_freeEncoderTaskTypeSlots;
 std::mutex g_runtimeTypeMutex;
 
-// Requires g_runtimeTypeMutex held.
 const RuntimeDrawType* find_runtime_draw_type_locked(DrawTypeId id) {
   const auto idx = draw_type_index(id);
   if (id == InvalidDrawType || idx >= g_runtimeDrawTypes.size()) {
@@ -241,7 +229,6 @@ const RuntimeDrawType* find_runtime_draw_type_locked(DrawTypeId id) {
   return &slot;
 }
 
-// Requires g_runtimeTypeMutex held.
 const RuntimeEncoderTaskType* find_runtime_encoder_task_type_locked(EncoderTaskId id) {
   const auto idx = draw_type_index(id);
   if (id == InvalidEncoderTask || idx >= g_runtimeEncoderTaskTypes.size()) {
@@ -384,7 +371,7 @@ void map_staging_buffer(size_t slot, bool releaseSlotOnCompletion = false) {
         }
       });
 }
-} // namespace
+}
 
 const FrameBufferSizes& frame_buffer_sizes() noexcept { return g_bufferSizes; }
 
@@ -412,7 +399,7 @@ std::optional<RegisteredDrawType> find_runtime_draw_type(DrawTypeId id) {
   if (slot == nullptr) {
     return std::nullopt;
   }
-  return RegisteredDrawType{.draw = slot->draw, .userdata = slot->userdata};
+  return RegisteredDrawType{.draw = slot->draw, .userdata = slot->userdata, .replayPerEye = slot->replayPerEye};
 }
 
 std::optional<RegisteredEncoderTaskType> find_runtime_encoder_task_type(EncoderTaskId id) {
@@ -465,7 +452,7 @@ void upload_fetch_texture_rows(const wgpu::CommandEncoder& encoder, StagingKind 
   encoder.CopyBufferToTexture(&source, &destination, &size);
 }
 
-} // namespace detail
+}
 
 wgpu::Device device() noexcept { return g_device; }
 
@@ -493,8 +480,6 @@ static RenderTargetLayout efb_render_target_layout(const webgpu::TextureWithSamp
   return layout;
 }
 
-// The target EFB passes draw into now: the HDR scene while it is active (set_scene_hdr), else the
-// display EFB. color_format() stays the surface format either way.
 RenderTargetLayout scene_render_target_layout() noexcept {
   return efb_render_target_layout(scene_hdr_active() ? webgpu::g_sceneHdr : webgpu::g_frameBuffer);
 }
@@ -522,6 +507,7 @@ DrawTypeId register_draw_type(const DrawTypeDescriptor& desc) {
   slot.label = desc.label != nullptr ? desc.label : "";
   slot.draw = desc.draw;
   slot.userdata = desc.userdata;
+  slot.replayPerEye = desc.replayPerEye;
   return make_draw_type_id(idx, slot.generation);
 }
 
@@ -535,6 +521,7 @@ void unregister_draw_type(DrawTypeId type) noexcept {
   slot.label.clear();
   slot.draw = nullptr;
   slot.userdata = nullptr;
+  slot.replayPerEye = false;
   ++slot.generation;
   g_freeDrawTypeSlots.push_back(idx);
 }
@@ -589,21 +576,12 @@ void initialize() {
     g_presentTimes.clear();
   }
   render_worker::initialize();
-  // This appears to take a while and blocks the render thread for periods of time
-  // render_worker::set_event_pump([] {
-  //   if (g_instance) {
-  //     g_instance.ProcessEvents();
-  //   }
-  // });
   depth_peek::initialize();
   tex_copy_conv::initialize();
   tex_palette_conv::initialize();
 
-  // For uniform & storage buffer offset alignments
   g_device.GetLimits(&g_resources.limits);
 
-  // The vertex and array buffers are bound whole as storage, and one staging buffer holds
-  // a frame of everything, so the scale stops where the device does.
   {
     const uint64_t maxBinding = g_resources.limits.maxStorageBufferBindingSize;
     const uint64_t maxBuffer = g_resources.limits.maxBufferSize;
@@ -613,8 +591,6 @@ void initialize() {
           .scale = scale,
           .vertex = std::max(VertexBufferSize * scale, MinVertexBufferSize),
           .uniform = scale > 1 ? UniformBufferSize * 2 : UniformBufferSize,
-          // Not scaled: the heaviest room measured drew 0.1 MiB of indices, and each
-          // scaled MiB here costs one per staging buffer plus the device copy.
           .index = IndexBufferSize,
           .storage = StorageBufferSize * scale,
       };
@@ -626,9 +602,7 @@ void initialize() {
     if (scale != std::max<uint32_t>(g_config.frameBufferScale, 1)) {
       Log.warn("Frame buffer scale {} is beyond this device, using {}", g_config.frameBufferScale, scale);
     }
-    // The arrays can be scaled apart from the rest: frameStorageScale 0 follows the scale.
     uint32_t storageScale = g_config.frameStorageScale != 0 ? g_config.frameStorageScale : scale;
-    // Test hook: start the growable storage smaller to force an overflow.
     if (g_config.frameStorageScale == 0) {
       if (const char* start = std::getenv("AURORA_STORAGE_START_SCALE")) {
         storageScale = std::max<uint32_t>(1, std::min<uint32_t>(storageScale, std::strtoul(start, nullptr, 10)));
@@ -646,8 +620,6 @@ void initialize() {
     if (storageScale != wantedStorageScale) {
       Log.warn("Frame storage scale {} is beyond this device, using {}", wantedStorageScale, storageScale);
     }
-    // Unless the scale was pinned, an overflow can double the staging storage later, up to
-    // 6x. The device buffer sets that much aside now so the resident region stays put.
     g_bufferSizes.storageReserve = g_bufferSizes.storage;
     g_bufferSizes.storageCap = 0;
     if (g_config.frameStorageScale == 0 && g_config.residentGeometryMiB != 0) {
@@ -665,9 +637,6 @@ void initialize() {
         g_bufferSizes.storageReserve = g_bufferSizes.storageCap;
       }
     }
-    // The vertices likewise: a frame drawing skinned models twice more (the Remastered suit
-    // shell) went past 2x with the room geometry kept resident. Only the limit moves; the
-    // device and staging buffers still grow to it when a frame needs more.
     uint64_t vertexReserve = g_bufferSizes.vertex;
     if (g_config.frameStorageScale == 0 && g_config.residentGeometryMiB != 0) {
       for (uint32_t capScale = StorageGrowthCapScale; capScale > scale; --capScale) {
@@ -683,14 +652,10 @@ void initialize() {
     for (auto& want : g_stagingGrowthWant) {
       want.store(0, std::memory_order_release);
     }
-    // The resident regions follow a frame's data in the device buffers, which are bound
-    // whole, so they take what the device leaves after it: two fifths each to vertices and
-    // arrays, a fifth to indices.
     const uint64_t resident = uint64_t(g_config.residentGeometryMiB) * 1024 * 1024;
     if (resident != 0) {
       const auto fit = [](uint64_t want, uint64_t frame, uint64_t limit) -> uint64_t {
         const uint64_t room = limit > frame ? limit - frame : 0;
-        // Offsets into it are u32, and every allocation is 256-aligned.
         return std::min({want, room, uint64_t(UINT32_MAX) - frame}) & ~uint64_t(255);
       };
       const uint64_t bound = std::min(maxBinding, maxBuffer);
@@ -701,10 +666,6 @@ void initialize() {
                g_bufferSizes.residentVertex >> 20, g_bufferSizes.residentStorage >> 20,
                g_bufferSizes.residentIndex >> 20);
     }
-    // What a frame can hold is what is sized above (the device buffers' per-frame part). The
-    // staging buffers, which there are StagingBufferCount of, start smaller unless the scale
-    // was pinned: a frame that needs more spills (see SpillBuffer), and the arrays' staging
-    // storage grows after an overflow where it can.
     g_bufferSizes.maxVertex = vertexReserve;
     g_bufferSizes.maxUniform = g_bufferSizes.uniform;
     g_bufferSizes.maxIndex = g_bufferSizes.index;
@@ -719,37 +680,23 @@ void initialize() {
       g_bufferSizes.storage = std::min(g_bufferSizes.storage, StartStorageSize);
       g_bufferSizes.textureUpload = StartTextureUploadSize;
     }
-    // Test hook: AURORA_STAGING_START_KIB=<n> sets the vertex, uniform, index and storage
-    // staging buffers to n KiB (at most their frame limit) to force the spill path.
     if (const char* kib = std::getenv("AURORA_STAGING_START_KIB")) {
       const uint64_t size = std::max<uint64_t>(256, (std::strtoull(kib, nullptr, 10) << 10) & ~uint64_t(255));
-      const char* maskEnv = std::getenv("AURORA_STAGING_START_MASK"); // bits: 1 vertex, 2 uniform, 4 index, 8 storage
+      const char* maskEnv = std::getenv("AURORA_STAGING_START_MASK");
       const unsigned mask = maskEnv != nullptr ? unsigned(std::strtoul(maskEnv, nullptr, 0)) : 0xFu;
       if (mask & 1u) g_bufferSizes.vertex = std::min(g_bufferSizes.maxVertex, size);
       if (mask & 2u) g_bufferSizes.uniform = std::min(g_bufferSizes.maxUniform, size);
       if (mask & 4u) g_bufferSizes.index = std::min(g_bufferSizes.maxIndex, size);
       if (mask & 8u) g_bufferSizes.storage = std::min(g_bufferSizes.maxStorage, size);
     }
-    // The growable cap is relative to the staging size, so it keeps its meaning; but a cap the
-    // staging storage already has is no cap.
     if (g_bufferSizes.storageCap != 0 && g_bufferSizes.storageCap <= g_bufferSizes.storage) {
       g_bufferSizes.storageCap = 0;
     }
-    // The device buffers' per-frame part starts where staging does, unless the scale was pinned,
-    // and grows like it when a frame needs more (grow_frame_buffer). The uniform one holds at
-    // least the bound window. Android takes the full frame limit up front: a mid-frame grow
-    // there was followed by a device loss on an Adreno 618 (issue #165), and with robustness
-    // off nothing catches a bad access.
-    // AURORA_FULL_DEVICE_BUFFERS=1 takes the Android path elsewhere, to test it.
 #if defined(__ANDROID__)
     const bool fullDeviceBuffers = true;
 #else
     const bool fullDeviceBuffers = std::getenv("AURORA_FULL_DEVICE_BUFFERS") != nullptr;
 #endif
-    // Taking those limits whole costs memory a game without room geometry never uses, so
-    // frameBuffersDeferred runs at what a scale of 1 takes until aurora_reserve_frame_buffers()
-    // (reserve_held_frame_buffers, between two frames, never mid-frame). Once taken they stay
-    // taken over a device loss.
     if (fullDeviceBuffers && g_config.frameBuffersDeferred && !g_config.frameBuffersPinned &&
         !g_heldFrameBuffersTaken && g_config.residentGeometryMiB == 0 &&
         std::getenv("AURORA_STAGING_START_KIB") == nullptr) {
@@ -814,8 +761,6 @@ void initialize() {
     const uint64_t storageBytes = g_bufferSizes.base(StagingKind::Storage) + g_bufferSizes.deviceStorage;
     create_fetch_texture(StagingKind::Vertex, vertexBytes);
     create_fetch_texture(StagingKind::Storage, storageBytes);
-    // The new buffers are zeroed, and a read past the data has to see that (the storage buffers
-    // read 0 there), so the textures start as their copies rather than as undefined content.
     const wgpu::CommandEncoderDescriptor encoderDescriptor{
         .label = "Vertex fetch textures",
     };
@@ -840,8 +785,6 @@ void initialize() {
   }
 
   {
-    // The vertex and storage data as either whole read-only storage buffers or, in texture vertex
-    // fetch mode, textures the shaders textureLoad words from (resources.hpp).
     const auto makeEntry = [](uint32_t binding, wgpu::ShaderStage visibility) {
       wgpu::BindGroupLayoutEntry entry{
           .binding = binding,
@@ -861,7 +804,6 @@ void initialize() {
       }
       return entry;
     };
-    // Vertex data, then storage data.
     const std::array layoutEntries{makeEntry(0, wgpu::ShaderStage::Vertex),
                                    makeEntry(1, wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Fragment)};
     const wgpu::BindGroupLayoutDescriptor layoutDesc{
@@ -875,7 +817,6 @@ void initialize() {
 
   {
     constexpr std::array layoutEntries{
-        // Uniform buffer (dynamic offset)
         wgpu::BindGroupLayoutEntry{
             .binding = 0,
             .visibility = wgpu::ShaderStage::Vertex | wgpu::ShaderStage::Fragment,
@@ -901,6 +842,7 @@ void initialize() {
   rmlui::initialize_pipeline();
 #endif
   initialize_pipeline_cache();
+  thermal::initialize();
 }
 
 void shutdown() {
@@ -1022,9 +964,6 @@ void request_staging_growth(StagingKind kind, uint64_t peak) noexcept {
 
 void grow_frame_buffer(StagingKind kind, uint64_t need, const wgpu::CommandEncoder& encoder) {
   ZoneScopedN("Grow frame buffer");
-  // On the render worker, after everything queued before: what this frame encoded so far reads
-  // the old buffer, then the copy makes the new one hold all of it (resident region included,
-  // which stays at the same offsets) before anything encoded later reads or writes it.
   render_worker::enqueue_work([kind, need, &encoder] {
     const auto& shared = SharedBuffers[static_cast<size_t>(kind)];
     uint64_t& device = kind == StagingKind::Vertex    ? g_bufferSizes.deviceVertex
@@ -1049,8 +988,6 @@ void grow_frame_buffer(StagingKind kind, uint64_t need, const wgpu::CommandEncod
     current = std::move(buffer);
     device = grown;
     if (g_vertexFetchTexture && (kind == StagingKind::Vertex || kind == StagingKind::Storage)) {
-      // The fetch texture is the new buffer, so it is the size of the buffer rather than of the
-      // part in use; the buffer copy above already put the old contents at the same offsets.
       create_fetch_texture(kind, base + grown);
       upload_fetch_texture_rows(encoder, kind, 0, base + grown);
     }
@@ -1059,19 +996,15 @@ void grow_frame_buffer(StagingKind kind, uint64_t need, const wgpu::CommandEncod
     } else if (kind != StagingKind::Index) {
       create_static_bind_group();
     }
-    // Cached bind groups that hold the old buffer are no longer looked up; drop them soon so
-    // the old buffer goes too.
     expire_unused_bind_groups_soon();
   });
   render_worker::synchronize();
 }
 
 namespace {
-// Grows the staging buffers a frame spilled out of, once every frame in flight is done with them.
 void grow_staging(const std::array<uint64_t, 4>& want) {
   ZoneScopedN("Grow staging");
   render_worker::synchronize();
-  // Holding every staging slot means no frame or pending map uses a buffer.
   for (size_t n = 0; n < StagingBufferCount; ++n) {
     while (true) {
       if (const auto slot = g_stagingSlots.try_acquire()) {
@@ -1102,7 +1035,6 @@ void grow_staging(const std::array<uint64_t, 4>& want) {
     kinds[k].size = grown;
   }
   for (size_t i = 0; i < g_stagingBuffers.size(); ++i) {
-    // A buffer still mapping completes with an error; wait it out before replacing it.
     while (g_mappingStates[i].load(std::memory_order_acquire) == BufferMapState::Mapping) {
       wait_for_gpu_progress(std::chrono::milliseconds{1});
     }
@@ -1122,9 +1054,6 @@ void grow_staging(const std::array<uint64_t, 4>& want) {
   }
 }
 
-// Takes the limits frameBuffersDeferred held back. With every staging slot held no frame is in
-// flight, so the device buffers are replaced whole at the new limits between two frames, with
-// nothing of any frame to copy: the mid-frame grow lost an Adreno 618's device (issue #165).
 void reserve_held_frame_buffers() {
   ZoneScopedN("Reserve frame buffers");
   auto& s = g_bufferSizes;
@@ -1173,7 +1102,6 @@ void reserve_held_frame_buffers() {
     }
     create_uniform_bind_group();
     create_static_bind_group();
-    // Cached bind groups that hold the old buffers are no longer looked up.
     expire_unused_bind_groups_soon();
   });
   render_worker::synchronize();
@@ -1183,7 +1111,7 @@ void reserve_held_frame_buffers() {
   Log.info("Frame buffers: took the held limits, device {}/{}/{}/{} MiB (vertex/uniform/index/storage)",
            s.deviceVertex >> 20, s.deviceUniform >> 20, s.deviceIndex >> 20, s.deviceStorage >> 20);
 }
-} // namespace
+}
 
 bool begin_frame() {
   ZoneScoped;
@@ -1202,7 +1130,6 @@ bool begin_frame() {
   if (g_reserveHeldFrameBuffers.exchange(false, std::memory_order_acq_rel)) {
     reserve_held_frame_buffers();
   }
-  // pace_frame_start();
   const size_t frameSlot = acquire_frame_slot();
   const auto stagingSlot = acquire_mapped_staging_buffer();
   if (!stagingSlot) {
@@ -1326,7 +1253,7 @@ float calculate_fps() noexcept {
   }
   return static_cast<float>(g_presentTimes.size() - 1) / elapsed;
 }
-} // namespace aurora::gfx
+}
 
 const AuroraStats* aurora_get_stats() { return &aurora::gfx::detail::resources().stats; }
 

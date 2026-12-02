@@ -11,27 +11,24 @@
 class CFinalInput;
 
 class CGameCamera : public CActor {
-  friend struct PortEntitySchema; // save-state field schema (platform/include/port_entity_schema.h)
+  friend struct PortEntitySchema;
 public:
   CGameCamera(const TUniqueId uid, const bool active, const rstl::string& name,
               const CEntityInfo& info, const CTransform4f& xf, const float fov, const float nearZ,
               const float farZ, const float aspect, const TUniqueId watchedId,
               const bool disableInput, const int controllerIdx);
 
-  // CEntity
   ~CGameCamera() override;
   DECLARE_TYPES_MATCH_OR_ACCEPT;
   void AcceptScriptMsg(EScriptObjectMessage msg, TUniqueId uid, CStateManager& mgr) override;
   void SetActive(const bool active) override;
 
-  // CGameCamera
   virtual void ProcessInput(const CFinalInput&, CStateManager& mgr) = 0;
   virtual void Reset(const CTransform4f&, CStateManager& mgr) = 0;
 
   const CMatrix4f& GetPerspectiveMatrix() const;
   CVector3f ConvertToScreenSpace(const CVector3f& vec) const;
   CTransform4f ValidateCameraTransform(const CTransform4f& newXf, const CTransform4f& oldXf);
-  // ShouldTryRender__11CGameCameraCFv
   void SkipFovInterpolation();
 
   TUniqueId GetWatchedObject() const { return xe8_watchedObject; }
@@ -40,26 +37,24 @@ public:
     x15c_currentFov = fov;
     x170_24_perspDirty = true;
   }
+#ifdef TARGET_PC
+  float GetNearClipDistance() const {
+    return sPortNearClip > 0.f && sPortNearClip < x160_znear ? sPortNearClip : x160_znear;
+  }
+  static void PortSetNearClip(float units) { sPortNearClip = units; }
+  static float sPortNearClip;
+#else
   float GetNearClipDistance() const { return x160_znear; }
+#endif
   float GetFarClipDistance() const { return x164_zfar; }
   void InterpolateFOV(float start, float fov, float time, float delayTime);
   void UpdatePerspective(float dt);
   int GetControllerNumber() const { return x16c_controllerIdx; }
   const bool DisablesInput() const { return x170_25_disablesInput; }
 #ifdef TARGET_PC
-  // Port: the aspect can change mid-level (Options row, window resize), and every camera is
-  // built with the default aspect, so follow it instead of the value cached at construction.
-  // A stale aspect culls actors in the widened margins, which then stop animating.
   float GetAspectRatio() const;
-  // Port: the vertical FOV to draw with. Below 4:3 the game keeps its 4:3 horizontal extent
-  // and widens the vertical FOV instead of squeezing the view into a slice ("Vert+"). Cinematic
-  // cameras already derive their vertical FOV from a horizontal one and the live aspect.
   static float VertPlusFov(float fov, float aspect);
-  // How far, per unit of view depth, the first-person arm cannon moves down so it stays on the
-  // screen's bottom edge as at 4:3 when the view is Vert+ widened (0 at 4:3 and wider), for a
-  // gun drawn at the (unwidened) vertical FOV gunFov.
   static float VertPlusGunDrop(float gunFov, float aspect);
-  // FOV before the Vert+ widening, for blending into cameras that get widened.
   float GetUnwidenedFov() const;
   float GetRenderFov() const {
     return x170_26_fovIsFitted ? x15c_currentFov : VertPlusFov(x15c_currentFov, GetAspectRatio());
@@ -84,6 +79,7 @@ protected:
   bool x170_25_disablesInput : 1;
 #ifdef TARGET_PC
   bool x170_26_fovIsFitted : 1;
+  mutable float xPortBuiltNear = -1.f;
 #endif
   float x174_delayTime;
   float x178_perspInterpRemTime;
@@ -93,4 +89,4 @@ protected:
 };
 CHECK_SIZEOF(CGameCamera, (VERSION >= VERSION_GM8P_00 ? 0x198 : 0x188))
 
-#endif // _CGAMECAMERA
+#endif

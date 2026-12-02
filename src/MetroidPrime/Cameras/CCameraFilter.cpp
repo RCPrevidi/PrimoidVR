@@ -309,16 +309,9 @@ void CCameraFilterPass::DrawWideScreen(const CColor& color, const CTexture* tex,
 }
 
 namespace {
-// `DrawRandomStatic` samples a random main-memory address on GameCube to produce
-// noise. The port's renderer dereferences the texture source, so hand it a real
-// scratch buffer of noise instead of a fake address. Like the original
-// (`((rand() + 0x1f) & ~0x1f) + 0x8000`), each call starts at a different
-// 32-byte aligned offset so the static animates.
 void* RandomStaticTextureData() {
   constexpr int kMaxWidth = 642;
   constexpr int kMaxHeight = 482;
-  // IA4 sources are consumed tiled (8x4 texels), so the renderer reads the
-  // rounded-up extent rather than width * height.
   constexpr uint kMaxOffset = ((RAND_MAX & 0x7fff) + 0x1f) & ~0x1f;
   constexpr uint kMaxSize = ((kMaxWidth + 7) & ~7) * ((kMaxHeight + 3) & ~3) + kMaxOffset;
   alignas(32) static uchar sBuffer[kMaxSize];
@@ -333,13 +326,16 @@ void* RandomStaticTextureData() {
       memcpy(sBuffer + i, &state, sizeof(state));
     }
   }
-  // A fresh offset every frame would make aurora cache a new texture per frame
-  // for 600 frames (over 300 MiB within a minute near a drone, issue #107), so
-  // the static cycles through a few fixed offsets instead.
   constexpr int kSlots = 8;
   return sBuffer + (rand() % kSlots) * ((kMaxOffset / kSlots) & ~0x1fu);
 }
-} // namespace
+}
+
+#ifdef TARGET_PC
+void CCameraFilterPass::PortLoadRandomStatic() {
+  CGraphics::LoadDolphinSpareTexture(642, 482, GX_TF_IA4, RandomStaticTextureData(), GX_TEXMAP0);
+}
+#endif
 
 void CCameraFilterPass::DrawRandomStatic(const CColor& color, float alpha, bool cookieCutterDepth) {
   rstl::pair< CVector2f, CVector2f > vp = gpRender->SetViewportOrtho(true, 0.f, 1.f);
@@ -387,7 +383,6 @@ void CCameraFilterPass::Draw() const {
   float t = GetT(x4_nextType == kFT_Passthru);
   CTexture* tex = x24_texObj.null() ? nullptr : **x24_texObj;
 #ifdef TARGET_PC
-  // Port: scripted cutscene letterbox; without it the shot fills the screen below 16:9.
   if (x8_shape == kFS_CinemaBars && !PortDebug::CinemaBars()) {
     return;
   }
@@ -434,11 +429,6 @@ bool CCameraFilterPass::PortRadialGradient(float c0[4], float c1[4], float c2[4]
   return true;
 }
 
-// DrawFullScreenTintedRadialGradient 0xfaf650, outside the HDR composite: 16 triangles, apex c0
-// at the centre, rim c1 at (6.25 sin a, 3.6 cos a) in NDC. Remastered draws it only folded into
-// the UberPost composite (shader 00075d2: frame * c2 + fan.rgb * fan.a, whatever the filter
-// type); this fixed-function fallback (the free camera) adds the fan the same way and has no c2
-// term (unverified).
 void CCameraFilterPass::PortDrawRadialGradient() const {
   if (!xPortGradientEngaged || x0_curType == kFT_Passthru) {
     return;
@@ -560,7 +550,6 @@ void CCameraFilterPass::DrawFilterShape(EFilterShape shape, const CColor& color,
     break;
   case kFS_CinemaBars:
 #ifdef TARGET_PC
-    // PortVr: bars glued to the view are not drawn in the headset.
     if (PortVr::VrRemoveCinematicBars()) {
       break;
     }
@@ -575,8 +564,6 @@ void CCameraFilterPass::DrawFilterShape(EFilterShape shape, const CColor& color,
     break;
   }
 }
-
-// CCameraBlurPass functions
 
 CCameraBlurPass::CCameraBlurPass()
 : x0_paletteTex(rstl::optional_object_null())
@@ -700,8 +687,6 @@ void CCameraBlurPass::Draw() const {
     data = static_cast< uchar* >(CGraphics::GetDolphinSpareBuffer());
   }
 
-  // Port: copy the whole viewport rather than 640x448, so the X-ray and blur
-  // passes also cover the sides of a widescreen frame buffer.
   ushort width = static_cast< ushort >(CGraphics::GetViewport().mWidth);
   ushort height = static_cast< ushort >(CGraphics::GetViewport().mHeight);
   if (x10_curType != kBT_XRay) {
@@ -715,9 +700,6 @@ void CCameraBlurPass::Draw() const {
     mPersistentWidth = width;
     mPersistentHeight = height;
   } else {
-    // The pause screen keeps showing this copy with the world no longer drawn.
-    // If the aspect changed since, load it at the size it was taken at (and let
-    // the quad stretch it): at the new size it matches no copy and reads black.
     width = mPersistentWidth;
     height = mPersistentHeight;
 #endif
@@ -737,7 +719,6 @@ void CCameraBlurPass::Draw() const {
     CGraphics::LoadDolphinSpareTexture(width, height, fmt, data, CGraphics::kSpareBufferTexMapID);
   }
 
-  // TODO: demo map shows CGraphics::GetViewport(int&, int&, int&, int&)
   const CViewport& viewport = CGraphics::GetViewport();
   float vWidth = static_cast< float >(viewport.mWidth);
   float vHeight = static_cast< float >(viewport.mHeight);
@@ -752,10 +733,6 @@ void CCameraBlurPass::Draw() const {
   gpRender->SetModelMatrix(CTransform4f::Identity());
 
   if (x10_curType == kBT_XRay) {
-    // Keep the retail four-tap blur, sampling each eye's own palette image.
-    // Only the base-image squeeze/warp is omitted in immersive VR. The
-    // authored UV orientation below is important: framebuffer V runs opposite
-    // to this orthographic draw's Y, so a conventional quad flips the image.
     float imageScale = 0.9f;
 #ifdef TARGET_PC
     if (PortVr::VrImmersive()) {
@@ -915,7 +892,7 @@ void CCameraBlurPass::Draw() const {
         offsetX = 0.0;
       } else {
         float angle = 6.2831855f * static_cast< float >(i - 1) / 6.f;
-        offsetX = (x1c_curValue / vWidth) * cos(angle); // Port: was / 640.f
+        offsetX = (x1c_curValue / vWidth) * cos(angle);
       }
       float fOffsetX = static_cast< float >(offsetX);
       double offsetY;
@@ -923,7 +900,7 @@ void CCameraBlurPass::Draw() const {
         offsetY = 0.0;
       } else {
         float angle = 6.2831855f * static_cast< float >(i - 1) / 6.f;
-        offsetY = (x1c_curValue / vHeight) * sin(angle); // Port: was / 448.f
+        offsetY = (x1c_curValue / vHeight) * sin(angle);
       }
       float fOffsetY = static_cast< float >(offsetY);
       float mtx[2][4] = {
@@ -971,7 +948,6 @@ void CCameraBlurPass::Draw() const {
 }
 
 void CCameraBlurPass::GetFbCopy(GXTexFmt fmt, uchar* buf) const {
-  // Port: size the copy from the viewport (see Draw), not a fixed 640x448.
   const CViewport& viewport = CGraphics::GetViewport();
   const u16 width = static_cast< u16 >(viewport.mWidth);
   const u16 height = static_cast< u16 >(viewport.mHeight);
@@ -995,10 +971,6 @@ void CCameraBlurPass::GetFbCopy(GXTexFmt fmt, uchar* buf) const {
 void CCameraBlurPass::AllocatePersistentFbTexture() {
   GXGetTexBufferSize(320, 224, GX_TF_RGB565, GX_FALSE, 0);
 #ifdef TARGET_PC
-  // Its own address: copies resolve by address to the latest one there, and the
-  // Remastered glass copies the scene into the spare buffer each frame (helmet
-  // included), so the pause screen's held copy would load that one, at another
-  // size, and read black (#208).
   static uchar sPersistentBuf[640 * 448] ATTRIBUTE_ALIGN(32);
   x30_persistentBuf = sPersistentBuf;
 #else

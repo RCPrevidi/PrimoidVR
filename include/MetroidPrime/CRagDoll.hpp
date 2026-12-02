@@ -26,6 +26,14 @@ public:
   void SetNoOverTimer(bool b) { x68_28_noOverTimer = b; }
   void SetContinueSmallMovements(bool b) { x68_27_continueSmallMovements = b; }
   uint GetImpactCount() const { return x4c_impactCount; }
+#ifdef TARGET_PC
+  void PortAddVelocity(const CVector3f& velocity, float dt) {
+    const CVector3f step = velocity * dt;
+    for (int i = 0; i < x4_particles.size(); ++i) {
+      x4_particles[i].x14_prevPos = x4_particles[i].x14_prevPos - step;
+    }
+  }
+#endif
 
 protected:
   class CRagDollParticle {
@@ -74,12 +82,12 @@ protected:
   };
   class CRagDollJointConstraint {
     friend class CRagDoll;
-    CRagDollParticle* x0_p1;  // Shoulder plane 0
-    CRagDollParticle* x4_p2;  // Shoulder plane 1
-    CRagDollParticle* x8_p3;  // Shoulder plane 2
-    CRagDollParticle* xc_p4;  // Shoulder
-    CRagDollParticle* x10_p5; // Elbow
-    CRagDollParticle* x14_p6; // Wrist
+    CRagDollParticle* x0_p1;
+    CRagDollParticle* x4_p2;
+    CRagDollParticle* x8_p3;
+    CRagDollParticle* xc_p4;
+    CRagDollParticle* x10_p5;
+    CRagDollParticle* x14_p6;
   public:
     CRagDollJointConstraint(CRagDollParticle* p1, CRagDollParticle* p2, CRagDollParticle* p3,
                             CRagDollParticle* p4, CRagDollParticle* p5, CRagDollParticle* p6)
@@ -140,4 +148,4 @@ protected:
 };
 CHECK_SIZEOF(CRagDoll, 0x6c)
 
-#endif // _CRAGDOLL
+#endif

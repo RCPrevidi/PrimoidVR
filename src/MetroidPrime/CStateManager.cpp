@@ -14,6 +14,7 @@
 #endif
 #include "port_third_person.h"
 #include "port_third_person_body.h"
+#include "port_cannon_anim.h"
 #include "port_photo.h"
 #include "port_pipeline_context.h"
 #include "port_discord.h"
@@ -145,17 +146,21 @@
 
 #include "Kyoto/CFrameDelayedKiller.hpp"
 #include "MetroidPrime/ScriptObjects/CHUDBillboardEffect.hpp"
+#ifdef TARGET_PC
+#include <dolphin/gx/GXAurora.h>
+#endif
+
+#ifdef TARGET_PC
+bool PortVrDashInvulnerable();
+#endif
 
 const int gkPVSEnabled = 1;
 
 #ifdef TARGET_PC
-// Tick generation (CActor::PortTickGeneration) of the last TickSimTime.
 static uint sPortSimTimeGeneration = 0;
-// The room environments' ice darkeners still to fire (PortRoomEnv::IceDarkeners), by area: armed
-// when the area has loaded and its room environment is in memory, dropped when it unloads.
 struct SPortIceDarkenerArea {
   bool armed = false;
-  std::vector< float > remaining;  // seconds left; < 0 once fired
+  std::vector< float > remaining;
 };
 static std::map< uint, SPortIceDarkenerArea > sPortIceDarkeners;
 #endif
@@ -201,13 +206,10 @@ static const float skBombAboveWaterMags[2] = {0.65f, 0.75f};
 static float nextShake = 0.f;
 static char init = 0;
 
-} // namespace
+}
 
 static s64 sPreRenderStepTime;
 
-// Port: Archipelago pre_scan_elevators, randomprime's autoEnabledElevators.
-// The relays wait here until the seed's slot_data says whether to activate
-// them; the editor id guards against a unique id reused after an unload.
 namespace {
 struct SPortElevatorHolo {
   TUniqueId uid;
@@ -230,30 +232,22 @@ void PortPreScanElevators(CStateManager& mgr) {
     if (ent == nullptr || !(ent->GetEditorId() == holo.editorId))
       continue;
     if (ent->IsScriptingBlocked()) {
-      sPortElevatorHolos.push_back(holo); // its area is not live yet
+      sPortElevatorHolos.push_back(holo);
       continue;
     }
     PortLog::Write("archipelago: pre-scanned elevator relay %08X\n", holo.editorId.Value());
     mgr.DeliverScriptMsg(ent, kInvalidUniqueId, kSM_Activate);
   }
 }
-} // namespace
+}
 
 void PortQueueElevatorHolo(TUniqueId uid, TEditorId editorId) {
-  // Rooms keep loading while the slot_data is late; one hologram per elevator
-  // room bounds this in practice, the cap only against a server that never
-  // answers.
   if (sPortElevatorHolos.size() >= 64)
     sPortElevatorHolos.erase(sPortElevatorHolos.begin());
   SPortElevatorHolo holo = {uid, editorId};
   sPortElevatorHolos.push_back(holo);
 }
 
-// Port: randomized games' Artifact Temple (with the script patch in
-// PortSkipCutscenes::PatchArea). Once per room load, fire what the totem
-// cinematic's end fired: the found artifacts' totems light up and the hint
-// timer starts. With all twelve found, the cinematic's trigger arms, since
-// the cinematic's end is what starts the final boss.
 namespace {
 CEntity* PortTempleObject(CStateManager& mgr, uint id) {
   const CStateManager::TIdListResult found = mgr.GetIdListForScript(TEditorId(id));
@@ -263,18 +257,8 @@ CEntity* PortTempleObject(CStateManager& mgr, uint id) {
   return ent != nullptr && !ent->IsScriptingBlocked() ? ent : nullptr;
 }
 
-// Port: a debug teleport skips the triggers that start a room's music (the
-// player lands on the spawn point, not in the door triggers), and a world
-// warp's ~CWorld has already stopped every stream. Play the music the area's
-// nearest trigger would have started. Rooms with none get the first looping
-// music any of their objects plays, or else the first looping music object
-// they hold (an elevator room's track is started from another room). A world
-// warp keeps the previous track through ~CWorld, as an elevator ride does,
-// and stops it only if the destination room has no music at all.
 bool sPortWarpMusicPending = false;
 
-// The active streamed music or MIDI `ent` plays from `state` (any state when
-// `anyState`), or null.
 CEntity* PortPlayedMusic(CStateManager& mgr, const CEntity& ent, EScriptObjectState state,
                          bool anyState) {
   const rstl::vector< SConnection >& conns = ent.GetConnectionList();
@@ -341,12 +325,8 @@ bool PortStartAreaMusic(CStateManager& mgr) {
   mgr.DeliverScriptMsg(best, kInvalidUniqueId, kSM_Play);
   return true;
 }
-} // namespace
+}
 
-// Port: a save-state load (PortSaveState) quits like a world warp and then
-// places Samus away from the spawn point, so it keeps the track the same way
-// and starts the area's music once she is placed. With none found, the old
-// track plays on in the same world and stops in another.
 bool sPortStateLoadMusic = false;
 bool sPortStateLoadSameWorld = false;
 
@@ -365,13 +345,10 @@ void PortStartStateLoadMusic(CStateManager& mgr) {
     CStreamAudioManager::StopAll();
 }
 
-// The room restore played the saved music itself.
 void PortEndStateLoadMusic() { sPortStateLoadMusic = false; }
 
 namespace {
 
-// Unique ids repeat across state managers (a world restart builds the room
-// again with the same ids), so the constructor clears these too.
 TUniqueId sPortTempleLit = kInvalidUniqueId;
 TUniqueId sPortTempleArmed = kInvalidUniqueId;
 
@@ -384,10 +361,8 @@ void PortArtifactTemple(CStateManager& mgr) {
   CEntity* relay = nullptr;
   if (PortSkipCutscenes::Forced() && mgr.GetWorld() != nullptr &&
       mgr.GetWorld()->IGetWorldAssetId() == CAssetId(0x39F2DE28))
-    relay = PortTempleObject(mgr, 0x04100574); // Relay One Shot Out
+    relay = PortTempleObject(mgr, 0x04100574);
   if (relay == nullptr) {
-    // The room is gone; a later load (even one that happens to reuse these
-    // ids) starts over.
     PortResetArtifactTemple();
     return;
   }
@@ -396,11 +371,11 @@ void PortArtifactTemple(CStateManager& mgr) {
     sPortTempleLit = relay->GetUniqueId();
     PortLog::Write("randomizer: lighting the Artifact Temple totems\n");
     mgr.DeliverScriptMsg(relay, kInvalidUniqueId, kSM_SetToZero);
-    CEntity* truth = PortTempleObject(mgr, 0x00100125); // Relay Show Progress 1
+    CEntity* truth = PortTempleObject(mgr, 0x00100125);
     if (truth != nullptr && state.HasPowerUp(CPlayerState::kIT_Truth))
       mgr.DeliverScriptMsg(truth, kInvalidUniqueId, kSM_SetToZero);
   }
-  CEntity* trigger = PortTempleObject(mgr, 0x50100470); // Trigger - Progress Cinema
+  CEntity* trigger = PortTempleObject(mgr, 0x50100470);
   if (trigger == nullptr || trigger->GetUniqueId() == sPortTempleArmed)
     return;
   int held = 0;
@@ -413,11 +388,8 @@ void PortArtifactTemple(CStateManager& mgr) {
   sPortTempleArmed = trigger->GetUniqueId();
   mgr.DeliverScriptMsg(trigger, kInvalidUniqueId, kSM_Activate);
 }
-} // namespace
+}
 
-// Port: Discord Rich Presence. The world and area name tables load through the
-// resource pool only while presence is on, and go with the manager, since a
-// world change retires the PAKs they come from.
 namespace {
 struct SPortPresenceNames {
   CAssetId worldId;
@@ -427,15 +399,13 @@ struct SPortPresenceNames {
   std::string worldName;
   std::string areaName;
   int wait;
-  int loading; // checks spent waiting for a name to load
+  int loading;
 
   SPortPresenceNames()
   : worldId(kInvalidAssetId), areaId(kInvalidAssetId), wait(0), loading(0) {}
 };
 SPortPresenceNames* sPortPresence = nullptr;
 
-// Starts loading `id` into `token` when it changed; fills `name` once loaded.
-// Returns false while it is still loading.
 bool PortPresenceName(CAssetId id, CAssetId& loadedId,
                       rstl::optional_object< TCachedToken< CStringTable > >& token,
                       std::string& name) {
@@ -468,7 +438,6 @@ void PortPresenceTick(const CStateManager& mgr) {
     sPortPresence = new SPortPresenceNames;
   }
   SPortPresenceNames& names = *sPortPresence;
-  // Twice a second is plenty: Discord takes an update every few seconds at most.
   if (names.wait-- > 0) {
     return;
   }
@@ -484,7 +453,6 @@ void PortPresenceTick(const CStateManager& mgr) {
   const bool areaReady =
       PortPresenceName(area != nullptr ? area->IGetStringTableAssetId() : kInvalidAssetId,
                        names.areaId, names.area, names.areaName);
-  // Keep the last line up while a new name loads, but not forever.
   if (!(worldReady && areaReady) && names.loading++ < 10) {
     return;
   }
@@ -496,7 +464,6 @@ void PortPresenceTick(const CStateManager& mgr) {
   info.worldId = static_cast<uint32_t>(world->IGetWorldAssetId());
   info.percent = state.CalculateItemCollectionPercentage();
   info.hard = gpGameState->GetHardMode();
-  // Rounded up, so a sliver of energy doesn't read as 0.
   const float hp = state.GetHealthInfo().GetHP();
   info.energy = static_cast<int>(hp);
   if (static_cast<float>(info.energy) < hp) {
@@ -507,7 +474,7 @@ void PortPresenceTick(const CStateManager& mgr) {
   }
   PortDiscord::SetGame(info);
 }
-} // namespace
+}
 
 class CLightPredicate {
 public:
@@ -560,10 +527,8 @@ CStateManager::CStateManager(const rstl::ncrc_ptr< CScriptMailbox >& mailbox,
 , x904_gameState(kGS_Running)
 , xb3c_initPhase(kIP_LoadWorld)
 
-// based on map, uses the call with the count.
 , xb84_camFilterPasses(CCameraFilterPass())
 
-// TODO: should not be inlined, but the constructor above is inlined
 , xd14_camBlurPasses(kCFS_Max, CCameraBlurPass())
 
 , xeec_hintIdx(-1)
@@ -771,8 +736,6 @@ CStateManager::CStateManager(const rstl::ncrc_ptr< CScriptMailbox >& mailbox,
 }
 
 CStateManager::~CStateManager() {
-  // The overlay and console read this pointer between ticks, including on the
-  // title screen after a quit freed the manager.
   if (PortDebug::StateManager() == this) {
     PortDebug::SetStateManager(nullptr);
   }
@@ -783,17 +746,12 @@ CStateManager::~CStateManager() {
   delete sPortPresence;
   sPortPresence = nullptr;
   sPortIceDarkeners.clear();
-  // The Remastered rooms of the last areas drawn are freed only when a frame loads others;
-  // without this they stayed on the GPU through the title screen and the next world's load.
   PortRoomEnv::SetLoadedAreas(nullptr, 0);
   PortRoomGeo::SetLoadedAreas(nullptr, 0);
   PortRoomLiquid::SetLoadedAreas(nullptr, 0);
-  // Likewise the port's own model holders: their tokens would keep this world's models in
-  // gpSimplePool past the teardown, and the next world would take them for its own (a mod
-  // switched off in between: models whose texture files no PAK serves any more).
   PortWorldHolders::Release();
   CMemory::OffsetFakeStatics(
-      -(x808_objectLists.size() * sizeof(CObjectList) + 0x11c)); // TODO what is this 11c?
+      -(x808_objectLists.size() * sizeof(CObjectList) + 0x11c));
   x88c_rumbleManager->HardStopAll();
   x880_envFxManager->Cleanup();
 
@@ -1027,7 +985,6 @@ void CStateManager::BuildNearList(TEntityList& nearList, const CVector3f& pos, c
 
 void CStateManager::AreaLoaded(TAreaId aid) {
 #ifdef TARGET_PC
-  // PORT: a save state's room state carries what the mailbox's messages did (see RoomRestoreOwnsArea).
   if (!PortSaveState::RoomRestoreOwnsArea(*this, aid.Value()))
 #endif
     x8bc_mailbox->SendMsgs(aid, *this);
@@ -1260,8 +1217,6 @@ void CStateManager::InitializeState(unsigned int mlvlId, TAreaId aid, unsigned i
 
   allList = x808_objectLists[kOL_All].get();
 #ifdef TARGET_PC
-  // Port: a randomized start room may have no spawn point marked as the first
-  // one; any active one will do then.
   bool portAnySpawn = true;
   for (int i = allList->GetFirstObjectIndex(); i != -1; i = allList->GetNextObjectIndex(i)) {
     const CScriptSpawnPoint* const spawnPoint = TCastToConstPtr< CScriptSpawnPoint >((*allList)[i]);
@@ -1343,7 +1298,6 @@ bool CStateManager::SwapOutAllPossibleMemory() {
 
 void CStateManager::UpdateGameState() {}
 
-// Original identity is unknown; retail calls this empty hook once per update.
 extern "C" void nullsub_34(CStateManager*) {}
 
 void CStateManager::MovePlatforms(float dt) {
@@ -1440,7 +1394,6 @@ void CStateManager::CrossTouchActors() {
 
 void CStateManager::Think(float dt) {
 #ifdef TARGET_PC
-  // Port: catch the AI function map being overwritten as early as possible.
   CAi::VerifyFuncMap("tick");
 #endif
   const float deathTime = x84c_player->GetDeathTime();
@@ -1482,6 +1435,11 @@ void CStateManager::Think(float dt) {
           if (!doThink) {
             continue;
           }
+#ifdef TARGET_PC
+          if (patterned->PortRagDollThink(dt, *this)) {
+            continue;
+          }
+#endif
         }
 
         if (camList->GetObjectById(ent->GetUniqueId()) == nullptr) {
@@ -1524,11 +1482,7 @@ void CStateManager::PreThinkObjects(float dt) {
 void CStateManager::PostUpdatePlayer(float dt) { x84c_player->DoPostCameraStuff(dt, *this); }
 
 #ifdef TARGET_PC
-// An ActorIceDarkenerMP1 the room fires at load (its timers' wait after the area's entities load):
-// ApplyIceDarkeningFactor 0xf798e0 walks the physics actor list (mgr+0x4e0150, list 2) and gives
-// each actor present the factor (SetIceDarkeningFactor 0xc4d200), which it keeps.
 void CStateManager::PortUpdateIceDarkeners(float dt) {
-  // MP_ICE_DARKENERS=0 leaves them unfired, for an A/B of the darkening.
   static const bool sOff = [] {
     const char* const env = std::getenv("MP_ICE_DARKENERS");
     return env != nullptr && env[0] == '0';
@@ -1556,10 +1510,9 @@ void CStateManager::PortUpdateIceDarkeners(float dt) {
     const std::vector< PortRoomEnv::IceDarkener >* const darkeners =
         PortRoomEnv::IceDarkeners(loaded[i]);
     if (darkeners == nullptr) {
-      continue;  // its room environment loads with the next frame drawn
+      continue;
     }
     if (!area.armed) {
-      // The timers start counting with the area's entities.
       area.armed = true;
       area.remaining.clear();
       for (size_t d = 0; d < darkeners->size(); ++d) {
@@ -1569,7 +1522,7 @@ void CStateManager::PortUpdateIceDarkeners(float dt) {
     }
     for (size_t d = 0; d < area.remaining.size() && d < darkeners->size(); ++d) {
       if (area.remaining[d] < 0.f) {
-        continue;  // fired
+        continue;
       }
       area.remaining[d] -= dt;
       if (area.remaining[d] > 0.f) {
@@ -1588,12 +1541,15 @@ void CStateManager::PortUpdateIceDarkeners(float dt) {
 }
 #endif
 
+#ifdef TARGET_PC
+void PortRenderVrShield(const CStateManager& mgr);
+#endif
+
 void CStateManager::Update(float dt) {
   if (GetWantsToQuit()) return;
 
 #ifdef TARGET_PC
   const PortDebug::ScopedPhaseTimer phaseTimer(PortDebug::kPhaseUpdate);
-  // The debug free camera can hold the simulation still. The console keeps running.
   if (PortFreeCam::Frozen()) {
     PortConsoleTick(*this);
     return;
@@ -1604,14 +1560,10 @@ void CStateManager::Update(float dt) {
 #endif
 
 #ifdef TARGET_PC
-  // Port: record the pre-tick transforms that presented frames blend from
-  // (CActor::PortPresentedView).
   if (PortDebug::ActorInterpolation()) {
     CObjectList* actors = x808_objectLists[kOL_Actor].get();
     for (int idx = actors->GetFirstObjectIndex(); idx != -1;
          idx = actors->GetNextObjectIndex(idx)) {
-      // operator[] is null for a scripting-blocked actor; such an actor
-      // simply isn't interpolated this tick.
       if (CActor* act = static_cast< CActor* >((*actors)[idx]))
         act->PortSnapshotRenderTransform();
     }
@@ -1638,9 +1590,6 @@ void CStateManager::Update(float dt) {
   nullsub_34(this);
   UpdateGameState();
 #ifdef TARGET_PC
-  // Remastered's CVisorEffectManagerMP1::Update; where it runs in the frame is (unverified).
-  // Update 0xd0ef2c returns at once while soft-paused (game logic +0x158 == 1); otherwise its
-  // first step is the face reflection fade.
   if (x904_gameState != kGS_SoftPaused) {
     PortFaceReflection::Update(xPortFaceReflection, dt);
     CHUDBillboardEffect::PortUpdateVisorOverrides(*this, dt);
@@ -1662,8 +1611,6 @@ void CStateManager::Update(float dt) {
 
   PortDebug::SetStateManager(this);
   PortDebug::ConsumeWorldSweepRequest(*this);
-  // Grants any items the Archipelago server has queued and sends collected
-  // checks; a no-op when no Archipelago configuration is loaded.
   PortAp::Poll(*this);
   PortBeamDoors::Tick(*this);
   PortPreScanElevators(*this);
@@ -1674,8 +1621,6 @@ void CStateManager::Update(float dt) {
     if (x850_world.get() != nullptr && x850_world->DoesAreaExist(aid) &&
         x850_world->GetArea(aid)->IsPostConstructed()) {
       GXDrawDone();
-      // A cinematic camera's id stays on the camera manager's stack when its area
-      // unloads (deletion never pops it), leaving the current camera dangling.
       if (x870_cameraManager->IsInCinematicCamera()) {
         x870_cameraManager->StopCinematics(*this);
       }
@@ -1717,8 +1662,6 @@ void CStateManager::Update(float dt) {
       gpMain->SetRestartMode(CMain::kRM_None);
       sPortWarpMusicPending = true;
       QuitGame();
-      // SetCurrentWorldId has retired the outgoing world's PAKs. Do not run
-      // its scripts/loads, or overwrite the destination's area with our old id.
       return;
     }
   }
@@ -1735,7 +1678,6 @@ void CStateManager::Update(float dt) {
       gpGameState->SetTotalPlayTime(dt + gpGameState->GetTotalPlayTime());
       UpdateHintState(dt);
     }
-    // Port: the speedrun timer's LiveSplit feed (game time, upgrade splits).
     static_assert(PortLiveSplit::kItemCount == CPlayerState::kIT_Max, "item count");
     int capacities[PortLiveSplit::kItemCount];
     for (int i = 0; i < PortLiveSplit::kItemCount; ++i) {
@@ -1777,8 +1719,6 @@ void CStateManager::Update(float dt) {
       CGameCollision::Move(*this, *x84c_player, dt, nullptr);
     }
 #ifdef TARGET_PC
-    // Platform riders (issue #117): a retail rider carry the player's mover did not consume
-    // is applied now, then the Remastered rider controller decays (PostSimulation).
     x84c_player->PortEndMovementTick(xPortSimTick);
 #endif
 
@@ -1861,16 +1801,10 @@ void CStateManager::Update(float dt) {
   x850_world->TravelToArea(x8cc_nextAreaId, *this, CWorld::kATT_LoadAdjacent);
 
   ClearGraveyard();
-  // Advance the randomness index in 60 Hz frame units so the same real time
-  // yields the same particle/projectile seeds at any simulation rate.
   x8d8_updateFrameIdx += PortDebug::TickPeriod() * 60.f;
 }
 
 #ifdef TARGET_PC
-// Toggle lock-on, the Grapple key and Toggle Grapple, sticky charge and Toggle
-// Spider Ball (F1 Input, pause Options > Controller). Edges come from the
-// combined digital/analog state, since a GameCube trigger passes the analog threshold and clicks on
-// different ticks and would toggle twice.
 static void ApplyHoldToggle(CFinalInput& input, const CStateManager& mgr, const CPlayer* player,
                             const CPlayerState* playerState, bool enabled) {
   static PortHoldToggle::Toggle sLockOn;
@@ -1879,12 +1813,12 @@ static void ApplyHoldToggle(CFinalInput& input, const CStateManager& mgr, const 
   static PortHoldToggle::Toggle sSpider;
   static PortHoldToggle::Grace sSpiderOn;
   static bool sPrevL = false;
-  static bool sSwallowL = false; // an L press the grapple took, until released
+  static bool sSwallowL = false;
   static float sDebounceL = 0.f;
   static bool sPrevGrapple = false;
   static bool sPrevGrappleL = false;
   static bool sPrevJump = false;
-  static bool sSwallowJump = false; // a jump that let go of the grapple, until released
+  static bool sSwallowJump = false;
   static bool sPrevR = false;
 
   const bool unmorphed =
@@ -1897,9 +1831,6 @@ static void ApplyHoldToggle(CFinalInput& input, const CStateManager& mgr, const 
   sPrevL = padL;
   sDebounceL = sDebounceL > input.Time() ? sDebounceL - input.Time() : 0.f;
 
-  // The Grapple key stands in for L at a grapple point: the next target while
-  // not orbiting, the orbited one while the lock turns into a grapple. Under
-  // Toggle Grapple an L press there does the same.
   const bool grappleKey = PortDebug::GrappleHeld();
   const bool grapplePress = grappleKey && !sPrevGrapple;
   sPrevGrapple = grappleKey;
@@ -1910,9 +1841,6 @@ static void ApplyHoldToggle(CFinalInput& input, const CStateManager& mgr, const 
         orbit == CPlayer::kOS_NoOrbit ? player->GetOrbitNextTargetId() : player->GetOrbitTargetId();
     atPoint = TCastToConstPtr< CScriptGrapplePoint >(mgr.GetObjectById(target)) != nullptr;
   }
-  // An L press taken for the grapple stays hidden from Toggle Lock-On and the
-  // game until L is released; a press within kDebounce of the last one is
-  // trigger bounce and is only hidden.
   bool grapplePressL = false;
   if (pressToggleL && (atPoint || sGrapple.Taken() || orbit == CPlayer::kOS_Grapple)) {
     sSwallowL = true;
@@ -1920,8 +1848,6 @@ static void ApplyHoldToggle(CFinalInput& input, const CStateManager& mgr, const 
     sDebounceL = PortHoldToggle::Toggle::kDebounce;
   }
   sSwallowL = sSwallowL && padL;
-  // A jump that lets go of the grapple only lets go: the game's grapple release
-  // already throws Samus, and the press would otherwise spend her double jump.
   const bool jumpHeld = ControlMapper::GetDigitalInput(ControlMapper::kC_JumpOrBoost, input);
   const bool jumpPress = jumpHeld && !sPrevJump;
   sPrevJump = jumpHeld;
@@ -1934,10 +1860,6 @@ static void ApplyHoldToggle(CFinalInput& input, const CStateManager& mgr, const 
     input.PortSetB(input.DB(), false);
   }
 
-  // Only a lock on an object counts: a killed target leaves the player orbiting
-  // its carcass, and a lost look angle a fixed point, both of which hold the aim
-  // in place for as long as L is held. A grapple point doesn't either: grapples
-  // latch under Toggle Grapple, not Toggle Lock-On.
   const bool lockToggle = unmorphed && PortDebug::LockOnToggle();
   bool locked = false;
   if (lockToggle &&
@@ -1947,8 +1869,6 @@ static void ApplyHoldToggle(CFinalInput& input, const CStateManager& mgr, const 
   }
   const PortHoldToggle::Output outL = sLockOn.Update(lockToggle, padL && !sSwallowL,
                                                      pressPadL && !sSwallowL, locked, input.Time());
-  // The Grapple key's L joins after Toggle Lock-On, which would otherwise latch
-  // it and keep the grapple after the key lets go.
   const bool heldL = outL.held || grappleL;
   const bool pressL = outL.pressed || (grappleL && !sPrevGrappleL);
   sPrevGrappleL = grappleL;
@@ -1965,9 +1885,6 @@ static void ApplyHoldToggle(CFinalInput& input, const CStateManager& mgr, const 
     input.PortSetA(outA.held, outA.pressed);
   }
 
-  // Toggle Spider Ball: the spider ball's hold on its track is the lock. Damage
-  // knocks a latched ball off for a moment (CMorphBall's damage timer), which is
-  // not the end of the track; a hit away from a track doesn't latch a plain hold.
   const bool morphed =
       enabled && player != nullptr && player->GetMorphballTransitionState() == CPlayer::kMS_Morphed;
   const CMorphBall* const ball = player != nullptr ? player->GetMorphBall() : nullptr;
@@ -2000,7 +1917,6 @@ void CStateManager::ProcessInput(const CFinalInput& input) {
       disableInput = true;
     }
 #ifdef TARGET_PC
-    // The debug free camera flies on the pad; the player stands still meanwhile.
     if (PortPhoto::Input(input)) {
       disableInput = true;
     }
@@ -2010,7 +1926,6 @@ void CStateManager::ProcessInput(const CFinalInput& input) {
       xb54_finalInput = skDefaultInput;
       xb54_finalInput.SetTime(input.Time());
 #ifdef TARGET_PC
-      // Twin stick's raw right stick (Spring Ball) is input too.
       PortDebug::SetTwinStickRightY(0.f);
       ApplyHoldToggle(xb54_finalInput, *this, x84c_player, GetPlayerState(), false);
 #endif
@@ -2151,6 +2066,11 @@ bool CStateManager::ApplyLocalDamage(const CVector3f& pos, const CVector3f& dir,
     if (PortDebug::Invulnerable()) {
       return false;
     }
+#ifdef TARGET_PC
+    if (PortVrDashInvulnerable()) {
+      return false;
+    }
+#endif
 
     if (gpGameState->GetHardMode()) {
       useDamage *= gpGameState->GetHardModeDamageMultiplier();
@@ -2172,7 +2092,6 @@ bool CStateManager::ApplyLocalDamage(const CVector3f& pos, const CVector3f& dir,
       damageReduction = CMath::Max< float >(damageReduction, phazonReduction);
     }
 #ifdef TARGET_PC
-    // An Archipelago seed may count the suits instead (staggered_suit_damage).
     PortAp::SuitDamageReduction(PortDebug::ApSuitDamage(),
                                 x8b8_playerState->HasPowerUp(CPlayerState::kIT_VariaSuit),
                                 x8b8_playerState->HasPowerUp(CPlayerState::kIT_GravitySuit),
@@ -2555,7 +2474,6 @@ CStateManager::LoadScriptObject(TAreaId aid, EScriptObjectType type, unsigned in
   bool failed = false;
   const TEditorId eid = in.ReadLong();
 #ifdef TARGET_PC
-  // PORT: an effect a mod's Remastered effect actor replaces (port_room_effects.h).
   if (PortRoomEffects::Skips(eid.value)) {
     for (uint b = 4; b < length; ++b)
       in.ReadChar();
@@ -2589,9 +2507,6 @@ CStateManager::LoadScriptObject(TAreaId aid, EScriptObjectType type, unsigned in
   if (loader != nullptr) {
     CEntityInfo info(aid, conns, eid);
 #ifdef TARGET_PC
-    // PORT: a PART property a mod's Remastered match replaces (port_room_effects.h): the
-    // object loads from a patched copy of its properties. Reading them all here leaves
-    // nothing for the skip below.
     if (PortRoomEffects::HasPatches(eid.value) && bytesLeft != 0) {
       std::vector< uint8_t > props(bytesLeft);
       in.ReadBytes(props.data(), bytesLeft);
@@ -2610,8 +2525,6 @@ CStateManager::LoadScriptObject(TAreaId aid, EScriptObjectType type, unsigned in
 
   if (ent != nullptr) {
 #ifdef TARGET_PC
-    // PORT: a Remastered retail model converted once, in its own model space, is placed per
-    // object (port_retail_placement.h).
     if (CActor* actor = TCastToPtr< CActor >(ent)) {
       if (CModelData* modelData = actor->ModelData()) {
         modelData->PortPlace(static_cast< uint >(World()->GetArea(aid)->GetAreaAssetId()),
@@ -2647,9 +2560,6 @@ rstl::pair< TEditorId, TUniqueId > CStateManager::GenerateObject(const TEditorId
         area->GetLayerScriptBuffer(TLayerId(build.second.value >> 26));
     CMemoryInStream stream(layerBuf.first + build.first->x4_position, build.first->x8_length);
 #ifdef TARGET_PC
-    // Only script generators set the generating flag (a boss's own spawns do not):
-    // a save state brings such a copy back from the template it was made from.
-    // The copy takes the area's room effects (override, patches...) as the template did.
     const bool roomEffects = PortRoomEffects::BeginGenerate(area->GetAreaAssetId());
     const rstl::pair< TEditorId, TUniqueId > made =
         LoadScriptObject(TAreaId(areaId), build.first->x0_type, build.first->x8_length, stream);
@@ -2921,8 +2831,6 @@ void CStateManager::PreRender() {
   x850_world->PreRender();
 #ifdef TARGET_PC
   {
-    // Port: Remastered's shader clock (wind, Phazon) reads the presented time
-    // between ticks; main.cpp clears it after the draw.
     const float t = CCameraManager::GetPresentationInterpolation();
     float lag = 0.f;
     if (t >= 0.f && t < 1.f && sPortSimTimeGeneration == CActor::PortTickGeneration() &&
@@ -2932,12 +2840,28 @@ void CStateManager::PreRender() {
   }
 #endif
   BuildDynamicLightListForWorld();
+#ifdef TARGET_PC
+  for (rstl::vector< CLight >::iterator it = x8e0_dynamicLights.begin(); it != x8e0_dynamicLights.end();) {
+    if (it->GetId() == CPlayerGun::kPortFlashlightLightId) {
+      it = x8e0_dynamicLights.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  if (x84c_player != nullptr && x84c_player->GetPlayerGun() != nullptr &&
+      x8b8_playerState->GetActiveVisor(*this) != CPlayerState::kPV_Thermal) {
+    CLight flashlight = CLight::BuildPoint(CVector3f::Zero(), CColor(0.f, 0.f, 0.f, 1.f));
+    if (x84c_player->GetPlayerGun()->PortVrFlashlight(*this, flashlight)) {
+      x8e0_dynamicLights.push_back(flashlight);
+      rstl::sort(x8e0_dynamicLights.begin(), x8e0_dynamicLights.end(), CLightPredicate());
+    }
+  }
+#endif
 
   const CGameCamera& curCam = x870_cameraManager->GetCurrentCamera(*this);
   const CTransform4f curCamXf =
       PortFreeCam::View(x870_cameraManager->GetCurrentCameraTransform(*this));
 #ifdef TARGET_PC
-  // CDisplayManager::Update 0xafded0: the camera the particle elements read, once per frame.
   CParticleGlobals::PortSetCameraTransform(&curCamXf);
   const float curRenderFov = PortFreeCam::PresentedFovOverride() > 0.f
                                  ? CGameCamera::VertPlusFov(PortFreeCam::PresentedFovOverride(), curCam.GetAspectRatio())
@@ -2948,7 +2872,6 @@ void CStateManager::PreRender() {
   CFrustumPlanes frustum(curCamXf, 0.017453292f * curRenderFov, curCam.GetAspectRatio(),
                          curCam.GetNearClipDistance(), false, 100.f);
 #ifdef TARGET_PC
-  // PortVr: cull against where the head looks, with the headset's wider cone.
   PortVr::VrCullingFrustum(curCamXf, curCam.GetNearClipDistance(), frustum);
 #endif
 
@@ -2968,6 +2891,15 @@ void CStateManager::PreRender() {
            i = areaObjList->GetNextObjectIndex(i)) {
         CActor* actor = TCastToPtr< CActor >((*areaObjList)[i]);
         if (actor != nullptr && actor->IsDrawEnabled()) {
+#ifdef TARGET_PC
+          if (CPatterned::PortRagDollCount() > 0) {
+            CPatterned* const limp = TCastToPtr< CPatterned >(actor);
+            if (limp != nullptr && limp->PortRagDollActive()) {
+              limp->PortRagDollPreRender(*this, frustum);
+              continue;
+            }
+          }
+#endif
           actor->CalculateRenderBounds();
           actor->PreRender(*this, frustum);
         }
@@ -3033,10 +2965,6 @@ CFrustumPlanes CStateManager::SetupViewForDraw(const CViewport& viewport) const 
 }
 
 #ifdef TARGET_PC
-// Port: Remastered's volumetric fog of the camera's room (PortRoomEnv::VolumetricFog), moved on
-// once a frame by PortCaptureProbeFace and drawn over the world by PortDrawVolumetricFog.
-// sPortRemasteredFog: Remastered's fog stands for the camera's room (PortRoomEnv::FogOwnsRoom),
-// so retail's distance fog is off there, fog or not (SetupFogForDraw).
 static bool sPortVolFog = false;
 static bool sPortRemasteredFog = false;
 static PortRoomEnv::Fog sPortFog;
@@ -3049,8 +2977,6 @@ bool CStateManager::SetupFogForDraw() const {
     return true;
   case CPlayerState::kPV_XRay:
 #ifdef TARGET_PC
-    // Nor X-ray fog: Remastered has no distance fog to set (no SetWorldFog/SetFog), and its
-    // X-ray draws the lit world, the post making the look (kb topic/visor-hdr-pipeline.md).
     if (sPortRemasteredFog) {
       gpRender->SetWorldFog(kRFM_None, 0.f, 1.f, CColor::Black());
       return true;
@@ -3064,8 +2990,6 @@ bool CStateManager::SetupFogForDraw() const {
     const CGameArea::CAreaFog* fog = &x870_cameraManager->GetFog();
     if (fog->IsFogDisabled()) {
 #ifdef TARGET_PC
-      // Remastered has no area distance fog. The camera manager's fog (underwater) still wins:
-      // it stands in for Remastered's water fog, which the port doesn't have.
       if (sPortRemasteredFog) {
         gpRender->SetWorldFog(kRFM_None, 0.f, 1.f, CColor::Black());
         return true;
@@ -3152,23 +3076,8 @@ void CStateManager::SetupFogForArea3XRange(TAreaId area) const {
 CGameArea::CConstChainIterator CWorld::GetAliveAreasEnd() { return skGlobalEnd; }
 
 #ifdef TARGET_PC
-// Port: the PBR reflection probe (GXCopyProbeFace). One face of a cube map of the world
-// around the camera is drawn into a corner of the EFB each frame, the way
-// CCubeRenderer::CacheReflection draws its sphere map, so the probe is six frames old at
-// worst. World geometry and sky only. MP_PBR_PROBE=0 turns it off, and MP_PBR_PROBE=mirror
-// or =window draws PBR surfaces as mirrors of it or windows onto it, to check the faces.
-// The console's `probe` changes the mode live (CCubeMaterial::sPortPBRProbeMode).
-// Over the world as drawn so far, before the screen filters, bloom and HUD; the arm cannon,
-// drawn nearer than the world's depth range, is left clear, as Remastered leaves it.
 static std::vector<const PortRoomEnv::FogRegion*> sPortFogRegions;
 
-// Remastered's sun shadow (aurora's gfx/shadow): four orthographic depth map cascades over the
-// view along the room's directional light, cast and received by the opaque world. MP_SHADOWS=0
-// turns it off; MP_SHADOW_DISTANCE sets how far it reaches (Remastered's 350), MP_SHADOW_SIZE
-// each cascade's resolution (1024). Uses SetupViewForDraw's perspective. For testing,
-// MP_SHADOW_DIR ("x,y,z", the way the light travels) and MP_SHADOW_COLOR ("r,g,b") override the
-// room's sun.
-// The room's Remastered sun (port_room_env.h), when its import has one.
 static bool PortRoomSun(const CGameArea& area, const CStateManager& mgr, bool cinematic, float dir[3],
                         float color[3]) {
   struct Layers {
@@ -3183,7 +3092,6 @@ static bool PortRoomSun(const CGameArea& area, const CStateManager& mgr, bool ci
       &l, cinematic, dir, color);
 }
 
-// The room's other directional lights, which light without a shadow, as room light records.
 static void PortRoomSunLights(const CGameArea& area, const CStateManager& mgr, bool cinematic,
                               const float worldToView[3][4], std::vector< float >& out) {
   struct Layers {
@@ -3213,11 +3121,9 @@ static bool PortSetupShadow(const CTransform4f& view, const CGameArea* area, con
       dir[0] = envDir[0], dir[1] = envDir[1], dir[2] = envDir[2];
     } else if (area != nullptr && PortRoomSun(*area, mgr, cinematic, dir, color)) {
       for (int i = 0; i < 3; ++i) {
-        dir[i] = -dir[i]; // the way the light travels, as a CLight's direction
+        dir[i] = -dir[i];
       }
     } else if (area != nullptr && !PortRoomEnv::SunOwnsLighting() && area->IsPostConstructed()) {
-      // Retail lighting only: a Remastered room's directional lights are its file's, and cast
-      // only with the cast bit.
       const rstl::vector< CWorldLight >& lights = area->GetLightsA();
       for (int i = 0; i < lights.size(); ++i) {
         const CLight light = lights[i].GetAsCGraphicsLight();
@@ -3239,7 +3145,6 @@ static bool PortSetupShadow(const CTransform4f& view, const CGameArea* area, con
       distance = sDistance;
     }
   }
-  // GX's view matrix: the camera's rows (right, up, towards the camera) and their eye offset.
   const CVector3f eye = view.GetTranslation();
   const float axes[3][3] = {
       {view.Get00(), view.Get10(), view.Get20()},
@@ -3257,7 +3162,6 @@ static bool PortSetupShadow(const CTransform4f& view, const CGameArea* area, con
   const float frustum[6] = {proj.GetLeft(), proj.GetRight(), proj.GetTop(),
                             proj.GetBottom(), proj.GetNear(), proj.GetFar()};
   GXPortSetShadowFrame(worldToView, frustum, dir, distance, color);
-  // Remastered's point and spot lights, in the same view space.
   static std::vector< float > sRoomLights;
   sRoomLights.clear();
   if (roomLights) {
@@ -3283,7 +3187,6 @@ static void PortDrawVolumetricFog(const CStateManager& mgr, const CTransform4f& 
     return;
   }
   const PortRoomEnv::Fog& fog = sPortFog;
-  // View space is GX's: right, up, towards the camera.
   const CVector3f eye = view.GetTranslation();
   const float rows[3][4] = {
       {view.Get00(), view.Get02(), -view.Get01(), eye.GetX()},
@@ -3299,7 +3202,6 @@ static void PortDrawVolumetricFog(const CStateManager& mgr, const CTransform4f& 
   p.frustum[3] = proj.GetTop() / zNear;
   p.depth[0] = zNear;
   p.depth[1] = proj.GetFar();
-  // SetupViewForDraw's depth range.
   p.depth[2] = 0.125f;
   p.depth[3] = 1.f;
   p.fog[0] = fog.range;
@@ -3311,22 +3213,15 @@ static void PortDrawVolumetricFog(const CStateManager& mgr, const CTransform4f& 
   p.shape[2] = fog.noiseFreq;
   p.shape[3] = fog.noiseStrength;
   for (int i = 0; i < 3; ++i) {
-    // Remastered's world axes and origin, offset by minus the wind's travel (PortRoomEnv::Fog).
     p.noise[i] = fog.noiseOffset[i];
     p.colorB[i] = fog.colorB[i];
     p.colorA[i] = fog.colorA[i];
   }
   p.noise[3] = fog.lightCap;
-  // Colour B's alpha is unused: Remastered adds the volume's light unscaled. A white
-  // texel reads 1.
   p.colorB[3] = 1.f;
   p.colorA[3] = exposure;
   memcpy(p.lut, fog.lut, sizeof(p.lut));
-  // Without the probes (or with no volume for the room), Remastered reads its default
-  // volume: one white texel.
   if (!fog.noProbe) {
-    // The baked light at the camera's room, as its room geometry reads it; the selection's
-    // level carries the frame's exposure, which the fog's light must not have yet.
     const float at[3] = {eye.GetX(), eye.GetY(), eye.GetZ()};
     PortRoomEnv::Selection env;
     if (mgr.GetNextAreaId() != kInvalidAreaId) {
@@ -3339,9 +3234,6 @@ static void PortDrawVolumetricFog(const CStateManager& mgr, const CTransform4f& 
     }
     PortRoomEnv::ClearVolumeHint();
   }
-  // CVolumetricFogRegionGOC::AddRegion: the first eight active regions whose box is in
-  // the frustum, in the order the areas loaded them. A region without its own colour or
-  // cap keeps the running value (multiply) or resets it to the global one (override).
   sPortFogRegions.clear();
   PortRoomEnv::FogRegions(sPortFogRegions);
   for (size_t i = 0; i < sPortFogRegions.size() && p.regionCount < 8; ++i) {
@@ -3380,7 +3272,6 @@ bool CStateManager::PortLayerLoaded(TAreaId area, int layer) const {
 
 void CStateManager::PortCaptureProbeFace() const {
   if (CCubeMaterial::sPortPBRProbeMode < 0) {
-    // off/on/mirror/window or 0-3, as docs/SETTINGS.md lists them.
     const char* const env = port::EnvString("MP_PBR_PROBE");
     const std::string_view value = env == nullptr ? "1" : env;
     const char c = value.empty() ? '1' : value[0];
@@ -3390,7 +3281,6 @@ void CStateManager::PortCaptureProbeFace() const {
                                                                                : 1;
   }
   const bool enabled = CCubeMaterial::sPortPBRProbeMode != 0;
-  // The room environments of the areas in memory (port_room_env.h).
   uint mreas[32];
   size_t mreaCount = 0;
   for (int i = 0; i < x850_world->GetNumAreas() && mreaCount < 32; ++i) {
@@ -3406,8 +3296,6 @@ void CStateManager::PortCaptureProbeFace() const {
       PortRoomEnv::SetAreaVisible(area.GetAreaAssetId(), area.GetOcclusionState() == CGameArea::kOS_Visible);
     }
   }
-  // Their probes follow the script layers the area loaded with, as Remastered's ReflectionProbe
-  // entities do.
   for (int i = 0; i < x850_world->GetNumAreas(); ++i) {
     const CGameArea& area = *x850_world->GetArea(TAreaId(i));
     if (!area.IsLoaded()) {
@@ -3425,7 +3313,6 @@ void CStateManager::PortCaptureProbeFace() const {
   if (x8cc_nextAreaId != kInvalidAreaId) {
     PortRoomEnv::SetViewArea(x850_world->GetArea(x8cc_nextAreaId)->GetAreaAssetId());
   }
-  // Remastered's grade hints that follow the player in a fluid and the camera under water.
   {
     uint64_t items = 0;
     for (int i = 0; i < CPlayerState::kIT_Max && i < int(PortRoomEnv::kCameraWaterItems); ++i) {
@@ -3435,18 +3322,14 @@ void CStateManager::PortCaptureProbeFace() const {
     }
     PortRoomEnv::SetFluid(x84c_player != nullptr && x84c_player->IsInFluid(),
                           x870_cameraManager->GetFluidCounter() > 0, items);
-    // CAutoExposureHintMP1GOC's inputs: unmorphed, thermal visor active, cinematic camera.
     PortRoomEnv::SetExposureState(
         x84c_player != nullptr && x84c_player->GetMorphballTransitionState() == CPlayer::kMS_Unmorphed,
         x8b8_playerState->GetActiveVisor(*this) == CPlayerState::kPV_Thermal,
         x870_cameraManager->IsInCinematicCamera());
   }
   {
-    // And the world's hints that follow the camera through the master's trigger volumes (the
-    // game camera, as the room geometry's camera volumes see it).
     const CVector3f eye = x870_cameraManager->GetCurrentCameraTransform(*this).GetTranslation();
     const float at[3] = {eye.GetX(), eye.GetY(), eye.GetZ()};
-    // The player's touch bounds (what a TriggerMP1 that detects the player tests), world space.
     rstl::optional_object< CAABox > touch;
     if (x84c_player != nullptr) {
       touch = x84c_player->GetTouchBounds();
@@ -3462,8 +3345,6 @@ void CStateManager::PortCaptureProbeFace() const {
       worldHi[2] = box.GetMaxPoint().GetZ();
     }
     PortRoomEnv::SetCameraPoint(at, worldLo, worldHi, touch.valid());
-    // Each room's own trigger volumes, in the area's space as its script objects are: the
-    // camera's position and the player's touch bounds.
     for (int i = 0; i < x850_world->GetNumAreas(); ++i) {
       const CGameArea& area = *x850_world->GetArea(TAreaId(i));
       if (!area.IsLoaded()) {
@@ -3488,7 +3369,6 @@ void CStateManager::PortCaptureProbeFace() const {
   PortRoomGeo::SetLoadedAreas(mreas, mreaCount);
   PortRoomLiquid::SetLoadedAreas(mreas, mreaCount);
   {
-    // Remastered tints the baked light orange in a power bomb's flash.
     const CPowerBomb* bomb = NULL;
     if (x84c_player != nullptr && x84c_player->GetPlayerGun() != nullptr &&
         x84c_player->GetPlayerGun()->GetPowerBombId() != kInvalidUniqueId) {
@@ -3498,14 +3378,12 @@ void CStateManager::PortCaptureProbeFace() const {
     PortRoomEnv::UpdateFrame();
   }
   {
-    // The room's reflection probes blend around the camera, as Remastered's do.
     const CVector3f eye =
         PortFreeCam::View(x870_cameraManager->GetCurrentCameraTransform(*this)).GetTranslation();
     const float at[3] = {eye.GetX(), eye.GetY(), eye.GetZ()};
     PortRoomEnv::SetViewPoint(at);
   }
   {
-    // The fog's fades and wind run on game time, so they hold while paused.
     static float lastTime = -1.f;
     float dt = lastTime < 0.f ? 0.f : xf14_curTimeMod900 - lastTime;
     if (dt < 0.f) {
@@ -3537,14 +3415,9 @@ void CStateManager::PortCaptureProbeFace() const {
   }
   if (!used || x8b8_playerState->GetActiveVisor(*this) == CPlayerState::kPV_Thermal ||
       x8b8_playerState->GetActiveVisor(*this) == CPlayerState::kPV_XRay) {
-    // Nothing reflects it (no PBR draw, or every one had its room's own cube), or the world
-    // is not drawn in its own colours. A probe that was filled stays in use, stale, and
-    // catches up when the captures resume.
     return;
   }
 
-  // Forward and up per face, +X -X +Y -Y +Z -Z in the probe's space (world Y and Z
-  // swapped), which is what the cube map's face layout expects.
   static const float kFaces[6][6] = {
       {1.f, 0.f, 0.f, 0.f, 0.f, 1.f},  {-1.f, 0.f, 0.f, 0.f, 0.f, 1.f},
       {0.f, 0.f, 1.f, 0.f, -1.f, 0.f}, {0.f, 0.f, -1.f, 0.f, 1.f, 0.f},
@@ -3554,8 +3427,6 @@ void CStateManager::PortCaptureProbeFace() const {
   const CGameCamera& cam = x870_cameraManager->GetCurrentCamera(*this);
   const CVector3f pos =
       PortFreeCam::View(x870_cameraManager->GetCurrentCameraTransform(*this)).GetTranslation();
-  // Each face redraws the world around the camera. Once the probe is filled and the camera
-  // is holding still, a face every fourth frame keeps it as fresh as the scene needs.
   static CVector3f lastPos = CVector3f::Zero();
   static int idleFrames = 0;
   if (filled == 6 && (pos - lastPos).MagSquared() < 0.25f) {
@@ -3591,6 +3462,7 @@ void CStateManager::PortCaptureProbeFace() const {
 
   const TAreaId visAreaId = GetVisAreaId();
   CCubeMaterial::sPortCapturingProbe = true;
+  AuroraSetStereoDrawRoute(AURORA_STEREO_ROUTE_SKIP);
   x850_world->TouchSky();
   int areaCount = 0;
   const CGameArea* lastArea = nullptr;
@@ -3620,6 +3492,7 @@ void CStateManager::PortCaptureProbeFace() const {
   CCubeMaterial::sPortCapturingProbe = false;
   CGX::SetZMode(true, GX_LEQUAL, true);
   GXCopyProbeFace(face);
+  AuroraSetStereoDrawRoute(AURORA_STEREO_ROUTE_WORLD);
   CGraphics::SetViewport(oldViewport.mLeft, oldViewport.mTop, oldViewport.mWidth,
                          oldViewport.mHeight);
   CGraphics::SetScissor(oldViewport.mLeft, oldViewport.mTop, oldViewport.mWidth,
@@ -3634,7 +3507,6 @@ void CStateManager::PortCaptureProbeFace() const {
 
 #ifdef TARGET_PC
 bool CStateManager::sPortSceneHdrRequest = false;
-// Set by an HDR, non-thermal world pass that left its visor effects for PortDrawVisorEffects.
 static bool sPortVisorEffectsDeferred = false;
 
 namespace {
@@ -3642,9 +3514,8 @@ bool PortIsVisorEffect(const CActor& actor) {
   const CHUDBillboardEffect* const fx = TCastToConstPtr< CHUDBillboardEffect >(&actor);
   return fx != nullptr && fx->PortIsVisorEffect();
 }
-} // namespace
+}
 float CStateManager::sPortViewZoom = 1.f;
-// Frames performance mode's gun-first pass stays off after a world screen copy (DrawWorld).
 static int sPortGunFirstHold = 0;
 
 float CStateManager::PortZoomedFov(float fov) {
@@ -3657,22 +3528,16 @@ float CStateManager::PortZoomedFov(float fov) {
 
 void CStateManager::DrawWorld() const {
 #ifdef TARGET_PC
-  // The Performance tab's world-draw time (a sharp scan window's zoomed pass counts too).
   const PortDebug::ScopedPhaseTimer phaseTimer(PortDebug::kPhaseDrawWorld);
-  // A zoomed pass (sharp scan window) draws before the frame's own: the frame's captures and
-  // the gun belong to that one.
   const bool portZoomed = sPortViewZoom != 1.f;
   PortShell::Clear();
   const bool portSceneHdrRequested = sPortSceneHdrRequest;
   sPortSceneHdrRequest = false;
   if (!portZoomed)
     PortCaptureProbeFace();
-  // Probe faces are retail/display colour. Start HDR only after the capture and before the
-  // first real world draw; a post from the preceding scan-zoom pass has already returned to LDR.
   CCubeMaterial::sPortSceneHdr = portSceneHdrRequested && GXPortSceneHdr(GX_TRUE);
 #endif
 #ifdef TARGET_PC
-  // Port: material UV animations read the presented time between ticks (smooth frames).
   float portPresentedTime = xf14_curTimeMod900 - CGraphics::GetSimTimePresentLag();
   if (portPresentedTime < 0.f)
     portPresentedTime += 900.f;
@@ -3707,16 +3572,12 @@ void CStateManager::DrawWorld() const {
 
   const CPlayerState::EPlayerVisor visor = x8b8_playerState->GetActiveVisor(*this);
 #ifdef TARGET_PC
-  // Remastered's per-visor mesh filter for everything this frame draws, thermal's extra passes
-  // included (CCubeModel, PortVisorMesh).
   CCubeModel::PortSetActiveVisor(static_cast< int >(visor));
 #endif
   uint mask;
   bool thermal = visor == CPlayerState::kPV_Thermal;
   uint targetMask;
 #ifdef TARGET_PC
-  // The thermal visor draws beams in its own palette: no picked colours for the whole frame,
-  // the gun drawn after the world included.
   PortBeamColours::SetSuppressed(thermal);
 #endif
   if (thermal) {
@@ -3734,18 +3595,13 @@ void CStateManager::DrawWorld() const {
                        gpTweakGui->GetThermalVisorColor());
   gpRender->SetThermalColdScale(xf28_thermColdScale2 + xf24_thermColdScale1);
 #ifdef TARGET_PC
-  // Remastered's thermal cold pass (RenderPrimaryPass) draws the world and models as the other
-  // visors do, into the visor's target, with the cold mesh filter (bit 22); the HDR scene
-  // does so here, room geometry included. Without HDR the retail thermal draw stays.
   const bool portThermalScene = thermal && CCubeMaterial::sPortSceneHdr;
   if (portThermalScene) {
     CCubeMaterial::sPortPBRThermal = CCubeMaterial::kPT_Scene;
     CCubeModel::PortSetThermalPass(PortVisorMesh::kTP_Cold);
   }
   bool portRoomGeo[10] = {};
-  // The draw token each area's sorted pass ran with (pass B).
   uint portDrawToken[10] = {};
-  // Collision view "only": the world draws nothing but Samus (port_collision_view.h).
   const bool portCollisionOnly = !thermal && PortCollisionView::Only();
   const CGameArea* portVisArea = nullptr;
   for (int i = 0; i < areas.size(); ++i) {
@@ -3753,9 +3609,6 @@ void CStateManager::DrawWorld() const {
       portVisArea = areas[i];
     }
   }
-  // Performance mode: the settled gun's depth goes down first, so the world isn't shaded under
-  // it. A screen copy taken during the world (glass, distortion) would hold the unshaded hole,
-  // so a frame with one turns this off for the next few.
   bool portGunFirst = false;
   if ((GXPortGetPerformance() & GX_PORT_PERF_GUN_FIRST) != 0 && sPortGunFirstHold == 0 &&
       !portZoomed && CCubeMaterial::sPortSceneHdr && visor == CPlayerState::kPV_Combat &&
@@ -3783,7 +3636,6 @@ void CStateManager::DrawWorld() const {
     --sPortGunFirstHold;
   }
   const u32 portGunFirstSerial = GXPortCopySerial();
-  // The opaque world casts (and receives) from here to GXPortRenderShadowMap, but for the sky.
   const bool portShadow =
       PortSetupShadow(backupViewMatrix, portVisArea, *this,
                       x870_cameraManager->IsInCinematicCamera(), !thermal && visor != CPlayerState::kPV_XRay && !portCollisionOnly,
@@ -3803,9 +3655,6 @@ void CStateManager::DrawWorld() const {
       portRoomGeo[i] = true;
       continue;
     }
-    // A mod's room geometry stands in for the area's own (port_room_geo.h). X-ray draws it
-    // too: Remastered's RenderPrimaryPass 0xf9ccd8 draws its one world in every visor, the
-    // X-ray's bit-18 meshes left out by InitMeshFilter 0xf9e764 (kb topic/visor-mesh-filter.md).
     portRoomGeo[i] = (!thermal || portThermalScene) && PortRoomGeo::Draw(*this, area, frustum);
     if (portRoomGeo[i]) {
       continue;
@@ -3846,18 +3695,11 @@ void CStateManager::DrawWorld() const {
   }
 
 #ifdef TARGET_PC
-  // Remastered fogs the opaque world and sky full-screen, then the actors and transparents as
-  // they draw (up to GXPortVolumetricFogEnd).
   PortDrawVolumetricFog(*this, backupViewMatrix, frustum);
 #endif
   bool morphingPlayerVisible = false;
   rstl::reserved_vector< const CActor*, kMaxObjects > thermalActors;
 #ifdef TARGET_PC
-  // Remastered's sun-shadow caster query has no camera frustum or PVS test; a model casts while
-  // its actor is active and its area is rendered. So an actor of a rendered area that the PVS or
-  // the frustum rejects still casts, as a base model only (no particles, blob shadow or sorted
-  // draw). Player, collision-only view and the room-geometry exclusions as for the visible draw;
-  // renderFirst actors drew already.
   static const bool sShadowOffscreen = port::EnvFlag("MP_SHADOW_OFFSCREEN_ACTORS", true);
   static const bool sShadowCheck = port::EnvFlag("MP_SHADOW_ACTOR_CHECK");
   uint portShadowEligible = 0;
@@ -3892,9 +3734,6 @@ void CStateManager::DrawWorld() const {
   };
 #endif
 #ifdef TARGET_PC
-  // The actors an area registered get their shadow maps and decals just before that area's sorted draws:
-  // the decals land on the opaque world and under the transparent surfaces, as in Remastered, while the
-  // buckets are still drawn per area with that area's own fog and light fade.
   const bool flushShadows = PortActorShadow::Active() && !thermal && visor != CPlayerState::kPV_XRay &&
                             !portCollisionOnly;
 #endif
@@ -3934,11 +3773,9 @@ void CStateManager::DrawWorld() const {
           if (portCollisionOnly) {
             continue;
           }
-          // An object the room geometry draws its own way (an animated Remastered actor).
           if (portRoomGeo[i] && PortRoomGeo::Hides(area, actor->GetEditorId().Value())) {
             continue;
           }
-          // A retail sky dome, while DrawSky has drawn the room's own skies.
           if (PortRoomGeo::HidesSky(area, *actor)) {
             continue;
           }
@@ -3967,7 +3804,6 @@ void CStateManager::DrawWorld() const {
       PortRoomGeo::AddSorted(area);
     }
     if (isVisArea && !thermal && !portCollisionOnly) {
-      // The decals are queued after the stash below, to draw with the opaque world.
       x884_actorModelParticles->AddStragglersToRenderer(*this);
     }
 #else
@@ -3995,12 +3831,8 @@ void CStateManager::DrawWorld() const {
 #endif
     gpRender->EnablePVS(&set, area.GetId().Value());
 #ifdef TARGET_PC
-    // Pass A of Remastered's order (RenderPrimaryPass): opaque world and models, then decals,
-    // for every area before any area's transparents. The area's sorted drawables wait in a
-    // stash for pass B; its decals and simple shadows draw now, sorted among themselves.
     portDrawToken[i] = x8dc_objectDrawToken;
     gpRender->PortStashBuckets(i);
-    // The HDR thermal cold scene draws its decals too (RenderDecalGeometry 0xf9d854).
     if (isVisArea && (!thermal || portThermalScene) && !portCollisionOnly) {
       CDecalManager::AddToRenderer(frustum, *this);
     }
@@ -4011,26 +3843,13 @@ void CStateManager::DrawWorld() const {
   }
 
 #ifdef TARGET_PC
-  // Opaque world, opaque models, sky and decals are all down (port_scene_copy.h).
   PortSceneCopyPoint();
-  // Remastered's auto-exposure measure: the opaque colour copy, before the transparents
-  // (kb topic/auto-exposure-average.md), measured in every visor too: Remastered measures the
-  // visor target's opaque frame, before X-ray pass A or the thermal cold blend
-  // (kb topic/visor-hdr-pipeline.md, step 5). The port draws the world at full size, so it
-  // measures the frame's own opaque copy. The visor-change exposure hint A/B swap
-  // (CAutoExposureHintMP1GOC) is PortRoomEnv::SetExposureState.
   if (portSceneHdrRequested && !portZoomed) {
     GXPortMeasureScene(PortRoomEnv::MeasureExposure());
   }
-  // Remastered's X-ray distortion of the opaque world (pass A of its visor post), at
-  // RenderPostOpaque: after every opaque draw and the measure above (kb
-  // topic/visor-hdr-pipeline.md, steps 5 and 7). Pass A brightens a dark frame, so measuring
-  // its output would feed back into the exposure.
   if (GetPlayerState()->GetActiveVisor(*this) == CPlayerState::kPV_XRay) {
     PortRoomEnv::XRayPass(true);
   }
-  // Pass B: each area's sorted drawables and world surfaces, in the same order and with the
-  // fog, light fade, PVS, draw token and room-geometry state pass A had for that area.
   for (int i = 0; i < areas.size(); ++i) {
     const CGameArea& area = *areas[i];
     SetupFogForArea(area);
@@ -4038,13 +3857,10 @@ void CStateManager::DrawWorld() const {
     gpRender->EnablePVS(&visibility[i], area.GetId().Value());
     x8dc_objectDrawToken = portDrawToken[i];
     gpRender->PortRestoreBuckets(i);
-    // The actors still go through the buckets; only the area's own surfaces stay out.
     PortRoomGeo::sReplacingArea = portRoomGeo[i];
     gpRender->DrawSortedGeometry(area.GetId().Value(), mask, targetMask);
     PortRoomGeo::sReplacingArea = false;
   }
-  // Remastered's silhouette shells (the Phazon Suit's aura) over the sorted geometry, reading the
-  // opaque copy (port_shell.h).
   PortShell::Flush();
 #endif
 
@@ -4088,6 +3904,9 @@ void CStateManager::DrawWorld() const {
 #endif
   gpRender->PostRenderFogs();
 
+#ifdef TARGET_PC
+  bool portVrBodyCold = false;
+#endif
   if (thermal) {
     if (!renderLast.empty()) {
       CGraphics::SetDepthRange(0.015625f, 0.03125f);
@@ -4105,9 +3924,6 @@ void CStateManager::DrawWorld() const {
     }
 #ifdef TARGET_PC
     if (portThermalScene) {
-      // Remastered draws the cold pass after the whole scene is queued, so the normal node a
-      // hot-only actor queues in the hot pass (RenderUnsortedParts 0xfa71c4) lands in the cold
-      // bins too. Draw those nodes here, with the hot pass's thermal flag for its gates.
       unsigned coldNodes = 0;
       xf34_thermalFlag = kTD_Hot;
       for (int i = 0; i < areas.size(); ++i) {
@@ -4134,6 +3950,12 @@ void CStateManager::DrawWorld() const {
       CCubeMaterial::sPortPBRThermal = CCubeMaterial::kPT_None;
       CCubeModel::PortSetThermalPass(PortVisorMesh::kTP_None);
     }
+    if (x84c_player != nullptr && !portZoomed && PortThirdPersonBody::VrBodyShown() &&
+        PortCannonAnim::ThermalBodyCold()) {
+      CPortPipelineContextScope globalPipelines(AURORA_PIPELINE_CONTEXT_GLOBAL);
+      PortThirdPersonBody::RenderVrBody(*this);
+      portVrBodyCold = true;
+    }
     if (!PortRoomEnv::ThermalPass(false, xf28_thermColdScale2 + xf24_thermColdScale1))
 #endif
     gpRender->DoThermalBlendCold();
@@ -4153,8 +3975,6 @@ void CStateManager::DrawWorld() const {
       const TAreaId id = areas[i]->GetId();
       gpRender->EnablePVS(&visibility[i], id.Value());
 #ifdef TARGET_PC
-      // A room the cold pass drew from its room geometry takes Remastered's hot world: its
-      // bit-19 meshes through the thermal override, in place of the retail hot surfaces.
       if (portRoomGeo[i]) {
         PortRoomGeo::DrawThermalHot(*this, *areas[i], frustum);
         continue;
@@ -4200,16 +4020,30 @@ void CStateManager::DrawWorld() const {
     const_cast< CStateManager* >(this)->CacheReflection();
   }
 #ifdef TARGET_PC
+  if (x84c_player != nullptr && !portZoomed && PortThirdPersonBody::StompLegShown()) {
+    CPortPipelineContextScope globalPipelines(AURORA_PIPELINE_CONTEXT_GLOBAL);
+    PortThirdPersonBody::RenderStompLeg(*this);
+  }
+  if (x84c_player != nullptr && !portZoomed && PortThirdPersonBody::VrBodyShown()) {
+    CPortPipelineContextScope globalPipelines(AURORA_PIPELINE_CONTEXT_GLOBAL);
+    if (portVrBodyCold) {
+      PortThirdPersonBody::RenderVrBodyHeat(*this);
+    } else {
+      PortThirdPersonBody::RenderVrBody(*this);
+    }
+  }
+  if (x84c_player != nullptr && !portZoomed && PortVr::VrImmersive()) {
+    CPortPipelineContextScope globalPipelines(AURORA_PIPELINE_CONTEXT_GLOBAL);
+    PortRenderVrShield(*this);
+  }
+#endif
+#ifdef TARGET_PC
   if (x84c_player != nullptr && !portZoomed) {
 #else
   if (x84c_player != nullptr) {
 #endif
 #ifdef TARGET_PC
-    // Port: when the arm cannon's FOV differs from the view's, draw it at its own
-    // FOV (a view-model FOV), so a wide view doesn't shrink it or push it off
-    // the screen's corner. "Arm cannon follows FOV" keeps the world's projection instead.
     const CGameCamera& gunCam = x870_cameraManager->GetCurrentCamera(*this);
-    // Not in third person: its charge fx and grapple beam form on the body, in the world's view.
     const bool gunFov = !PortVr::VrImmersive() && x870_cameraManager->IsInFPCamera() && !PortThirdPerson::Active() &&
                         PortDebug::GunOwnFov(gunCam.GetFov());
     const CGraphics::CProjectionState gunProj = CGraphics::GetProjectionState();
@@ -4233,9 +4067,6 @@ void CStateManager::DrawWorld() const {
       x84c_player->RenderGun(*this, x870_cameraManager->GetGlobalCameraTranslation(*this));
     }
 #ifdef TARGET_PC
-    // The third-person body has no cannon pass, but its grapple beam leaves its hand
-    // (CGrappleArm::UpdateGrappleBeam), drawn as CPlayer::RenderGun draws it; its charge and
-    // muzzle effects form at the body's cannon.
     else if (PortThirdPerson::Active() && !x870_cameraManager->IsInCinematicCamera()) {
       const CPlayerGun& gun = *x84c_player->GetPlayerGun();
       const CGrappleArm& arm = gun.GetGrappleArm();
@@ -4264,8 +4095,6 @@ void CStateManager::DrawWorld() const {
     PortViewModel::Draw(*this);
 #endif
 #ifdef TARGET_PC
-  // Remastered draws its visor effects after the post (RenderAfterPostFX 0xf9fa6c, but not in
-  // thermal), reading a copy of the post output: CMFGame calls PortDrawVisorEffects there.
   const bool portDeferVisorEffects = CCubeMaterial::sPortSceneHdr && !thermal;
   sPortVisorEffectsDeferred = portDeferVisorEffects;
 #endif
@@ -4299,8 +4128,6 @@ void CStateManager::DrawWorld() const {
   CPortPipelineContextScope globalPipelines(AURORA_PIPELINE_CONTEXT_GLOBAL);
 #endif
 #ifdef TARGET_PC
-  // Remastered 0xc6273c submits camera filters at priority 2; 0xf9fa6c draws
-  // priorities 0..4 after UberPost. Keep the cameras here, defer the filters.
   if (portSceneHdrRequested) {
     x870_cameraManager->Render(*this);
   } else
@@ -4325,7 +4152,6 @@ void CStateManager::PortDrawVisorEffects() const {
     const CActor* actor = static_cast< const CActor* >(GetObjectById(*it));
     any = actor != nullptr && PortIsVisorEffect(*actor);
   }
-  // RenderVisorEffects returns before its copy when there are no visor effect commands.
   if (!any || !aurora::gfx::vfx::begin_visor_effects())
     return;
   const CViewport backupViewport = CGraphics::GetViewport();
@@ -4449,6 +4275,9 @@ void CStateManager::BuildDynamicLightListForWorld() {
   if (listSize == 0) {
     return;
   }
+#ifdef TARGET_PC
+  listSize += 1;
+#endif
 
   if (x8e0_dynamicLights.capacity() != listSize) {
     x8e0_dynamicLights = rstl::vector< CLight >();
@@ -4461,8 +4290,6 @@ void CStateManager::BuildDynamicLightListForWorld() {
     const CGameLight* light = static_cast< const CGameLight* >(list[idx]);
     if (light && light->GetActive()) {
 #ifdef TARGET_PC
-      // Port: lights follow their actor's presented pose, so moving lights
-      // (the morph ball's glow, projectile lights) glide between ticks.
       CLight l = light->GetLight();
       CTransform4f toCur = CTransform4f::Identity();
       if (light->PortPresentedView(CTransform4f::Identity(), toCur)) {
@@ -4475,7 +4302,6 @@ void CStateManager::BuildDynamicLightListForWorld() {
       const CLight& l = light->GetLight();
 #endif
       if (l.GetIntensity() > FLT_EPSILON && l.GetRadius() > FLT_EPSILON) {
-        // TODO: This shouldn't be inlined, but currently is.
         x8e0_dynamicLights.push_back(l);
       }
     }
@@ -4535,7 +4361,6 @@ void CStateManager::DrawSpaceWarp(const CVector3f& point, float strength) const 
   }
 
 #ifdef TARGET_PC
-  // PortVr: the VR settings can turn the warp off in the headset (vr_space_warp).
   if (PortVr::VrHideSpaceWarp()) {
     return;
   }
@@ -4543,10 +4368,6 @@ void CStateManager::DrawSpaceWarp(const CVector3f& point, float strength) const 
 
   const CGameCamera& curCam = x870_cameraManager->GetCurrentCamera(*this);
 #ifdef TARGET_PC
-  // PortVr: projected through the game (body) camera and drawn flat, the warp lands at the same
-  // spot of both eye images, where the body camera would see the point, not where each eye sees
-  // it (a charged shot's warp trailed off to one side of the bullet). Immersive, it is placed in
-  // the world around the point instead, facing the head.
   if (PortVr::VrImmersive()) {
     CVector3f viewer = curCam.GetTranslation();
     CVector3f headOrigin(CVector3f::Zero());
@@ -4554,15 +4375,10 @@ void CStateManager::DrawSpaceWarp(const CVector3f& point, float strength) const 
     if (PortVr::VrHeadGaze(x870_cameraManager->GetCurrentCameraTransform(*this), headOrigin, headDirection)) {
       viewer = headOrigin;
     }
-    // At half retail's strength: seen from inside the headset the full warp read as too strong
-    // (user feedback, 2026-10-04).
     static const float kVrSpaceWarpStrengthScale = 0.5f;
     gpRender->DrawSpaceWarpWorld(point, viewer, kVrSpaceWarpStrengthScale * strength);
     return;
   }
-  // The scene is drawn from the presented camera: carry the point into the
-  // sim camera's frame as the presented one sees it, so the warp stays on it
-  // between ticks. Identity when frames aren't blended.
   const CVector3f simPoint = x870_cameraManager->GetSimulationCameraTransform(*this) *
                              (x870_cameraManager->GetCurrentCameraTransform(*this).GetQuickInverse() *
                               point);
@@ -4763,7 +4579,6 @@ bool CStateManager::SpecialSkipCinematic() {
     return false;
   }
 #ifdef TARGET_PC
-  // randomprime: with no cinematic camera alive the skip crashes.
   if (PortSkipCutscenes::Active() && !x870_cameraManager->IsInCinematicCamera()) {
     return false;
   }

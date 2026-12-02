@@ -144,7 +144,6 @@ const bool CAuxWeapon::UpdateComboFx(float dt, const CVector3f& scale, const CVe
     if (firingFx) {
       x68_ammoConsumeTimer += dt;
 #ifdef TARGET_PC
-      // Port: infinite ammo keeps a combo stream going with no missiles left.
       if (playerState.PortUsableAmount(CPlayerState::kIT_Missiles) > 0 &&
 #else
       if (playerState.GetItemAmount(CPlayerState::kIT_Missiles) > 0 &&
@@ -163,9 +162,6 @@ const bool CAuxWeapon::UpdateComboFx(float dt, const CVector3f& scale, const CVe
     }
 
 #ifdef TARGET_PC
-    // Remastered's CAuxWeaponMP1::UpdateComboFx orients the muzzle effect with the beam
-    // transform (elementgen_set_global_orientation_and_translation); the converted effects
-    // place their children along that frame.
     if (x24_muzzleFxGen->PortIsRemastered()) {
       x24_muzzleFxGen->SetGlobalOrientAndTrans(targetXf);
     } else
@@ -241,19 +237,26 @@ void CAuxWeapon::LaunchMissile(float dt, const bool underwater, bool charged, in
   const CDamageInfo& damage =
       charged ? gpTweakPlayerGun->GetComboDamage(currentBeam) : gpTweakPlayerGun->GetMissleDamage();
   const ushort sfx = charged ? skSoundId[currentBeam] : ushort(SFXsam_a_mislfire_00);
+#ifdef TARGET_PC
+  const float missileScale =
+      (!charged || currentBeam == CPlayerState::kBI_Power) ? mPortMissileScale : 1.f;
+#else
+  const float missileScale = 1.f;
+#endif
   CEntity* projectile = rs_new CEnergyProjectile(
       true, charged ? combo : static_cast< const TToken< CWeaponDescription >& >(x0_missile),
       charged ? kWT_Power : kWT_Missile, xf, kMT_Player, NWeaponTypes::get_shot_damage(damage, mgr),
       mgr.AllocateUniqueId(), kInvalidAreaId, x6c_playerId, target,
-      attribs | CWeapon::kPA_ArmCannon, underwater, CVector3f(1.f, 1.f, 1.f),
+      attribs | CWeapon::kPA_ArmCannon, underwater,
+      CVector3f(missileScale, missileScale, missileScale),
       rstl::optional_object< TLockedToken< CGenDescription > >(),
       CSfxManager::kInternalInvalidSfxId, false);
   if (projectile) {
 #ifdef TARGET_PC
-    // A combo is its beam's shot (the Super Missile is Power's); a plain missile has no beam.
     if (charged) {
       static_cast< CEnergyProjectile* >(projectile)->Projectile().PortSetBeamTint(currentBeam);
     }
+    static_cast< CEnergyProjectile* >(projectile)->PortSetImpactScale(missileScale);
 #endif
     mgr.AddObject(projectile);
     projectile->Think(dt, mgr);

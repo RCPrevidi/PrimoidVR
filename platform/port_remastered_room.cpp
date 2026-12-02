@@ -1,13 +1,3 @@
-// Room environment writer. See port_remastered_room.h.
-//
-// A port of build/mpr/roomtools/envwrite.py (with roomlib.py, gcres.py and
-// ltpb.cpp). Everything read here is untrusted file content: every read is
-// bounds checked and a malformed file fails its room, never the process.
-//
-// This file is the writer itself (envwrite.py); the parts it reads with are in
-// port_remastered_room_file.cpp, port_remastered_room_retail.cpp and
-// port_remastered_room_scripts.cpp, shared through port_remastered_room_internal.h.
-
 #include "port_remastered_room_internal.h"
 #include "port_gunship_scenery.h"
 #include "port_remastered_table.h"
@@ -16,39 +6,30 @@ namespace PortRemastered {
 namespace RoomDetail {
 namespace {
 
-// ---------------------------------------------------------------------------
-// The writer (envwrite.py)
-// ---------------------------------------------------------------------------
-
 struct RoomData {
   std::string name;
   const Pak* pak = nullptr;
-  std::vector<uint8_t> bytes;  // the ROOM file
+  std::vector<uint8_t> bytes;
   Room room;
-  Id16 id{};                   // the ROOM asset's id, as property bytes (Python's bytes_le)
+  Id16 id{};
 };
 
-// A room's BloomEffect; SLdrBloomEffect's threshold when the component leaves it out.
 struct BloomData {
   bool present = false;
   float threshold = 0.9f;
-  std::vector<float> tints; // RGBA
+  std::vector<float> tints;
 };
 
-// A ColorGrade: the retail layer it is on (-1 = always), its hint's fades, whether it is
-// requested from the start, its priority, what turns it on and off, the LUT (33^3 RGBA8,
-// red fastest).
 struct GradeData {
   int32_t layer = -1;
   float fadeIn = 0, fadeOut = 0;
   bool on = true;
-  bool master = false;  // the world's master area's (see PortRoomEnv::Grade::master)
+  bool master = false;
   int32_t priority = 50;
   std::vector<PortRoomGeo::Link> links;
   std::vector<uint8_t> lut;
 };
 
-// A Backlight: as a GradeData, with the coefficients in place of the LUT.
 struct BacklightData {
   int32_t layer = -1;
   float fadeIn = 1, fadeOut = 1;
@@ -59,15 +40,13 @@ struct BacklightData {
   std::vector<PortRoomGeo::Link> links;
 };
 
-// A VolumetricFogHint with its fog, in retail axes (see PortRoomEnv::FogHint).
 struct FogData {
   int32_t layer = -1;
-  // The raw fade splines; empty: no interpolation, the fog changes at once.
   std::vector<uint8_t> fadeIn, fadeOut;
   bool on = false;
   bool master = false;
   int32_t priority = 50;
-  float s[10] = {};  // range, scatter, absorb, m1z, decay, attenSlope, attenBias, noiseFreq, noiseStrength, lightCap
+  float s[10] = {};
   float wind[3] = {};
   bool useScriptWind = false, noProbe = false;
   float colorB[4] = {1, 1, 1, 1}, colorA[4] = {0, 0, 0, 1};
@@ -75,40 +54,31 @@ struct FogData {
   std::vector<PortRoomGeo::Link> links;
 };
 
-// A VolumetricFogRegion as CVolumetricFogRegionGOC::AddRegion and RebuildPositionalData make
-// its state, over retail world space (see PortRoomEnv::FogRegion).
 struct FogRegionData {
   int32_t layer = -1;
   bool on = false;
-  uint8_t fluid = 0; // 0 always, 1 while the camera is in a fluid, 2 while it is not
+  uint8_t fluid = 0;
   bool hasColor = false, hasCap = false;
   float m[3][4] = {};
   float edgeScale[3] = {}, mult = 1, edgeBias[3] = {}, cap = 0;
   float color[4] = {};
   float density = 0;
-  float box[6] = {}; // min, max
+  float box[6] = {};
   std::vector<PortRoomGeo::Link> links;
-  // What a transition starts from (CVolumetricFogRegionGOC::GetTransitionState).
   float distance = 250, transmittance = 0.01f;
   bool subtract = false;
 };
 
-// A VolumetricFogRegionTransition (see PortRoomEnv::FogTransition).
 struct FogTransitionData {
-  uint32_t region = 0; // index into the room's FogRegionData
+  uint32_t region = 0;
   int32_t layer = -1;
   bool on = false, autoStart = false, loop = false;
   uint8_t select = 0;
   float distance = 250, transmittance = 0.01f, color[4] = {1, 1, 1, 1}, cap = 0;
-  std::vector<uint8_t> phase; // CMayaSpline bytes
+  std::vector<uint8_t> phase;
   std::vector<PortRoomGeo::Link> links;
 };
 
-// A LightDynamic's links and timeline (see PortRoomEnv::LightTimeline): show/hide and the timeline's
-// actions (LightAct); the timeline flags, its falloff, whether its end deactivates it (its finished
-// event -> ICMP/ICTV on itself), the entity's scale x and y (for near and far), the static colour and
-// intensity (for a timeline that lacks a spline) and the splines' bytes (PortRoomEnv::kLightSplines;
-// empty: absent).
 struct LightTimelineData {
   std::vector<PortRoomGeo::Link> links;
   bool animated = false, playing = false, loop = false, offAtStart = false;
@@ -120,44 +90,38 @@ struct LightTimelineData {
   std::vector<uint8_t> splines[PortRoomEnv::kLightSplines];
 };
 
-// A directional LightDynamic (see PortRoomEnv::Sun).
 struct SunData : LightTimelineData {
   int32_t layer = -1;
   bool on = false;
-  float toSun[3] = {}; // retail world, unit length
-  float color[3] = {}; // linear colour times intensity
-  uint32_t group = PortRoomGeo::kNoGroup; // the script group that shows and hides it
-  bool casts = false; // LightFlags a103d675 (SLdrLightFlags byte 0): the light builds a shadow map
+  float toSun[3] = {};
+  float color[3] = {};
+  uint32_t group = PortRoomGeo::kNoGroup;
+  bool casts = false;
 };
 
-// A point or spot LightDynamic (see PortRoomEnv::RoomLights), as SLdrLightDynamic::Load and
-// NLightLoaders::build_light read it (kb func/light-dynamic.md).
 struct PointLightData : LightTimelineData {
   int32_t layer = -1;
   bool on = false;
   bool spot = false;
-  uint8_t falloff = 3;         // 1 linear, 2 squared, 3 smooth cubic
-  float pos[3] = {};           // retail world
-  float toLight[3] = {};       // spots: unit, against the beam
-  float color[3] = {};         // linear colour times intensity
-  float nearFar[2] = {0.25f, 1.f};  // times the entity's scale x and y
-  float cone[2] = {0.f, 45.f}; // inner, outer full angles in degrees
+  uint8_t falloff = 3;
+  float pos[3] = {};
+  float toLight[3] = {};
+  float color[3] = {};
+  float nearFar[2] = {0.25f, 1.f};
+  float cone[2] = {0.f, 45.f};
   uint32_t group = PortRoomGeo::kNoGroup;
 };
 
 struct Placement {
-  Vec3 pos{};  // GameCube world coordinates, once the world shift is added
+  Vec3 pos{};
 };
 
-// A world master room's Skybox (see PortRoomGeo::Instance::worldSky): its model, turn and
-// scale (Remastered axes; the master and its rooms share them) and its radiance.
 struct WorldSky {
   Id16 model{};
   Vec3 rot{}, scale{};
   float radiance[3] = {};
 };
 
-// A Skybox's colour times its intensity (PortRoomGeo::Instance::skyRadiance).
 void SkyRadiance(const Room& room, const Component& c, float out[3]) {
   const auto f = room.Flat(c);
   const auto intensity = f.find(kPropSkyboxIntensity);
@@ -199,13 +163,9 @@ private:
   }
   bool ReadRoomFile(const RoomPak& rp, RoomData& out, std::string& error) const;
   bool LoadAreas(uint32_t mlvl, std::string& error);
-  // A REFL or TXTR by its uuid in property byte order: the room's own pak, the master's, then the others.
   bool FindResource(const uint8_t* propertyId, uint32_t type, const RoomPak& home, std::vector<uint8_t>& out,
                     const Pak** foundIn, Id16* foundId) const;
 
-  // The room's baked lightmap (BLIT's TXTR) as BC6H layers, read once per room: the
-  // geometry's lookups index it and the roomenv carries it. `lit` is how many of the
-  // geometry's instances have a lookup (set by WriteGeometry).
   struct LightmapData {
     std::string room;
     bool ok = false;
@@ -226,16 +186,12 @@ private:
   void Exposure(const RoomData& r, const Area* area, float out[5],
                 std::vector<PortRoomEnv::FluidHint>* fluid = nullptr) const;
   void ReadBloom(const RoomData& r, BloomData& out) const;
-  // The room's global ColorGrades in component order; `area` gives their retail layers.
   void ReadGrades(const RoomData& r, const Area* area, std::vector<GradeData>& out,
                   const SceneryScripts* given = nullptr) const;
-  // The room's Backlight hints, likewise.
   void ReadBacklights(const RoomData& r, const Area* area, std::vector<BacklightData>& out,
                       const SceneryScripts* given = nullptr) const;
-  // The room's fog hints, heights in Remastered axes (the writer applies the room's shift).
   void ReadFogs(const RoomData& r, const Area* area, std::vector<FogData>& out,
                 const SceneryScripts* given = nullptr) const;
-  // The room's fog regions, placed by the area's transform `xf`.
   void ReadFogRegions(const RoomData& r, const SceneryScripts& scripts, const Mat34& xf,
                       std::vector<FogRegionData>& out, std::vector<FogTransitionData>& transitions) const;
   void ReadSuns(const RoomData& r, const SceneryScripts& scripts, const Mat34& xf, std::vector<SunData>& out) const;
@@ -243,21 +199,12 @@ private:
                        std::vector<PointLightData>& out) const;
   bool Grid(const RoomPak& rp, const Id16& id, const Vec3& shift, const std::vector<Vec3>& check,
             std::vector<uint8_t>& out, std::string& note) const;
-  // Tells RoomIO::retailModel where the room's retail models stand (RetailPlacement), and
-  // keeps the entities that placed one in m_retailEntities, for WriteGeometry to leave out.
   void PairRetailModels(const RoomData& r, const Area& area);
   std::set<int> m_retailEntities;
-  // Entities carrying a model under a retail-style id (10000000-...-XXXXXXXX) that no retail
-  // object of the area names: Remastered's own models standing in for retail objects (Central
-  // Dynamo's floor grates). WriteGeometry draws them, though they lack kPropActorAdded.
   std::set<int> m_syntheticEntities;
-  // The retail ids the room's entities carry (models it keeps), and where its entities stand
-  // (GC world space): what WriteGeometry checks before hiding a retail object.
   std::set<uint32_t> m_roomRetailIds;
   std::vector<Vec3> m_entityPositions;
-  // The room's static geometry (its ModCon components), as "<MREA id>.roomgeo".
   void WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area);
-  // The room's liquid surfaces (its water and lava render volumes), as "<MREA id>.roomliquid".
   void WriteLiquids(const RoomData& r, uint32_t mrea, const Area& area);
   std::string WriteRoom(const RoomData& r, const std::map<std::string, Placement>& placed, const Vec3& shift,
                         const float tonemap[5], const BloomData& bloom, const std::vector<GradeData>& worldGrades,
@@ -270,7 +217,7 @@ private:
   const std::vector<RoomPak>& m_others;
   const RoomIO& m_io;
   std::vector<Area> m_areas;
-  std::vector<WorldSky> m_worldSkies;  // the master's (Run), for rooms with no Skybox of their own
+  std::vector<WorldSky> m_worldSkies;
 };
 
 double Spread(const std::vector<Vec3>& a, const std::vector<Vec3>& b) {
@@ -406,11 +353,9 @@ bool Writer::MatchRoom(const RoomData& r, const std::map<std::string, Placement>
   auto err = [&](const Mat34& a, const std::vector<Vec3>& g) {
     return !doors.empty() && !g.empty() ? Spread(transformed(a), g) : 0.0;
   };
-  // Both ways, or a one-door room fits a neighbour that has that door among its own.
   auto both = [&](const Mat34& a, const std::vector<Vec3>& g) { return err(a, g) + Spread(g, transformed(a)); };
   const auto it = placed.find(r.name);
   if (it != placed.end()) {
-    // Areas can share an origin (the Frigate's do), so the doors pick among those.
     const Area* best = nullptr;
     double bestKey = 0;
     for (const Area& t : m_areas) {
@@ -430,7 +375,6 @@ bool Writer::MatchRoom(const RoomData& r, const std::map<std::string, Placement>
       return true;
     }
   }
-  // Not placed: fall back on the doors alone.
   if (doors.empty()) {
     return false;
   }
@@ -454,41 +398,54 @@ bool Writer::MatchRoom(const RoomData& r, const std::map<std::string, Placement>
   return true;
 }
 
-// The first Tonemap component's values, where the room has one; `out` keeps the rest.
 void Writer::Tonemap(const RoomData& r, float out[5]) const {
-  for (const Component* c : r.room.Of(kTonemap)) {
-    const auto f = r.room.Flat(*c);
-    for (int i = 0; i < 5; ++i) {
-      const auto it = f.find(kPropTonemap[i]);
-      if (it != f.end() && it->second.size >= 4) {
-        out[i] = ReadLEFloat(r.room.Bytes(it->second));
-      }
+  const auto components = r.room.Of(kTonemap);
+  const Component* pick = nullptr;
+  for (const Component* c : components) {
+    if (r.room.Active(*c)) {
+      pick = c;
+      break;
     }
-    break;
+  }
+  if (pick == nullptr && !components.empty()) {
+    pick = components.front();
+  }
+  if (components.size() > 1) {
+    std::string line = "  " + r.name + ": " + std::to_string(components.size()) + " tonemaps (EV, active):";
+    for (const Component* c : components) {
+      const auto f = r.room.Flat(*c);
+      const auto it = f.find(kPropTonemap[0]);
+      char item[48];
+      std::snprintf(item, sizeof item, " %g%s%s", it != f.end() && it->second.size >= 4
+                                                      ? double(ReadLEFloat(r.room.Bytes(it->second)))
+                                                      : 0.0,
+                    r.room.Active(*c) ? " on" : " off", c == pick ? " (picked)" : "");
+      line += item;
+    }
+    Log(line);
+  }
+  if (pick == nullptr) {
+    return;
+  }
+  const auto f = r.room.Flat(*pick);
+  for (int i = 0; i < 5; ++i) {
+    const auto it = f.find(kPropTonemap[i]);
+    if (it != f.end() && it->second.size >= 4) {
+      out[i] = ReadLEFloat(r.room.Bytes(it->second));
+    }
   }
 }
 
-// Version 27 stores all exposure hints in the registration list, including plain
-// mode 0 hints. The legacy header is left at the no-hint default. Priority and
-// fluid visibility are independent fields (SLdrAutoExposureHint::Load 0x538b54).
-// No transform/volume ranking occurs in UpdateTonemapping 0xaffb18.
-//
-// The two hints a CAutoExposureHintMP1 swaps between (role 1 for the one its 0x9ea1739d link
-// reaches, 2 for its 0x4ff221ac link; which is the normal view and which the thermal one is
-// inferred from the data (unverified)) go to `fluid` whatever their mode, with the
-// instance's number in `pair`, and out of the plain-hint pick.
 void Writer::Exposure(const RoomData& r, const Area* area, float out[5],
                       std::vector<PortRoomEnv::FluidHint>* fluid) const {
   out[0] = out[1] = out[2] = 0.f;
   out[3] = 32.f;
   out[4] = 0.5f;
-  // The hints' entities are (de)activated by the area's scripts (the hangar's intro camera,
-  // say), which registers and unregisters them.
   SceneryScripts scripts;
   if (fluid != nullptr && area != nullptr && !r.room.Of(kAutoExposureHint).empty()) {
     scripts = MatchScripts(r.room, *area);
   }
-  std::map<const Component*, std::pair<uint8_t, uint8_t>> paired;  // hint -> role, pair
+  std::map<const Component*, std::pair<uint8_t, uint8_t>> paired;
   {
     const auto& comps = r.room.Components();
     int instances = 0, unresolved = 0;
@@ -507,7 +464,7 @@ void Writer::Exposure(const RoomData& r, const Area* area, float out[5],
       ++instances;
       unresolved += ok ? 0 : 1;
     }
-    std::string modes;  // "A modes / B modes", for the import log
+    std::string modes;
     for (int role = 1; role <= 2; ++role) {
       modes += role == 1 ? " (A modes" : "; B modes";
       for (const auto& [hint, rp] : paired) {
@@ -545,9 +502,6 @@ void Writer::Exposure(const RoomData& r, const Area* area, float out[5],
                              ? ExposureHintMode(ReadLE32(r.room.Bytes(modeIt->second)))
                              : 0;
     const auto pairIt = paired.find(c);
-    // All hints participate in the same priority-ordered registration list. The
-    // old importer mistook priority (0x590d6843) for a fluid mode and picked one
-    // plain hint by transform scale, neither of which the shipped loader does.
     if (fluid != nullptr) {
       PortRoomEnv::FluidHint h;
       h.mode = mode;
@@ -572,7 +526,7 @@ void Writer::Exposure(const RoomData& r, const Area* area, float out[5],
             continue;
           }
           if (!PortRoomEnv::PseudoSender(link.sender)) {
-            link.sender &= 0x3ffffff;  // as CEntity sends it: no layer bits
+            link.sender &= 0x3ffffff;
           }
           h.links.push_back({link.sender, link.state, link.action});
         }
@@ -597,7 +551,6 @@ void Writer::Exposure(const RoomData& r, const Area* area, float out[5],
   }
 }
 
-// The first BloomEffect component's values, where the room has one; `out` keeps the rest.
 void Writer::ReadBloom(const RoomData& r, BloomData& out) const {
   for (const Component* c : r.room.Of(kBloomEffect)) {
     const auto f = r.room.Flat(*c);
@@ -616,8 +569,6 @@ void Writer::ReadBloom(const RoomData& r, BloomData& out) const {
         }
       }
     }
-    // UberPost accumulates five tints from the list with no length check
-    // (FUN_006b5310; kb topic/bloom-no-bloomeffect.md): missing ones add black (inferred).
     if (out.tints.size() < 20) {
       out.tints.resize(20, 0.f);
     }
@@ -632,13 +583,12 @@ void Writer::ReadGrades(const RoomData& r, const Area* area, std::vector<GradeDa
   if (grades.empty()) {
     return;
   }
-  std::map<int, const Component*> hints;  // by entity
+  std::map<int, const Component*> hints;
   for (const Component* c : r.room.Of(kColorGradeHint)) {
     if (c->entity >= 0) {
       hints.emplace(c->entity, c);
     }
   }
-  // The master's are driven by its own script objects (MasterScripts), a room's by retail's.
   SceneryScripts scripts;
   if (given != nullptr) {
     scripts = *given;
@@ -654,8 +604,6 @@ void Writer::ReadGrades(const RoomData& r, const Area* area, std::vector<GradeDa
     const auto hf = r.room.Flat(*h->second);
     const auto global = hf.find(kPropHintGlobal);
     const bool isGlobal = global != hf.end() && global->second.size >= 1 && r.room.Bytes(global->second)[0] != 0;
-    // A local hint is requested only by its connections (OnRequest/OffRequest); one with
-    // none that the port can follow never shows.
     std::vector<PortRoomGeo::Link> links;
     const auto linked = scripts.links.find(c->entity);
     if (linked != scripts.links.end()) {
@@ -665,7 +613,7 @@ void Writer::ReadGrades(const RoomData& r, const Area* area, std::vector<GradeDa
           continue;
         }
         if (!PortRoomEnv::PseudoSender(link.sender)) {
-          link.sender &= 0x3ffffff;  // as CEntity sends it: no layer bits
+          link.sender &= 0x3ffffff;
         }
         links.push_back(link);
       }
@@ -697,7 +645,6 @@ void Writer::ReadGrades(const RoomData& r, const Area* area, std::vector<GradeDa
       Log("  " + r.name + ": colour grade LUT unreadable (" + error + ")");
       continue;
     }
-    // Defaults as CGameHintBase's.
     auto fade = [&](uint32_t prop) {
       const auto it = hf.find(prop);
       return it != hf.end() && it->second.size >= 4 ? ReadLEFloat(r.room.Bytes(it->second)) : 2.f;
@@ -708,7 +655,6 @@ void Writer::ReadGrades(const RoomData& r, const Area* area, std::vector<GradeDa
     if (r.room.Nested(*h->second, {kPropHintPriority[0], kPropHintPriority[1]}, priority) && priority.size >= 4) {
       g.priority = int32_t(ReadLE32(r.room.Bytes(priority)));
     }
-    // A global hint is requested while its entity is active; a local one once told to.
     g.on = isGlobal && r.room.Active(*h->second);
     g.links = std::move(links);
     const auto layer = scripts.layer.find(c->entity);
@@ -723,7 +669,6 @@ void Writer::ReadBacklights(const RoomData& r, const Area* area, std::vector<Bac
   if (lights.empty()) {
     return;
   }
-  // The master's are driven by its own script objects (MasterScripts), a room's by retail's.
   SceneryScripts scripts;
   if (given != nullptr) {
     scripts = *given;
@@ -746,7 +691,7 @@ void Writer::ReadBacklights(const RoomData& r, const Area* area, std::vector<Bac
           continue;
         }
         if (!PortRoomEnv::PseudoSender(link.sender)) {
-          link.sender &= 0x3ffffff;  // as CEntity sends it: no layer bits
+          link.sender &= 0x3ffffff;
         }
         links.push_back(link);
       }
@@ -793,7 +738,6 @@ void Writer::ReadFogs(const RoomData& r, const Area* area, std::vector<FogData>&
   for (const Component* c : r.room.Of(kVolumetricFog)) {
     fogOf[c->entity] = c;
   }
-  // The master's are driven by its own script objects (MasterScripts), a room's by retail's.
   SceneryScripts scripts;
   if (given != nullptr) {
     scripts = *given;
@@ -860,8 +804,6 @@ void Writer::ReadFogs(const RoomData& r, const Area* area, std::vector<FogData>&
     g.s[3] = value(kPropFogM1z, 0.95f);
     const float residual = value(kPropFogResidual, 0.01f);
     g.s[4] = residual > 0 && residual < 1 ? -std::log(residual) / g.s[0] : 0.f;
-    // Attenuation by height: factor = slope * y + bias, between heights a and b (Remastered y;
-    // retail's z is that plus the room's shift, which the writer folds into the bias).
     Span at;
     float a = 0, b = 0, slope = 0, bias = 1;
     auto atten = [&](uint32_t id, float& dst) {
@@ -904,8 +846,6 @@ void Writer::ReadFogs(const RoomData& r, const Area* area, std::vector<FogData>&
         g.wind[i] = std::isfinite(v[i]) ? float(v[i]) : 0.f;
       }
     }
-    // The density spline, sampled at (i/63)^2 * range. Without one it is the loader's empty
-    // spline, which evaluates to 0: no fog.
     PortMayaSpline lut;
     Span ls;
     if (!r.room.Nested(fog, {kPropFogLut}, ls) || !lut.Load(r.room.Bytes(ls), ls.size)) {
@@ -915,8 +855,6 @@ void Writer::ReadFogs(const RoomData& r, const Area* area, std::vector<FogData>&
       const float u = float(i) / 63.f;
       g.lut[i] = lut.Eval(u * u * g.s[0]);
     }
-    // The fade interpolations: a wrapper property, then a property list holding the
-    // interpolation's type and its spline.
     auto fade = [&](uint32_t prop) {
       Span sp;
       if (r.room.Nested(*h, {prop}, sp) && sp.size > 6) {
@@ -929,7 +867,6 @@ void Writer::ReadFogs(const RoomData& r, const Area* area, std::vector<FogData>&
               return std::vector<uint8_t>(d, d + p.data.size);
             }
           }
-          // A Time interpolation without its spline is an empty one (done at once).
           static const uint8_t kEmpty[15] = {};
           return std::vector<uint8_t>(kEmpty, kEmpty + sizeof(kEmpty));
         }
@@ -950,7 +887,6 @@ void Writer::ReadFogs(const RoomData& r, const Area* area, std::vector<FogData>&
   }
 }
 
-// Version 19's links, animation block and splines (port_room_env.h).
 static void AppendLightTimeline(std::vector<uint8_t>& out, const LightTimelineData& l) {
   AppendLE32(out, uint32_t(l.links.size()));
   for (const PortRoomGeo::Link& link : l.links) {
@@ -979,8 +915,6 @@ static void AppendLightTimeline(std::vector<uint8_t>& out, const LightTimelineDa
   }
 }
 
-// A LightDynamic's links and timeline (SLdrLightDynamic's Attributes and splines; kb
-// func/light-dynamic.md), whatever its kind. `l.scale`, `l.intensity` and `l.rgb` are the caller's.
 static void ReadLightTimeline(const RoomData& r, const Component& c, const std::vector<Connection>& conns,
                               const SceneryScripts& scripts, LightTimelineData& l) {
   Span sp;
@@ -999,7 +933,6 @@ static void ReadLightTimeline(const RoomData& r, const Component& c, const std::
       const uint32_t falloff = ReadLE32(r.room.Bytes(sp));
       l.animFalloff = falloff == kLightFalloffSquared ? 2 : falloff == kLightFalloffLinear ? 1 : 3;
     }
-    // One spline, checked; the gradient's four follow one another.
     const auto take = [&](uint32_t a, uint32_t b, std::vector<uint8_t>& to) {
       PortMayaSpline check;
       if (r.room.Nested(c, {a, b}, sp) && check.Load(r.room.Bytes(sp), sp.size)) {
@@ -1064,9 +997,7 @@ void Writer::ReadSuns(const RoomData& r, const SceneryScripts& scripts, const Ma
     if (!r.room.Xform(*c, pos, euler, scale)) {
       continue;
     }
-    // The light shines along its local +Y (rotated by Rz*Ry*Rx), so -Y points at the sun. Checked
-    // against Remastered's hangar, where the white key light casts the beam's shadow toward the door.
-    constexpr double kDegToRad = 3.14159265358979323846 / 180; // M_PI isn't in MSVC's <cmath>
+    constexpr double kDegToRad = 3.14159265358979323846 / 180;
     const double x = euler[0] * kDegToRad, y = euler[1] * kDegToRad, z = euler[2] * kDegToRad;
     const double cx = std::cos(x), sx = std::sin(x), cy = std::cos(y), sy = std::sin(y), cz = std::cos(z),
                  sz = std::sin(z);
@@ -1100,16 +1031,11 @@ void Writer::ReadSuns(const RoomData& r, const SceneryScripts& scripts, const Ma
     s.scale[0] = float(std::max(scale[0], 0.0));
     s.scale[1] = float(std::max(scale[1], 0.0));
     ReadLightTimeline(r, *c, conns, scripts, s);
-    // LightFlags (35b27754) byte 0, a103d675: RebuildLightProxy gates the shadow map on it
-    // (build_directional_shadow_map_data 0x89da60); absent (the struct's count 0) is 0.
     if (r.room.Nested(*c, {kPropLightFlags[0], kPropLightFlags[1]}, sp) && sp.size >= 1) {
       s.casts = r.room.Bytes(sp)[0] != 0;
     }
     const auto layer = scripts.layer.find(c->entity);
     s.layer = layer != scripts.layer.end() ? int32_t(layer->second) : -1;
-    // A sun on no story layer is the room's own and starts on even if its entity doesn't: the
-    // hangar's key sun is only switched on by the escape's camera, yet Remastered casts its
-    // shadows from the first visit. Story-layer suns (the intro's) follow their script.
     s.on = r.room.Active(*c) || s.layer < 0;
     const auto group = scripts.group.find(c->entity);
     if (group != scripts.group.end()) {
@@ -1129,7 +1055,6 @@ void Writer::ReadSuns(const RoomData& r, const SceneryScripts& scripts, const Ma
 
 void Writer::ReadPointLights(const RoomData& r, const SceneryScripts& scripts, const Mat34& xf,
                              std::vector<PointLightData>& out) const {
-  // Read once for the room, not once per light.
   const std::vector<Connection> conns = ReadConnections(r.room);
   for (const Component* c : r.room.Of(kLightDynamic)) {
     const auto f = r.room.Flat(*c);
@@ -1149,8 +1074,6 @@ void Writer::ReadPointLights(const RoomData& r, const SceneryScripts& scripts, c
       l.pos[i] = float(w[size_t(i)]);
     }
     if (l.spot) {
-      // A spot shines along its local +Z (CLightSceneNodeProxy::UpdateLightFromTransform), turned
-      // Rz * Ry * Rx as the suns' +Y.
       constexpr double kDegToRad = 3.14159265358979323846 / 180;
       const double x = euler[0] * kDegToRad, y = euler[1] * kDegToRad, z = euler[2] * kDegToRad;
       const double cx = std::cos(x), sx = std::sin(x), cy = std::cos(y), sy = std::sin(y), cz = std::cos(z),
@@ -1194,7 +1117,6 @@ void Writer::ReadPointLights(const RoomData& r, const SceneryScripts& scripts, c
     if (r.room.Nested(*c, {kPropLightDistance, kPropLightDistanceFar}, sp) && sp.size >= 4) {
       l.nearFar[1] = ReadLEFloat(r.room.Bytes(sp));
     }
-    // build_light scales the range by the entity's scale: near by x, far by y.
     l.nearFar[0] *= float(std::max(scale[0], 0.0));
     l.nearFar[1] *= float(std::max(scale[1], 0.0));
     if (r.room.Nested(*c, {kPropLightCone, kPropLightConeInner}, sp) && sp.size >= 4) {
@@ -1234,8 +1156,7 @@ void Writer::ReadFogRegions(const RoomData& r, const SceneryScripts& scripts, co
   if (regions.empty()) {
     return;
   }
-  std::map<int, uint32_t> regionOf; // the first region written on each entity
-  // Retail world -> Remastered world: R2G times the area's inverse.
+  std::map<int, uint32_t> regionOf;
   double g[3][3], gt[3];
   {
     double a[3][3], inv[3][3];
@@ -1286,8 +1207,6 @@ void Writer::ReadFogRegions(const RoomData& r, const SceneryScripts& scripts, co
     const float intensity = value(kPropRegionIntensity, -1.f);
     const float cap = value(kPropRegionCap, -1.f);
     const float edge = value(kPropRegionEdge, 2.f);
-    // CVolumetricFogRegionGOC::AddRegion: a subtracting region's density, colour and cap are
-    // negative; an overriding one scales what is there by 0 at its core.
     FogRegionData d;
     const float sign = mode == kRegionSubtract ? -1.f : 1.f;
     d.mult = mode == kRegionOverride ? 0.f : 1.f;
@@ -1304,8 +1223,6 @@ void Writer::ReadFogRegions(const RoomData& r, const SceneryScripts& scripts, co
       d.cap = sign * cap;
     }
     d.fluid = fluid == kRegionInsideFluid ? 1 : fluid == kRegionOutsideFluid ? 2 : 0;
-    // RebuildPositionalData: the entity's transform (CTransform4f::RotateZYXTranslate of its
-    // euler degrees) with its columns scaled, over the unit box around the origin.
     double m[3][3];
     {
       const double k = 3.14159265358979323846 / 180.0;
@@ -1325,7 +1242,6 @@ void Writer::ReadFogRegions(const RoomData& r, const SceneryScripts& scripts, co
     if (!Invert3(m, minv)) {
       continue;
     }
-    // world (retail) -> 0..1 over the box: minv (g p + gt - pos) + 0.5.
     for (int i = 0; i < 3; ++i) {
       double t = 0.5;
       for (int j = 0; j < 3; ++j) {
@@ -1334,8 +1250,6 @@ void Writer::ReadFogRegions(const RoomData& r, const SceneryScripts& scripts, co
       }
       d.m[i][3] = float(t);
     }
-    // The edge ramps come from Remastered's world box (its axes, not the region's), as the
-    // game makes them; the cull box is the same box in retail world space.
     const float width = std::max(edge, 0.001f);
     for (int i = 0; i < 3; ++i) {
       const double size = std::fabs(m[i][0]) + std::fabs(m[i][1]) + std::fabs(m[i][2]);
@@ -1393,8 +1307,6 @@ void Writer::ReadFogRegions(const RoomData& r, const SceneryScripts& scripts, co
     regionOf.emplace(c->entity, uint32_t(out.size()));
     out.push_back(std::move(d));
   }
-  // Each transition moves the region on the entity it links to (the first region of it,
-  // as Start's GetFirstComponentByComponentType finds it).
   const std::vector<Component>& comps = r.room.Components();
   for (const Component* c : r.room.Of(kVolumetricFogRegionTransition)) {
     std::vector<int> targets = ReadEntityLinks(r.room, size_t(c - comps.data()));
@@ -1440,7 +1352,6 @@ void Writer::ReadFogRegions(const RoomData& r, const SceneryScripts& scripts, co
         }
       }
     }
-    // The GOC's target colour: CColor4f::ScaleRGB by the intensity.
     const float intensity = value(kPropTransitionIntensity, 1.f);
     for (int i = 0; i < 3; ++i) {
       t.color[i] *= intensity;
@@ -1468,15 +1379,12 @@ void Writer::ReadFogRegions(const RoomData& r, const SceneryScripts& scripts, co
   }
 }
 
-// One decoded LTPB texture, placed in the room's grid of 64x64x16 blocks.
 struct GridTexture {
   int32_t bx, by, bz;
   uint32_t index, kind, format, w, h, depth;
   std::vector<float> rgba;
 };
 
-// The textures of an LTPB: the TXTR forms inside it, each preceded by a 77 byte record.
-// Only those `want` accepts (it sees the record fields, not the data) are decoded.
 bool ReadGridTextures(const std::vector<uint8_t>& d, const std::function<bool(const GridTexture&)>& want,
                       std::vector<GridTexture>& textures, std::string& note) {
   std::string error;
@@ -1523,12 +1431,6 @@ bool ReadGridTextures(const std::vector<uint8_t>& d, const std::function<bool(co
   return true;
 }
 
-// The room's own baked-lighting tiles (its LTPB), keyed by world tile and written as the
-// version 21 tile set of port_room_env.h. Remastered keeps one world-wide virtual texture
-// of such tiles: each loaded area registers its own copy of every tile it bakes, and which
-// copy is mapped depends on the load order (see port_room_env_tiles.h), so the runtime
-// decides that, and nothing here borrows from a neighbour.
-// The LTPB is the one the ROOM's BLIT names: 25 rooms keep theirs in the world's master pak.
 bool Writer::Grid(const RoomPak& rp, const Id16& id, const Vec3& shift, const std::vector<Vec3>& check,
                   std::vector<uint8_t>& out, std::string& note) const {
   out.clear();
@@ -1604,7 +1506,6 @@ bool Writer::Grid(const RoomPak& rp, const Id16& id, const Vec3& shift, const st
             }
             ++litCount;
             for (int k = 0; k < 3; ++k) {
-              // So a lit point never packs as an empty one.
               const float m = std::isnan(mean[k]) ? mean[k] : std::max(mean[k], floor);
               const uint16_t h = FloatToHalf(m);
               p[2 * k] = uint8_t(h);
@@ -1660,13 +1561,8 @@ bool Writer::Grid(const RoomPak& rp, const Id16& id, const Vec3& shift, const st
                           [](const Built& a, const Built& b) { return a.tile.key == b.tile.key; }),
               built.end());
 
-  // Point k sits at 2k metres in Remastered's axes, not in the middle of a 2 m cell:
-  // CBakedLightingProbeTexture::Initialize (0x1c8cbc) rounds the box to points
-  // (floor(x * 0.5 + 0.5)) and maps to texels by Scale(1 / size) * Translate(0.5 - lo) *
-  // Scale(0.5), so texel k's middle is point lo + k. Tiles are keyed by world point, so
-  // there is no crop origin here.
   float m[12];
-  const Vec3 shifted = MulR2G(shift);  // R2G is its own transpose
+  const Vec3 shifted = MulR2G(shift);
   for (int i = 0; i < 3; ++i) {
     for (int j = 0; j < 3; ++j) {
       m[i * 4 + j] = float(kR2G[j][i] / 2);
@@ -1732,13 +1628,10 @@ bool Writer::Grid(const RoomPak& rp, const Id16& id, const Vec3& shift, const st
   return true;
 }
 
-// An MCON's instances: instance i draws models[index[i]] at transforms[i], twelve
-// floats that are the rows of a 3x4 matrix in the room's own frame.
 struct Mcon {
-  std::vector<Id16> models;  // in a pak's byte order
+  std::vector<Id16> models;
   std::vector<uint16_t> index;
   const uint8_t* transforms = nullptr;
-  // Per instance, the lightmap lookup (offU, offV, scale, 0); empty when the MCON has none.
   std::vector<std::array<float, 4>> lookups;
 };
 
@@ -1756,7 +1649,6 @@ bool ReadMcon(const std::vector<uint8_t>& d, Mcon& out) {
     if (ReadBE32(&d[o]) == FourCC("MCVD")) {
       size_t p = start;
       const size_t stop = start + size_t(size);
-      // A counted vector of `width` byte items; null when it runs past the chunk.
       auto vec = [&](size_t width, size_t& count) -> const uint8_t* {
         if (stop - p < 4) {
           return nullptr;
@@ -1772,7 +1664,6 @@ bool ReadMcon(const std::vector<uint8_t>& d, Mcon& out) {
       };
       size_t models = 0, other = 0, transforms = 0, indices = 0;
       const uint8_t* m = vec(16, models);
-      // Then ids, colours, the instance transforms, object transforms and a byte each.
       if (m == nullptr || vec(16, other) == nullptr || vec(16, other) == nullptr) {
         return false;
       }
@@ -1790,8 +1681,6 @@ bool ReadMcon(const std::vector<uint8_t>& d, Mcon& out) {
       for (size_t i = 0; i < indices; ++i) {
         out.index.push_back(ReadLE16(ix + 2 * i));
       }
-      // Then a vec(2) of zeros, a vec(1) per instance and one per model, and the lookups.
-      // They are optional: anything that does not fit leaves the MCON without.
       size_t lookups = 0;
       if (vec(2, other) != nullptr && vec(1, other) != nullptr && vec(1, other) != nullptr) {
         const uint8_t* lm = vec(16, lookups);
@@ -1818,20 +1707,16 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
   if (!m_io.model || (m_io.wantsGeometry && !m_io.wantsGeometry(r.name))) {
     return;
   }
-  // kR2G as a signed permutation: gc[i] = kSign[i] * remastered[kAxis[i]].
   static const int kAxis[3] = {0, 2, 1};
   static const double kSign[3] = {-1, 1, 1};
   const RoomPak home{r.name, r.pak};
   std::vector<PortRoomGeo::Instance> instances;
   size_t dropped = 0;
-  SceneryScripts scripts = MatchScripts(r.room, area);  // `pieces` adds the objects hidden
+  SceneryScripts scripts = MatchScripts(r.room, area);
   for (const auto& [key, stat] : scripts.missStats) {
     Log("  " + r.name + ": untraced " + std::to_string(stat.first) + " connection(s) on " +
         std::to_string(stat.second.size()) + " entities: " + key);
   }
-  // Whether an entity that starts inactive can be shown: by a retail object (links) or by
-  // Remastered's own script. One that cannot is never seen: the ships of the landing
-  // cutscene sit in the sky and on the pad, where retail's own ship already is.
   auto canShow = [&](int entity) {
     const auto links = scripts.links.find(entity);
     return scripts.scriptShows.count(entity) != 0 ||
@@ -1839,8 +1724,6 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
             std::any_of(links->second.begin(), links->second.end(),
                         [](const PortRoomGeo::Link& l) { return l.action != PortRoomGeo::kHide; }));
   };
-  // Whether a link shows the entity and another hides it again, the hide carrying its Timer's
-  // delay: the hangar's boundary shield flashes for 0.25 s when a hit is blocked.
   auto showsAndHides = [&](int entity) {
     const auto links = scripts.links.find(entity);
     if (links == scripts.links.end()) {
@@ -1851,13 +1734,10 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
            std::any_of(v.begin(), v.end(), [](const PortRoomGeo::Link& l) { return l.action == PortRoomGeo::kHide; });
   };
   size_t gated = 0, linked = 0, grouped = 0, inactive = 0, unresolved = 0;
-  // What the entity's scripts make of an instance: its layer, whether it starts shown, and
-  // what shows and hides it.
   auto script = [&](PortRoomGeo::Instance& inst, int entity, bool active) {
     inst.active = active;
     const auto layer = scripts.layer.find(entity);
     if (layer != scripts.layer.end() && layer->second != 0) {
-      // Layer 0 is always on; leaving it unset skips the lookup.
       inst.layer = layer->second;
       ++gated;
     }
@@ -1875,8 +1755,6 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
       ++unresolved;
     }
   };
-  // An entity's transform in GC axes: Rz * Ry * Rx of its angles, as retail builds an
-  // editor transform, then its scale and position.
   auto place = [&](PortRoomGeo::Instance& inst, const Vec3& pos, const Vec3& rot, const Vec3& scale) {
     double s[3], k[3];
     for (int i = 0; i < 3; ++i) {
@@ -1895,8 +1773,6 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
       inst.transform[4 * row + 3] = float(kSign[row] * pos[kAxis[row]]);
     }
   };
-  // The instance's slot in the room's baked lightmap, when the lightmap loaded and the
-  // lookup is one (PortRoomGeo::HasLightmapLookup: a scale of 0 is one texel).
   const bool lightmapOk = Lightmap(r).ok;
   size_t lookups = 0;
   auto setLookup = [&](PortRoomGeo::Instance& inst, const float* v) {
@@ -1926,9 +1802,7 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
       Log("  " + r.name + ": unreadable MCON");
       continue;
     }
-    // The instances are in room space, not relative to the component's entity: where an
-    // entity is off the origin, adding its position moves the geometry off the room's doors.
-    std::vector<int> state(mcon.models.size(), 0);  // 1 converted, 2 not
+    std::vector<int> state(mcon.models.size(), 0);
     std::vector<uint32_t> ids(mcon.models.size(), 0);
     for (size_t i = 0; i < mcon.index.size(); ++i) {
       const size_t model = mcon.index[i];
@@ -1963,9 +1837,6 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
       ++modcons;
     }
   }
-  // A world model (WMDL) that the room only lists among its resources, which no component
-  // places: a piece of the room's own geometry in room space, such as the grating floor of
-  // Elite Quarters Access (00o) that no MCON has. A WMDL a component names is a liquid's.
   for (const size_t at : r.room.Listed()) {
     std::vector<uint8_t> data;
     uint32_t id = 0;
@@ -1989,21 +1860,9 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
     std::snprintf(line, sizeof line, "  %s: world model %08X", r.name.c_str(), id);
     Log(line);
   }
-  // Scenery Remastered added as actors rather than as room geometry: the frame around each
-  // door, and pieces of the room itself that sit on its "RS" layer. They carry kPropActorAdded,
-  // which no actor that retail also has does. Each is drawn on the retail layer its own layer
-  // stands for, shown and hidden by the retail objects that drive it, and moved by the
-  // platform that carries it, if one does (MatchScripts). Property 1285da4d, which some
-  // carry, names no parent: most actors with it stand still, and the room's script
-  // connections are what make one a platform's.
-  std::map<Id16, uint32_t> actorModels;  // 0 when the model did not convert
+  std::map<Id16, uint32_t> actorModels;
   size_t actors = 0, riding = 0, glowing = 0, retailDrawn = 0, animated = 0;
-  // Characters read so far, by pak id; null when one did not read.
   std::map<Id16, std::unique_ptr<PortRemasteredAnim::Character>> characters;
-  // By component index: the glow its incandescence modulator gives it. A channel or
-  // intensity the modulator leaves out is 1. The door frames' modulators fade in no time
-  // and nothing starts them, so the glow holds from the start; one something else starts
-  // (6 in all) leaves its actor as the material has it.
   std::map<size_t, std::array<float, 3>> glows;
   const std::vector<Component>& comps = r.room.Components();
   const std::vector<Connection> links = ReadConnections(r.room);
@@ -2036,14 +1895,6 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
     }
     glows[size_t(target)] = glow;
   }
-  // Entities a Timer hides. One that also starts hidden is shown only while an event plays:
-  // the waterfalls of Ice Shorelines and the Hive Totem pour for 17 and 6.25 s and fade with
-  // their Waterfalls.GRDU driver, and pieces of the Frigate's hangar flash for 0.25 s. Their
-  // links keep the timers' delays (Link::delay); those with a float driver that moves a
-  // parameter of their material (driverOf) are kept with the driver, those with both a show and
-  // a hide link (the hangar's boundary shield) are kept with the links, the others are left out. An
-  // animated actor is drawn: the Mines turbine's explosion, shown 5.5 s after its pickup is
-  // taken and hidden 2.5 s later, partway through its clip.
   std::set<int> timedOff;
   for (const Connection& link : links) {
     const int target = r.room.ByGuid(link.target);
@@ -2052,14 +1903,7 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
       timedOff.insert(comps[size_t(target)].entity >= 0 ? comps[size_t(target)].entity : target);
     }
   }
-  // An animated actor whose character has more than one bone: the hangar's floating debris,
-  // the Mines spinner's and Omega's tank's explosions, the Omega Pirate's death in the phazon
-  // pool. Their joints move rigid pieces (each triangle is on the joint that weighs most in
-  // it, TriangleJoint), so each joint's triangles are a model of their own (RoomIO::piece),
-  // posed by the joint's skin matrix. Its clips: the actor's own animation, looped when it
-  // starts shown and else played once from each time it is shown, then the animation of each
-  // ActorKeyframe that plays it (SceneryScripts::keyframes), started by the keyframe's Play.
-  std::map<std::pair<Id16, int>, uint32_t> pieceModels;  // 0 when the piece did not convert
+  std::map<std::pair<Id16, int>, uint32_t> pieceModels;
   auto pieces = [&](const Component& c, const PortRemasteredAnim::Character& ch, const PortRemasteredAnim::Anim& own,
                     const Id16& model, const Vec3& pos, const Vec3& rot, const Vec3& scale, bool active) {
     std::vector<uint8_t> data;
@@ -2110,12 +1954,6 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
         clips.push_back({anim, loop != f.end() && loop->second.size == 1 && r.room.Bytes(loop->second)[0] != 0});
       }
     }
-    // Per clip, per frame, the joints' skin matrices in GC axes (M' = A M A^T, t' = A t for the
-    // axis change A). A joint whose matrices are all rotations bakes as rotation quaternions
-    // and translations. One that scales (Remastered keys joint scale, inherited down the
-    // chain as abs_bone_rel does, 0xba19a0) bakes M = R U per frame: R the rotation of the
-    // polar decomposition as a quaternion, U = R^T M the stretch (kept in `stretch`, nine per
-    // frame). Only a reflection or a collapsed matrix cannot be a piece's pose.
     struct Frame {
       double m[3][3];
       double t[3];
@@ -2170,7 +2008,6 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
           double rot[3][3];
           std::memcpy(rot, m, sizeof rot);
           if (!rigid) {
-            // Polar decomposition: R <- (R + R^-T) / 2 until it settles.
             bool settled = false;
             for (int it = 0; it < 64 && !settled; ++it) {
               const double det = rot[0][0] * (rot[1][1] * rot[2][2] - rot[1][2] * rot[2][1]) -
@@ -2180,7 +2017,7 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
                 Log("  " + r.name + ": animation \"" + clips[i].anim->name + "\" collapses joint " + std::to_string(j));
                 return false;
               }
-              double inv[3][3];  // the inverse transpose = the cofactor matrix / det
+              double inv[3][3];
               for (int a = 0; a < 3; ++a) {
                 for (int b = 0; b < 3; ++b) {
                   const int a1 = (a + 1) % 3, a2 = (a + 2) % 3, b1 = (b + 1) % 3, b2 = (b + 2) % 3;
@@ -2208,7 +2045,6 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
             }
             std::memcpy(m, rot, sizeof m);
           }
-          // The quaternion of m, from its largest component.
           double q[4];
           const double trace = m[0][0] + m[1][1] + m[2][2];
           if (trace > 0) {
@@ -2243,10 +2079,6 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
       }
       frames[i].clear();
     }
-    // Each piece's bounds as its first clip starts, in world space, and the retail objects in
-    // them it stands for (Script::hidden): debris, and Actors in the same Active state - the
-    // hangar's floating debris, but not Omega's whole tank, which our explosion replaces only
-    // once it is shown.
     if (!PortRemasteredAnim::SkinPose(ch, *clips[0].anim, 0, skin)) {
       return false;
     }
@@ -2287,7 +2119,6 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
         }
       }
     }
-    // How far a retail object's origin is outside the nearest piece (0 inside).
     auto outside = [&](const Vec3& at) {
       double best = HUGE_VAL;
       for (const auto& box : bounds) {
@@ -2308,18 +2139,17 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
       bool hide = isDebris(o) && outside(o.pos) <= kPieceDebrisNear;
       if (o.type == kRetailActor && o.propCount == kRetailActorProps && o.props.size() >= kRetailActorActiveFromEnd &&
           (o.props[o.props.size() - kRetailActorActiveFromEnd] != 0) == active) {
-        // An Actor whose debris starts where it stands is that debris's intact form.
         const bool twin = std::any_of(area.objects.begin(), area.objects.end(), [&](const ScriptObject& d) {
           return isDebris(d) && d.hasPos && MaxAbs(d.pos, o.pos) < 0.01;
         });
         hide = outside(o.pos) <= (twin ? kPieceDebrisNear : kPieceNear);
       }
       if (hide) {
-        hidden.push_back(o.id & 0x3FFFFFFu);  // as TEditorId::Value, without the layer
+        hidden.push_back(o.id & 0x3FFFFFFu);
       }
     }
     size_t made = 0;
-    const size_t first = instances.size();  // the first piece, whose shown state hides them
+    const size_t first = instances.size();
     std::string models;
     for (const int j : joints) {
       auto known = pieceModels.find({model, j});
@@ -2371,7 +2201,6 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
         " retail objects hidden");
     return made != 0;
   };
-  // A static model's bounds in its own (Remastered) axes; false when it does not read.
   auto modelBounds = [&](const uint8_t* id, Vec3& lo, Vec3& hi) {
     std::vector<uint8_t> data;
     PortRemastered::Model cmdl;
@@ -2392,9 +2221,6 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
     }
     return lo[0] <= hi[0];
   };
-  // Whether a model draws a Chozo Lore sheet (9D53CF06, ChozoLore_Mat_B): the glow over the lore
-  // statues, which Remastered places as an actor of its own model where retail has its "Chozo Lore
-  // Glow" actor, unmarked as added. It stands in for that actor like a synthetic-model one.
   std::map<Id16, bool> loreSheets;
   auto loreSheet = [&](const uint8_t* id) {
     const Id16 key = SwapUuid(id);
@@ -2416,7 +2242,6 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
     loreSheets.emplace(key, lore);
     return lore;
   };
-  // Whether a static model's bounds hold its origin, give or take half a metre.
   auto aroundOrigin = [&](const uint8_t* id) {
     Vec3 lo, hi;
     if (!modelBounds(id, lo, hi)) {
@@ -2429,10 +2254,6 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
     }
     return true;
   };
-  // The float driver of an actor's material variable: its model's material of that name binds
-  // the variable to a kind parameter the port can drive, and exactly one start (a retail
-  // object's state, after the timers' wait) is traced. One that does not hold keeps the
-  // actor as it was: left out when timed off.
   auto driverOf = [&](const Component& c, const uint8_t* modelId, PortRoomGeo::Instance::Driver& out) {
     const auto found = scripts.drivers.find(c.entity);
     if (found == scripts.drivers.end() || found->second.size() != 1 || modelId == nullptr) {
@@ -2464,21 +2285,14 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
     return true;
   };
   size_t posed = 0, drivenActors = 0;
-  // The synthetic-model actors written (m_syntheticEntities): their instance and the world
-  // box (GC axes) their model covers, for the retail objects they stand in for.
   struct Standin {
     uint32_t instance;
     Vec3 pos, lo, hi;
     bool lore;
-    bool covers;  // hides the dropped retail actors whose origin its box holds
-    bool own;     // the room's own model on a carried-over actor: hides only that actor
+    bool covers;
+    bool own;
   };
   std::vector<Standin> standins;
-  // The retail Actors whose model the table replaces by its carried-over copy (a Remastered id
-  // 10000000-0000-f000-f000-0000XXXXXXXX), which only some rooms place: Research Lab Hydra's
-  // force field 982D9D75 is the Frigate hangar's carried-over pane in the table, but Remastered's
-  // Research_A puts its own (603d908b) on the same spot, unmarked as added. Such an actor stands
-  // in for the retail one, so the room draws the model Remastered gives it there.
   std::vector<const ScriptObject*> carriedActors;
   {
     static constexpr uint8_t kCarried[12] = {0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf0, 0x00, 0xf0, 0x00, 0x00, 0x00};
@@ -2486,8 +2300,6 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
     const TableEntry* table = Table(count);
     std::vector<uint32_t> carried;
     for (size_t i = 0; i < count; ++i) {
-      // A save station's room carries its retail model over as well (m_roomRetailIds), so its own
-      // model there is another object at the same spot, not this one's replacement.
       if (std::memcmp(table[i].rem, kCarried, 12) == 0 && m_roomRetailIds.count(table[i].retail) == 0) {
         carried.push_back(table[i].retail);
       }
@@ -2542,12 +2354,6 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
     }
     const bool standsIn = synthetic || ownModel;
     if (isPlatform) {
-      // A platform is a retail Platform that moves and collides as its script drives it.
-      // Its Remastered model is drawn only riding that Platform (`platformTransform`) or one it
-      // is attached to (`platform`); unbound, it would stand frozen at its placed pose while
-      // retail's moves. One that plays an animation (Monitor Station's spinner bridge) is left
-      // to retail too: drawn here it would loop the clip from area load, unbound to that state
-      // and without collision.
       Span character;
       const bool animates = r.room.Nested(*c, {animProperty, kPropAnimCharacter}, character) && character.size == 16 &&
                             std::any_of(r.room.Bytes(character), r.room.Bytes(character) + 16, [](uint8_t b) { return b != 0; });
@@ -2570,19 +2376,12 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
       ++inactive;
       continue;
     }
-    // A model-less actor that plays an animation draws its character's skinned model,
-    // posed by the animation's frames. A character of one bone (the Intro Elevator rings,
-    // whose bone binds at the model's origin) is drawn whole, the pose moving the whole
-    // model; one of more is cut into rigid pieces (`pieces`).
     const PortRemasteredAnim::Anim* anim = nullptr;
     Id16 model{};
     if (hasModel) {
       model = SwapUuid(r.room.Bytes(prop->second));
       if (!isPlatform && !synthetic && f.find(kPropActorAdded) != f.end() &&
           PortGunshipScenery::ExcludeSource(mrea, model)) {
-        // Retail already draws the animated ship; these unposed cinematic hulls would
-        // add a second static copy. Keep supported bindings eligible, including a model
-        // carrying an animation property (hasAnim above ignores it when hasModel is true).
         const auto bindings = scripts.links.find(c->entity);
         Span characterBinding;
         const bool bound = driven ||
@@ -2641,19 +2440,10 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
     if (model == Id16{}) {
       continue;
     }
-    // A static one that starts hidden at the room's origin, its model built around its own
-    // origin, is posed by a cinematic, which the port does not play: the gunships of the
-    // Frigate hangar's landing cutscene, shown by retail's links, would stand whole on the
-    // dock. One whose model lies off its origin is room geometry placed at the origin (the
-    // Frigate reactor's fallen pieces), and stays.
     if (!isPlatform && hasModel && !active && MaxAbs(pos, Vec3{}) < 0.01 && aroundOrigin(r.room.Bytes(prop->second))) {
       ++posed;
       continue;
     }
-    // Some carry a retail model (Remastered's id 10000000-0000-f000-f000-0000XXXXXXXX)
-    // and stand where a retail Actor with that model already does, a little moved at most:
-    // the pipes and fittings of the Frigate's hangar. The retail actor draws it, as the
-    // Remastered model when the import table replaces it, so it is not written again.
     if (const uint8_t* id = hasModel ? r.room.Bytes(prop->second) : nullptr;
         id != nullptr && std::memcmp(id, kRetailIdPrefix, 12) == 0) {
       const Vec3 w = Apply(area.xf, MulR2G(pos));
@@ -2705,8 +2495,6 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
       }
     }
     if (anim != nullptr) {
-      // The bone's pose in GC axes: the axis change is a rotation, so a quaternion's
-      // vector part and a translation change the same way a position does.
       PortRoomGeo::Instance::AnimClip& clip = inst.anim.emplace_back();
       clip.fps = anim->fps;
       clip.keys.reserve(size_t(anim->frames) * 7);
@@ -2726,8 +2514,6 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
       const auto bound = scripts.platformTransform.find(c->entity);
       if (bound != scripts.platformTransform.end() && bound->second->hasXf) {
         const ScriptObject& carrier = *bound->second;
-        // Model scale is separate from the retail actor's rigid transform.
-        // local = inverse(retail initial rigid) * area * placed model.
         double rotation[3][3];
         EditorBasis(carrier.rot, Vec3{1, 1, 1}, rotation);
         float local[12]{};
@@ -2744,8 +2530,6 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
         }
         std::copy(local, local + 12, inst.transform);
         inst.links.push_back({carrier.id, 0, PortRoomGeo::kActorTransform});
-        // A directly matched model replaces the retail platform's visual;
-        // a co-driven sibling supplements it and must not hide the carrier.
         const auto own = scripts.retail.find(c->entity);
         if (own != scripts.retail.end() && &area.objects[own->second] == &carrier) {
           scripts.script.hidden.push_back({carrier.id & 0x3ffffffu, uint32_t(instances.size() - 1)});
@@ -2779,10 +2563,6 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
     }
     ++actors;
   }
-  // The retail Actors the synthetic-model actors stand in for, hidden while those are drawn:
-  // one standing where such an actor does, and one Remastered dropped whose origin its model
-  // covers (Central Dynamo's three grates under the wider centre one). Neither may draw a model
-  // the room keeps under its retail id, nor (the dropped one) stand where any entity does.
   size_t standinHidden = 0;
   auto inside = [](const Vec3& p, const Vec3& lo, const Vec3& hi, double margin) {
     for (size_t k = 0; k < 3; ++k) {
@@ -2801,9 +2581,6 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
           })) {
         continue;
       }
-      // A lore sheet's actor stands in for the retail "Chozo Lore Glow" actor (model 600D500E)
-      // over the same statue: the sheet is flat and set a little off retail's actor (a third of a
-      // metre in the Ruined Nursery), so the glow's origin need only lie by the sheet's box.
       static constexpr uint8_t kLoreGlow[4] = {0x60, 0x0D, 0x50, 0x0E};
       const bool loreGlow = std::search(o.props.begin(), o.props.end(), kLoreGlow, kLoreGlow + 4) != o.props.end();
       const Standin* by = nullptr;
@@ -2817,7 +2594,6 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
         if (by != nullptr) {
           break;
         }
-        // Other retail actors may stand at the carried-over one's origin: only that one goes.
         if (MaxAbs(s.pos, o.pos) < kRetailActorNear &&
             (!s.own || std::find(carriedActors.begin(), carriedActors.end(), &o) != carriedActors.end())) {
           by = &s;
@@ -2849,9 +2625,6 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
     Log("  " + r.name + ": " + std::to_string(ownModels) +
         " actors draw the room's own model where the table carries a retail one over");
   }
-  // The room's skies, drawn in place of the world's: retail has one per world, Remastered
-  // one per room, each turned and scaled to suit it (and two in the Frigate's hangar, one
-  // on a layer).
   size_t skies = 0;
   for (const Component* c : r.room.Of(kSkybox)) {
     const auto f = r.room.Flat(*c);
@@ -2882,9 +2655,6 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
     script(inst, c->entity, active);
     ++skies;
   }
-  // A room with no Skybox of its own (not even one on a layer) carries the world master's,
-  // which Remastered draws there (Phendrana's: !IceWorld's). It stands in for retail's world
-  // sky only where retail draws that. The master's triggers that switch it are not followed.
   size_t worldSkies = 0;
   if (r.room.Of(kSkybox).empty()) {
     for (const WorldSky& sky : m_worldSkies) {
@@ -2945,16 +2715,10 @@ void Writer::WriteGeometry(const RoomData& r, uint32_t mrea, const Area& area) {
 }
 
 void Writer::WriteLiquids(const RoomData& r, uint32_t mrea, const Area& area) {
-  // Liquids are room geometry: they come with it, so a models-only import keeps the
-  // retail planes (and the small arena its mod starts with).
   if (!m_io.liquid || (m_io.wantsGeometry && !m_io.wantsGeometry(r.name))) {
     return;
   }
-  // The retail Water (0x20) each render volume's entity matched: the object that draws it.
   const SceneryScripts scripts = MatchScripts(r.room, area);
-  // A water entity Remastered moved beyond the match's reach: when it is the room's only
-  // unmatched one and the area has one Water no entity matched, that Water is its own (as an
-  // unplaced relay is the area's only relay).
   int soleEntity = -1;
   size_t soleWater = area.objects.size();
   {
@@ -2990,13 +2754,11 @@ void Writer::WriteLiquids(const RoomData& r, uint32_t mrea, const Area& area) {
         area.objects[matched->second].type != 0x20) {
       return 0;
     }
-    return area.objects[matched->second].id & 0x3FFFFFFu;  // as TEditorId::Value, without the layer
+    return area.objects[matched->second].id & 0x3FFFFFFu;
   };
   size_t owned = 0;
   static const int kAxis[3] = {0, 2, 1};
   static const double kSign[3] = {-1, 1, 1};
-  // What each entity's retail water object is filled with, and every water object's camera
-  // filter colour (CScriptWaterMP1+0x520, build/mpr/water/E-under.md Q1) where it stands.
   std::map<int, int> fluids;
   std::map<int, float> xrayOpacity;
   std::vector<uint8_t> filters;
@@ -3018,7 +2780,6 @@ void Writer::WriteLiquids(const RoomData& r, uint32_t mrea, const Area& area) {
         AppendLEFloat(filters, kSign[row] * pos[kAxis[row]]);
       }
       for (const uint32_t channel : kPropColorRGBA) {
-        // SLdrColor_MP1Typedef's default is (1, 1, 1, 1).
         float value = 1.f;
         if (r.room.Nested(*c, {kPropWaterFilterColor, channel}, s) && s.size >= 4) {
           value = ReadLEFloat(r.room.Bytes(s));
@@ -3053,7 +2814,6 @@ void Writer::WriteLiquids(const RoomData& r, uint32_t mrea, const Area& area) {
       }
       if (!lava) {
         Span s;
-        // Each field is the room's, else the loader's default (RoomLiquid's).
         auto value = [&](std::initializer_list<uint32_t> path, float* out, int n) {
           if (r.room.Nested(*c, path, s) && s.size >= size_t(4 * n)) {
             for (int i = 0; i < n; ++i) {
@@ -3124,8 +2884,6 @@ void Writer::WriteLiquids(const RoomData& r, uint32_t mrea, const Area& area) {
       owned += own != 0;
       AppendLE32(body, own);
       for (int row = 0; row < 3; ++row) {
-        // A lava pool is converted into the area's axes. A water mesh is not: it stays in
-        // Remastered's model space and the transform takes it there, (x, y, z) -> (-x, z, y).
         double col[3];
         for (int c = 0; c < 3; ++c) {
           col[c] = kSign[row] * kSign[c] * m[kAxis[row]][kAxis[c]];
@@ -3137,7 +2895,6 @@ void Writer::WriteLiquids(const RoomData& r, uint32_t mrea, const Area& area) {
           col[2] = old[1];
         }
         for (int c = 0; c < 3; ++c) {
-          // The entity's scale is the size of the volume; the model is in units already.
           AppendLEFloat(body, col[c]);
         }
         AppendLEFloat(body, kSign[row] * pos[kAxis[row]]);
@@ -3193,7 +2950,7 @@ void Writer::WriteLiquids(const RoomData& r, uint32_t mrea, const Area& area) {
     return;
   }
   std::vector<uint8_t> out;
-  AppendLE32(out, 0x4C52504D);  // 'MPRL'
+  AppendLE32(out, 0x4C52504D);
   AppendLE32(out, 5);
   AppendLE32(out, count);
   out.insert(out.end(), body.begin(), body.end());
@@ -3211,7 +2968,6 @@ void Writer::WriteLiquids(const RoomData& r, uint32_t mrea, const Area& area) {
   Log(line);
 }
 
-// Rz * Ry * Rx of `rot` (degrees), then `scale`, column by column: an editor transform.
 static void EditorBasis(const Vec3& rot, const Vec3& scale, double out[3][3]) {
   double s[3], k[3];
   for (int i = 0; i < 3; ++i) {
@@ -3230,13 +2986,6 @@ static void EditorBasis(const Vec3& rot, const Vec3& scale, double out[3][3]) {
   }
 }
 
-// Remastered keeps many retail models under their retail ids and places them with entities of
-// its own. The ROOM keeps no retail editor id (an entity's IDTA is a guid of its own), but its
-// entities stand in the retail area's script order: the objects of a layer in turn, each in its
-// SCLY order. So the n-th object of the area naming a model is the n-th entity of the room
-// carrying it, when the two counts are equal. The retail object draws the model, so the model's
-// transform in its own space is where the entity puts it as the object sees it: the object's
-// inverse transform times the entity's (orient) and applied to the entity's position (offset).
 void Writer::PairRetailModels(const RoomData& r, const Area& area) {
   m_retailEntities.clear();
   m_syntheticEntities.clear();
@@ -3245,13 +2994,12 @@ void Writer::PairRetailModels(const RoomData& r, const Area& area) {
   if (!m_io.retailModel) {
     return;
   }
-  // kR2G as a signed permutation, as WriteGeometry places an entity.
   static const int kAxis[3] = {0, 2, 1};
   static const double kSign[3] = {-1, 1, 1};
   struct Placed {
     int entity;
-    double basis[3][3];  // in GC axes, the area's rotation included
-    Vec3 pos;            // in GC world space
+    double basis[3][3];
+    Vec3 pos;
   };
   std::map<uint32_t, std::pair<Id16, std::vector<Placed>>> byRetail;
   std::vector<int> seenEntities;
@@ -3325,10 +3073,6 @@ void Writer::PairRetailModels(const RoomData& r, const Area& area) {
           out.animated = ancs != 0 && ancs != 0xffffffffu;
         }
       }
-      // When the counts differ (Remastered added or dropped some, or keeps one entity for a
-      // retail Platform and Actor on the same spot), the entity is the one standing where the
-      // object does, within kRetailActorNear as WriteGeometry leaves such entities to the
-      // retail object; an object with none keeps the retail model.
       const Placed* found = nullptr;
       if (named.size() == placed.size()) {
         found = &placed[n];
@@ -3434,9 +3178,6 @@ std::string Writer::WriteRoom(const RoomData& r, const std::map<std::string, Pla
       index[txtrId] = cubes.size();
       cubes.push_back(std::move(blob));
     }
-    // Remastered tests the world box around the rotated unit box (half = |R| |scale| / 2) and samples
-    // the cube with the world direction, so a rotation only grows the box. Rz Ry Rx in degrees; the
-    // order does not matter for the disc's probes (one axis, or under 1.2 degrees off one).
     double rr[3][3];
     {
       const double d = 3.14159265358979323846 / 180.0;
@@ -3470,7 +3211,6 @@ std::string Writer::WriteRoom(const RoomData& r, const std::map<std::string, Pla
     for (double& v : half) {
       v = std::max(std::fabs(v), 1e-4);
     }
-    // world -> area -> unit box; inv is the area's rotation transposed.
     double inv[3][3];
     for (int i = 0; i < 3; ++i) {
       for (int j = 0; j < 3; ++j) {
@@ -3484,7 +3224,6 @@ std::string Writer::WriteRoom(const RoomData& r, const std::map<std::string, Pla
       const double it = (inv[i][0] * trans[0] + inv[i][1] * trans[1]) + inv[i][2] * trans[2];
       AppendLEFloat(probes, (-it - centre[size_t(i)]) / half[size_t(i)]);
     }
-    // CUBE @ R2G.T @ inv, in two products with CUBE the identity, to keep numpy's signs of zero.
     constexpr double kCube[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
     double cr[3][3];
     for (int i = 0; i < 3; ++i) {
@@ -3502,7 +3241,6 @@ std::string Writer::WriteRoom(const RoomData& r, const std::map<std::string, Pla
       return p != f.end() && p->second.size >= 4 ? ReadLEFloat(r.room.Bytes(p->second)) : fallback;
     };
     const auto priority = f.find(kPropProbePriority);
-    // The retail layer its own layer is drawn on (MatchScripts), as for colour grades.
     const auto layer = scripts.layer.find(c->entity);
     AppendLE32(probes, uint32_t(layer != scripts.layer.end() ? int32_t(layer->second) : -1));
     AppendLE32(probes, uint32_t(index[txtrId]));
@@ -3514,7 +3252,6 @@ std::string Writer::WriteRoom(const RoomData& r, const std::map<std::string, Pla
     ++probeCount;
   }
 
-  // Only a room the world shift lands on its area has a grid in the right place.
   std::vector<uint8_t> grid;
   std::string gnote = "grid not placed";
   const auto it = placed.find(r.name);
@@ -3625,7 +3362,6 @@ std::string Writer::WriteRoom(const RoomData& r, const std::map<std::string, Pla
     out.insert(out.end(), 2, 0);
     AppendLE32(out, uint32_t(g.priority));
     for (size_t i = 0; i < 10; ++i) {
-      // The height term over retail z: the room's shift moves the heights.
       AppendLEFloat(out, i == 6 ? g.s[6] - g.s[5] * float(shift[2]) : g.s[i]);
     }
     for (float v : g.wind) {
@@ -3741,7 +3477,6 @@ std::string Writer::WriteRoom(const RoomData& r, const std::map<std::string, Pla
     out.insert(out.end(), 3, 0);
     AppendLightTimeline(out, s);
   }
-  // The lightmap the room geometry's lookups index, or a width of 0.
   if (withLightmap) {
     const PortRemastered::TxtrLayersBc6h& tex = lightmap.tex;
     AppendLE32(out, tex.width);
@@ -3845,12 +3580,10 @@ std::string Writer::WriteRoom(const RoomData& r, const std::map<std::string, Pla
     }
     out.push_back(v.detect);
     out.insert(out.end(), 3, 0);
-    // Version 31: whether the trigger is active at load, and the script that switches it.
     out.push_back(v.on ? 1 : 0);
     out.insert(out.end(), 3, 0);
     AppendLE32(out, uint32_t(v.links.size()));
     for (const PortRoomEnv::GradeLink& link : v.links) {
-      // As CEntity sends it, no layer bits; a volume's own pseudo-sender is kept whole.
       AppendLE32(out, PortRoomEnv::PseudoSender(link.sender) ? link.sender : link.sender & 0x3ffffff);
       out.push_back(link.state);
       out.push_back(link.action);
@@ -3877,8 +3610,6 @@ std::string Writer::WriteRoom(const RoomData& r, const std::map<std::string, Pla
     }
     Log("  " + r.name + ": " + note);
   }
-  // Version 31: what each world volume detects, the world's variables, the modifiers the world's
-  // and this room's triggers fire, and the master's query branches.
   AppendLE32(out, uint32_t(worldVolumes.size()));
   for (const PortRoomEnv::WorldVolume& v : worldVolumes) {
     out.push_back(v.detect);
@@ -3926,9 +3657,6 @@ std::string Writer::WriteRoom(const RoomData& r, const std::map<std::string, Pla
     }
   }
   {
-    // The LightHints (version 34): each one's entity +Z, turned Rz * Ry * Rx as a spot's, is the
-    // direction CLightHintManager::BeforeThink 0x598054 gives the dominant light once its hint
-    // owns it.
     struct Hint {
       int32_t layer;
       bool on;
@@ -4013,7 +3741,6 @@ bool Writer::Run(uint32_t mlvl, int& written, std::string& error) {
     return false;
   }
 
-  // Where the world puts each room, by ROOM asset id, in GameCube world coordinates.
   std::map<Id16, Vec3> byId;
   for (const Component* c : master.room.Of(kRoomController)) {
     const auto f = master.room.Flat(*c);
@@ -4059,7 +3786,6 @@ bool Writer::Run(uint32_t mlvl, int& written, std::string& error) {
     error = "the master places no room";
     return false;
   }
-  // Remastered moved each world's origin; the shift is the one that lands the most rooms on areas.
   auto hits = [&](const Vec3& shift) {
     int n = 0;
     for (const auto& [name, p] : spots) {
@@ -4096,17 +3822,13 @@ bool Writer::Run(uint32_t mlvl, int& written, std::string& error) {
     placed[name].pos = {p[0] + shift[0], p[1] + shift[1], p[2] + shift[2]};
   }
 
-  // A room without a Tonemap or BloomEffect of its own takes the world's.
   float tonemap[5] = {4.0f, 0.18f, 0.6f, 0.15f, 0.f};
   Tonemap(master, tonemap);
   BloomData bloom;
   ReadBloom(master, bloom);
-  // The world's global grade sits under the room's own (the last active one is drawn).
-  // Its hints that are not global follow its own camera volumes, which every room carries.
   std::vector<PortRoomEnv::WorldVolume> volumes;
   const SceneryScripts masterScripts = MasterScripts(master.room, shift, volumes);
   for (size_t i = 0; i < volumes.size(); ++i) {
-    // The nearest retail door, to check the placement by.
     const PortRoomEnv::WorldVolume& v = volumes[i];
     double best = 1e300;
     uint32_t bestArea = 0;
@@ -4125,8 +3847,6 @@ bool Writer::Run(uint32_t mlvl, int& written, std::string& error) {
                   v.centre[0], v.centre[1], v.centre[2], v.half[0], v.half[1], v.half[2], best, bestArea);
     Log(line);
   }
-  // The world's skies: the master's Skyboxes, one per model (!IceWorld's two are the same
-  // sky, switched by its triggers), an active one's transform first.
   m_worldSkies.clear();
   for (const bool wantActive : {true, false}) {
     for (const Component* c : master.room.Of(kSkybox)) {
@@ -4161,9 +3881,6 @@ bool Writer::Run(uint32_t mlvl, int& written, std::string& error) {
   Log("world: " + std::to_string(masterScripts.envVars.size()) + " environment variable(s), " +
       std::to_string(masterScripts.envOps.size()) + " op(s), " + std::to_string(masterScripts.envBranches.size()) +
       " query branch(es), " + std::to_string(masterScripts.envUnresolved) + " modifier connection(s) not followed");
-  // Every room is matched before any is written: two rooms matching one area
-  // would write the same files, so only the closer match (the first, on a tie)
-  // is written and the other is logged as a clash.
   std::vector<Match> matches(rooms.size());
   std::vector<bool> placedByWorld(rooms.size());
   std::map<uint32_t, size_t> winner;
@@ -4214,8 +3931,8 @@ bool Writer::Run(uint32_t mlvl, int& written, std::string& error) {
   return true;
 }
 
-}  // namespace
-}  // namespace RoomDetail
+}
+}
 
 const std::vector<RoomWorld>& RoomWorlds() {
   static const std::vector<RoomWorld> worlds = {
@@ -4231,4 +3948,4 @@ bool WriteWorldRoomEnvs(uint32_t mlvl, const RoomPak& master, const std::vector<
   return writer.Run(mlvl, written, error);
 }
 
-}  // namespace PortRemastered
+}

@@ -64,17 +64,38 @@ void SettingsModel::SetFloat(std::string_view key, float value) { Set(key, Forma
 void SettingsModel::SetInt(std::string_view key, int value) { Set(key, FormatInt(value)); }
 
 void SettingsModel::ResetToDefault(std::string_view key) {
-  if (const KeyInfo* info = FindKey(key)) {
-    m_current[std::string(key)] = std::string(info->defaultValue);
+  if (FindKey(key) != nullptr) {
+    m_current[std::string(key)] = DefaultValue(key);
   }
 }
 
 void SettingsModel::ResetAll() {
   for (const KeyInfo& info : LauncherKeys()) {
     if (info.resetAll) {
-      m_current[std::string(info.key)] = std::string(info.defaultValue);
+      m_current[std::string(info.key)] = DefaultValue(info.key);
     }
   }
+}
+
+void SettingsModel::SetUserDefaults(const std::map<std::string, std::string, std::less<>>& values) {
+  m_userDefaults.clear();
+  for (const auto& [key, value] : values) {
+    if (const KeyInfo* info = FindKey(key)) {
+      m_userDefaults[key] = Canonical(*info, value);
+    }
+  }
+}
+
+bool SettingsModel::HasUserDefault(std::string_view key) const {
+  return m_userDefaults.find(key) != m_userDefaults.end();
+}
+
+std::string SettingsModel::DefaultValue(std::string_view key) const {
+  if (const auto mine = m_userDefaults.find(key); mine != m_userDefaults.end()) {
+    return mine->second;
+  }
+  const KeyInfo* info = FindKey(key);
+  return info != nullptr ? std::string(info->defaultValue) : std::string();
 }
 
 bool SettingsModel::Dirty() const { return m_current != m_loaded; }

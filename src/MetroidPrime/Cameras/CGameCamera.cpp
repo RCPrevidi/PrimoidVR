@@ -19,6 +19,10 @@
 #include "MetroidPrime/TCastTo.hpp"
 #include "MetroidPrime/TGameTypes.hpp"
 
+#ifdef TARGET_PC
+float CGameCamera::sPortNearClip = 0.05f;
+#endif
+
 #include "rstl/algorithm.hpp"
 
 #include "float.h"
@@ -83,7 +87,6 @@ float CGameCamera::VertPlusGunDrop(const float gunFov, const float aspect) {
   if (!(aspect > 0.f) || aspect >= kMinAspect) {
     return 0.f;
   }
-  // The gun's 4:3 bottom edge is at tan(fov/2); the widened one at tan(fov/2) * (4:3 / aspect).
   const float kDegToRad = 3.14159265f / 180.f;
   return std::tan(0.5f * gunFov * kDegToRad) * (kMinAspect / aspect - 1.f);
 }
@@ -104,20 +107,29 @@ const CMatrix4f& CGameCamera::GetPerspectiveMatrix() const {
 #ifdef TARGET_PC
   GetAspectRatio();
 #endif
+#ifdef TARGET_PC
+  if (xPortBuiltNear != GetNearClipDistance()) {
+    xPortBuiltNear = GetNearClipDistance();
+    x170_24_perspDirty = true;
+  }
+  if (x170_24_perspDirty == true) {
+    xec_perspectiveMatrix =
+        CGraphics::CalculatePerspectiveMatrix(GetRenderFov(), x168_aspect, GetNearClipDistance(), x164_zfar);
+    x170_24_perspDirty = false;
+  }
+#else
   if (x170_24_perspDirty == true) {
     xec_perspectiveMatrix =
         CGraphics::CalculatePerspectiveMatrix(GetRenderFov(), x168_aspect, x160_znear, x164_zfar);
     x170_24_perspDirty = false;
   }
+#endif
 
   return xec_perspectiveMatrix;
 }
 
 CVector3f CGameCamera::ConvertToScreenSpace(const CVector3f& vec) const {
 #ifdef TARGET_PC
-  // Third person draws the world from behind the shoulder, so the lock-on boxes, the target
-  // search and the reticles project from there. Only the first-person camera takes the offset:
-  // any other camera projected meanwhile (cinematic, ball) is drawn from its own transform.
   const bool firstPerson = PortThirdPerson::Active() &&
                            TCastToConstPtr< CFirstPersonCamera >(const_cast< CGameCamera* >(this)) != nullptr;
   CVector3f rotated = (firstPerson ? PortThirdPerson::TickView(GetTransform()) : GetTransform())
@@ -170,7 +182,6 @@ void CCameraSpline::Initialise(TUniqueId uid, const rstl::vector< SConnection >&
   x44_length = CalculateSplineLength();
 }
 
-// TODO: non-matching
 void CCameraSpline::CalculateKnots(TUniqueId uid, const rstl::vector< SConnection >& connections,
                                    CStateManager& mgr) {
   const SConnection* lastConn = nullptr;
@@ -196,7 +207,6 @@ void CCameraSpline::CalculateKnots(TUniqueId uid, const rstl::vector< SConnectio
         break;
       }
 
-      // what is going on here?
       if (x14_wpTracker.size() == x14_wpTracker.capacity()) {
         x14_wpTracker.reserve(x14_wpTracker.size());
       }
@@ -426,7 +436,6 @@ CVector3f CCameraSpline::GetInterpolatedSplinePointByTime(float time, float rang
   return CVector3f::Zero();
 }
 
-// TODO: non-matching
 CTransform4f CCameraSpline::GetInterpolatedSplinePointByLength(float pos) const {
   if (x4_positions.size() > 0) {
     int baseIdx = 0;
@@ -499,7 +508,6 @@ CTransform4f CCameraSpline::GetInterpolatedSplinePointByLength(float pos) const 
   return CTransform4f::Identity();
 }
 
-// TODO: non-matching
 float CCameraSpline::FindClosestLengthOnSpline(float time, CVector3f p) const {
   float ret = -1.f;
   float minLenDelta = 10000.f;

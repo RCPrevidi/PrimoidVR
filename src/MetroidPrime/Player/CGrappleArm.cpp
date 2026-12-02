@@ -6,7 +6,9 @@
 #include "MetroidPrime/Player/CPlayerGun.hpp"
 #include "Kyoto/CResFactory.hpp"
 #include "Kyoto/Graphics/CCubeMaterial.hpp"
+#include "dolphin/gx/GXExtra.h"
 #include "port_debug.h"
+#include "port_log.h"
 #include "port_model_variant.h"
 #include "port_room_env.h"
 #include "vr/vr_model_mirror.h"
@@ -135,13 +137,9 @@ CGrappleArm::CGrappleArm(const CVector3f& scale)
   xec_grapNoz1Model.SetSortThermal(true);
   x138_grapNoz2Model.SetSortThermal(true);
 #ifdef TARGET_PC
-  // Remastered's CGrappleArmMP1::Render draws GrappleGear/GrapNoz1/GrapNoz2_Thermal in the thermal
-  // visor (shader 1826e69d, kb material/c928a6c5.md), which the import writes as looks of the
-  // retail CMDLs.
   PortSetThermalPart(xa0_grappleGearModel, kGrappleGear);
   PortSetThermalPart(xec_grapNoz1Model, kGrappleNoz1);
   PortSetThermalPart(x138_grapNoz2Model, kGrappleNoz2);
-  // In X-ray it draws their _XRAY CMDLs (shader dfc2a7dc), looks 4 of the same.
   PortSetXRayPart(xa0_grappleGearModel, kGrappleGear);
   PortSetXRayPart(xec_grapNoz1Model, kGrappleNoz1);
   PortSetXRayPart(x138_grapNoz2Model, kGrappleNoz2);
@@ -193,6 +191,17 @@ void CGrappleArm::PreRender(CStateManager& mgr, const CFrustumPlanes& frustum,
   }
 }
 
+#ifdef TARGET_PC
+static void PortSetWorldClipPlane(const CVector3f& normal, const float d) {
+  const CTransform4f& view = CGraphics::GetViewMatrix();
+  const float cx = CVector3f::Dot(view.GetColumn(kDX), normal);
+  const float cy = CVector3f::Dot(view.GetColumn(kDY), normal);
+  const float cz = CVector3f::Dot(view.GetColumn(kDZ), normal);
+  const f32 plane[4] = {cx, cz, -cy, CVector3f::Dot(normal, view.GetTranslation()) - d};
+  GXSetClipPlane(GX_TRUE, plane);
+}
+#endif
+
 void CGrappleArm::Render(const CStateManager& mgr, const CVector3f& pos, const CModelFlags& flags,
                          const CActorLights* lights) const {
   if (CanRender()) {
@@ -205,14 +214,33 @@ void CGrappleArm::Render(const CStateManager& mgr, const CVector3f& pos, const C
     const PortVr::ModelMirrorScope mirrorScope;
     const CTransform4f xf = CTransform4f::Translate(pos) *
                             PortVr::VrWeaponModelTransform(x220_xf) * x2e0_auxXf;
+    struct WristClipScope {
+      bool on = false;
+      ~WristClipScope() {
+        if (on) {
+          GXSetClipPlane(GX_FALSE, NULL);
+        }
+      }
+    } wristClip;
+    if (xPortWristClip) {
+      CTransform4f elbow = CTransform4f::Identity();
+      CTransform4f wrist = CTransform4f::Identity();
+      if (PortLocator("L_elbow", elbow) && PortLocator("L_wrist", wrist)) {
+        const CVector3f elbowPos = xf * elbow.GetTranslation();
+        const CVector3f wristPos = xf * wrist.GetTranslation();
+        const CVector3f axis = wristPos - elbowPos;
+        if (axis.CanBeNormalized()) {
+          const CVector3f normal = axis.AsNormalized();
+          const CVector3f cut = wristPos - normal * xPortWristCutBack;
+          PortSetWorldClipPlane(normal, CVector3f::Dot(normal, cut));
+          wristClip.on = true;
+        }
+      }
+    }
 #else
     const CTransform4f xf = CTransform4f::Translate(pos) * x220_xf * x2e0_auxXf;
 #endif
 #ifdef TARGET_PC
-    // Remastered's CGrappleArmMP1::Render (0xc7f308) in X-ray draws the arm once as its X-ray
-    // model (grappleArm.CHPR's Skeleton, the retail skeleton's replacement) and the gear and
-    // nozzles as their _XRAY CMDLs, all AlphaBlended(1.0).WithOtherFlags(0x20): depth first
-    // (kF_DrawNormal), then the blend. No 0.25 arm pass. HDR scene only.
     if (CCubeMaterial::sPortSceneHdr && x50_grappleArmSkeletonModel &&
         mgr.GetPlayerState()->GetCurrentVisor() == CPlayerState::kPV_XRay) {
       const CModelFlags xrayFlags(CModelFlags::AlphaBlended(1.f),
@@ -253,7 +281,6 @@ void CGrappleArm::Render(const CStateManager& mgr, const CVector3f& pos, const C
     }
     if (mgr.GetPlayerState()->HasPowerUp(CPlayerState::kIT_GrappleBeam)) {
 #ifdef TARGET_PC
-      // The parts' X-ray models are Remastered's (PortSetXRayPart): retail X-ray keeps the normal.
       CModelData::EWhichModel which = CModelData::GetRenderingModel(mgr);
       if (which == CModelData::kWM_XRay) {
         which = CModelData::kWM_Normal;
@@ -284,10 +311,6 @@ void CGrappleArm::RenderGrappleBeam(const CStateManager& mgr, const CVector3f& p
       x394_grappleClawGen->Render();
       x3a0_grappleSwooshGen->Render();
 #ifdef TARGET_PC
-      // Port: the segment particles are emitted along the beam each tick, so
-      // between ticks the newest ones are moved by the ends' blend, as the
-      // swoosh's own segments are (its gen's spawn offset would apply the air
-      // end's motion to the whole line).
       {
         const uint gen = CActor::PortTickGeneration();
         const bool gunValid = xPortBeamGunEnd.Note(xPortBeamGunPos, gen);
@@ -307,8 +330,6 @@ void CGrappleArm::RenderGrappleBeam(const CStateManager& mgr, const CVector3f& p
       const CTransform4f viewMatrix = CGraphics::GetViewMatrix();
 #ifdef TARGET_PC
       const PortVr::ModelMirrorScope mirrorScope;
-      // Port: the muzzle sits on the drawn nozzle, so it takes the gun's view; on the
-      // third-person hand it is already in the world.
       CGraphics::SetViewPointMatrix(
           xPortHandBeam ? viewMatrix
                         : xf.GetInverse() * mgr.GetPlayer()->GetPlayerGun()->PortGunView(mgr, viewMatrix));
@@ -656,8 +677,6 @@ void CGrappleArm::DoUserAnimEvent(CStateManager& mgr, const CInt32POINode& node,
     x344_xAmplitude = kAmplitudeX;
     x348_zAmplitude = kAmplitudeZ;
 #ifdef TARGET_PC
-    // Port: CGrappleArmMP1 ignores the tweak's wave amplitudes (0.25/0.125) and uses fixed
-    // 0.098/0.024, so the Remastered segment effect follows a flatter wave.
     if (x390_grappleSegmentGen->PortIsRemastered()) {
       x344_xAmplitude = 0.098f;
       x348_zAmplitude = 0.024f;
@@ -797,9 +816,7 @@ void CGrappleArm::LoadSuitPoll() {
         CModelData(CAnimRes(gpTweakGunRes->x8_grappleArm, x3a8_loadedSuit, x31c_scale, 41, false));
     x0_grappleArmModel->SetSortThermal(true);
 #ifdef TARGET_PC
-    // Remastered draws every suit's arm in the thermal visor with grappleArm.CHPR's Thermal
-    // subcharacter (MDL_ThermalHeatMask), which the import writes as look 3 of the grapple ANCS:
-    // a copy of it whose one rebound character carries the model.
+    xPortPalmSegSet = false;
     const CAssetId variant =
         PortModelVariant::Id(gpTweakGunRes->x8_grappleArm, PortModelVariant::kThermalLook);
     if (gpResourceFactory->GetResourceTypeById(variant) == 'ANCS') {
@@ -888,3 +905,142 @@ void CGrappleArm::DisconnectGrappleBeam() {
   x3b2_25_beamActive = false;
   GrappleBeamDisconnected();
 }
+
+#ifdef TARGET_PC
+bool CGrappleArm::PortLocator(const char* name, CTransform4f& xf) const {
+  if (!x0_grappleArmModel || x0_grappleArmModel->GetAnimationData() == nullptr) {
+    return false;
+  }
+  if (x0_grappleArmModel->GetAnimationData()->GetLocatorSegId(rstl::string_l(name)) ==
+      CSegId::Invalid()) {
+    return false;
+  }
+  xf = x0_grappleArmModel->GetScaledLocatorTransform(rstl::string_l(name));
+  return true;
+}
+
+bool CGrappleArm::PortPalmBones(CTransform4f* out, int count) const {
+  if (!x0_grappleArmModel || x0_grappleArmModel->GetAnimationData() == nullptr) {
+    return false;
+  }
+  const CAnimData& anim = *x0_grappleArmModel->GetAnimationData();
+  if (!xPortPalmSegSet) {
+    static const char* const kNames[4] = {"L_wrist", "L_middle_1", "L_index_1", "L_pinky_1"};
+    for (int i = 0; i < 4; ++i) {
+      xPortPalmSeg[i] = anim.GetLocatorSegId(rstl::string_l(kNames[i])).val();
+    }
+    xPortPalmSegSet = true;
+  }
+  const CVector3f& scale = x0_grappleArmModel->GetScale();
+  for (int i = 0; i < count; ++i) {
+    const CSegId seg = CSegId(int(xPortPalmSeg[i]));
+    if (seg == CSegId::Invalid()) {
+      return false;
+    }
+    CTransform4f xf = anim.GetLocatorTransform(seg, nullptr);
+    const CVector3f pos = xf.GetTranslation();
+    xf.SetTranslation(CVector3f(scale.GetX() * pos.GetX(), scale.GetY() * pos.GetY(), scale.GetZ() * pos.GetZ()));
+    out[i] = xf;
+  }
+  return true;
+}
+
+bool CGrappleArm::PortPalmLocal(CVector3f& local) const {
+  CTransform4f bones[2] = {CTransform4f::Identity(), CTransform4f::Identity()};
+  if (!PortPalmBones(bones, 2)) {
+    return false;
+  }
+  const CTransform4f& wrist = bones[0];
+  const CTransform4f& middle = bones[1];
+  local = (wrist.GetTranslation() + middle.GetTranslation()) * 0.5f;
+  return true;
+}
+
+bool CGrappleArm::PortPalm(CVector3f& origin, CVector3f& normal) const {
+  CTransform4f bones[4] = {CTransform4f::Identity(), CTransform4f::Identity(), CTransform4f::Identity(),
+                           CTransform4f::Identity()};
+  if (!PortPalmBones(bones, 4)) {
+    return false;
+  }
+  const CTransform4f& wrist = bones[0];
+  const CTransform4f& middle = bones[1];
+  const CTransform4f& index = bones[2];
+  const CTransform4f& pinky = bones[3];
+  const CTransform4f xf = PortVr::VrWeaponModelTransform(x220_xf) * x2e0_auxXf;
+  const CVector3f w = xf * wrist.GetTranslation();
+  const CVector3f m = xf * middle.GetTranslation();
+  const CVector3f i = xf * index.GetTranslation();
+  const CVector3f p = xf * pinky.GetTranslation();
+  CVector3f n = CVector3f::Cross(m - w, i - p);
+  if (!n.CanBeNormalized()) {
+    return false;
+  }
+  n = n.AsNormalized();
+  if (PortVr::VrMirrorWeaponModels()) {
+    n = n * -1.f;
+  }
+  normal = n;
+  origin = (w + m) * 0.5f + n * 0.05f;
+  return true;
+}
+
+void CGrappleArm::PortLassoBeam(CStateManager& mgr, bool on, const CVector3f& from,
+                                const CVector3f& to, float extend, bool hit, float dt) {
+  if (!on) {
+    if (xPortLasso) {
+      xPortLasso = false;
+      x394_grappleClawGen->SetParticleEmission(false);
+      x398_grappleHitGen->SetParticleEmission(false);
+      x3b2_25_beamActive = false;
+      x3b2_26_grappleHit = false;
+      GrappleBeamDisconnected();
+    }
+    return;
+  }
+  if (!xPortLasso) {
+    xPortLasso = true;
+    x3b2_25_beamActive = true;
+    x3b2_26_grappleHit = false;
+    x398_grappleHitGen = rs_new CElementGen(x36c_grappleHitDesc);
+    x39c_grappleMuzzleGen = rs_new CElementGen(x378_grappleMuzzleDesc);
+    x340_anglePhase = 0.f;
+    x344_xAmplitude = x390_grappleSegmentGen->PortIsRemastered() ? 0.098f : kAmplitudeX;
+    x348_zAmplitude = x390_grappleSegmentGen->PortIsRemastered() ? 0.024f : kAmplitudeZ;
+    x398_grappleHitGen->SetParticleEmission(false);
+    x394_grappleClawGen->SetParticleEmission(true);
+    const CSfxHandle fire = NWeaponTypes::play_sfx(0x5f6, false, false, 0x36);
+    mgr.GetRumbleManager()->Rumble(mgr, kRFX_PlayerGrappleFire, 1.f, kRP_Three);
+    PortLog::Write("[vr] lasso sound: fire 0x5f6 %s\n", fire ? "started" : "did NOT start");
+  }
+  if (hit && !x3b2_26_grappleHit) {
+    x3b2_26_grappleHit = true;
+    x398_grappleHitGen->SetParticleEmission(true);
+    GrappleBeamConnected();
+    const CSfxHandle swoosh = NWeaponTypes::play_sfx(0x5f8, false, false, 0x36);
+    mgr.GetRumbleManager()->Rumble(mgr, kRFX_PlayerGrappleSwoosh, 1.f, kRP_Three);
+    PortLog::Write("[vr] lasso sound: loop 0x5f7 %s, whoosh 0x5f8 %s\n",
+                   x32c_grappleLoopSfx ? "playing" : "did NOT start",
+                   swoosh ? "started" : "did NOT start");
+  }
+  if (x3b2_26_grappleHit) {
+    x344_xAmplitude = x344_xAmplitude > 4.f * dt ? x344_xAmplitude - 4.f * dt : 0.f;
+    x348_zAmplitude = x348_zAmplitude > 4.f * dt ? x348_zAmplitude - 4.f * dt : 0.f;
+  }
+  x310_grapplePointPos = to;
+  const float t = extend < 0.f ? 0.f : (extend > 1.f ? 1.f : extend);
+  const CVector3f air = from + (to - from) * t;
+  x340_anglePhase += kPhaseDelta;
+  UpdateGrappleBeamFX(from, air, mgr);
+  x394_grappleClawGen->Update(dt);
+  x390_grappleSegmentGen->Update(dt);
+  CVector3f palm = CVector3f::Zero();
+  if (PortPalmLocal(palm)) {
+    x39c_grappleMuzzleGen->SetTranslation(palm);
+  }
+  x39c_grappleMuzzleGen->Update(dt);
+  if (x3b2_26_grappleHit) {
+    x398_grappleHitGen->SetTranslation(to);
+    x398_grappleHitGen->Update(dt);
+  }
+}
+#endif

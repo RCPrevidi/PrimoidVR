@@ -54,6 +54,7 @@
 #include "port_room_env.h"
 #include "Kyoto/Graphics/CCubeModel.hpp"
 #include "vr/vr_particle_billboard.h"
+#include "port_log.h"
 #else
 class VrParticleBillboard {
 public:
@@ -62,8 +63,6 @@ public:
 #endif
 
 #ifdef TARGET_PC
-// Evaluates a TEXR/TIND element for one particle. The particle is only visible to the element
-// during the call, so it never dangles.
 static void PortGetValueUV(const CUVElement* elem, int frame, CElementGen::CParticle* particle,
                            SUVElementSet& uvs) {
   CParticleGlobals::xPortUVParticle = particle;
@@ -71,7 +70,6 @@ static void PortGetValueUV(const CUVElement* elem, int frame, CElementGen::CPart
   CParticleGlobals::xPortUVParticle = nullptr;
 }
 
-// A well-mixed per-particle seed (counter x golden ratio, then a murmur3 finaliser).
 static uint PortNextParticleSeed() {
   static uint counter = 0;
   uint h = ++counter * 0x9E3779B9u;
@@ -83,9 +81,6 @@ static uint PortNextParticleSeed() {
   return h;
 }
 
-// The factors of Remastered's PBDM row (CParticleStaticRenderState ctor 0x28bfc4 copies the row
-// the table at 0x28a600 fills) where retail draws its alpha blend: row 1 premultiplied
-// (One, InvSrcAlpha), row 3 opaque (One, Zero); any other keeps retail's (SrcAlpha, InvSrcAlpha).
 static ERglBlendFactor PortBlendSrc(const CGenDescription* desc) {
   return desc->xPortBlend == 1 || desc->xPortBlend == 3 ? kBF_One : kBF_SrcAlpha;
 }
@@ -94,15 +89,10 @@ static ERglBlendFactor PortBlendDst(const CGenDescription* desc) {
   return desc->xPortBlend == 3 ? kBF_Zero : kBF_InvSrcAlpha;
 }
 
-// A converted Remastered model generator drawn by its CMDL's own materials (no VMAT): its draw takes
-// the particle's DIFC (RenderNonInstanced 0x2bd27c), so the particle keeps COLR unclamped and ITEN.
-// The converter marks every such generator with PITN (CNST 1 where it has no ITEN).
 static bool PortModelDifc(const CGenDescription* desc) {
   return desc->xPortVfx == nullptr && desc->xPortModelIten != nullptr && desc->x48_PMDL;
 }
 
-// The per-particle values the VMAT, the DIFC or PSSZ reads, where SIZE/COLR are evaluated. SSZE
-// follows SIZE, which it defaults to (UpdateExistingParticles 0x24a26c).
 static void PortEvalParticleMaterial(const CGenDescription* desc, CElementGen::CParticle& particle, int frame) {
   particle.xPortSsze = particle.x2c_lineLengthOrSize;
   if (const CRealElement* ssze = desc->xPortSsze) {
@@ -117,7 +107,7 @@ static void PortEvalParticleMaterial(const CGenDescription* desc, CElementGen::C
 #endif
 
 #pragma inline_max_size(250)
-#pragma inline_max_total_size(20000) // for RenderParticles vector inlining
+#pragma inline_max_total_size(20000)
 
 #ifdef __MWERKS__
 #define frsqrte(x) static_cast< float >(__frsqrte(x))
@@ -125,8 +115,6 @@ static void PortEvalParticleMaterial(const CGenDescription* desc, CElementGen::C
 extern "C" float frsqrte(float);
 #endif
 
-// NOTE: This is a hack, trying to figure out what causes the wack GX codegen in
-// CElementGen::RenderParticles. The `const CVector3f&` binding seems to help.
 #define GXPositionVector3f(in)                                                                     \
   {                                                                                                \
     const CVector3f& vec = (in);                                                                   \
@@ -138,8 +126,6 @@ bool CElementGen::sSubtractBlend;
 
 int CElementGen::mParticleAliveCount;
 int CElementGen::mParticleSystemAliveCount;
-// Live systems of converted Remastered effects (PIRN): with any, the scene runs Remastered's
-// particle engine, which has no 0xa00 global cap (CreateNewParticles).
 static int sPortIrndSystems;
 
 double CElementGen::kTickTime = 1 / 60.0;
@@ -156,8 +142,6 @@ struct CParticleListItemViewPointComp {
     return a.x4_viewPoint.GetY() > b.x4_viewPoint.GetY() ? true : false;
   }
 };
-
-// name?
 
 struct CTexturedParticleListItemViewPointComp {
   bool operator()(const CElementGen::CTexturedParticleListItem& a,
@@ -254,7 +238,6 @@ CElementGen::CElementGen(TToken< CGenDescription > gen, EModelOrientationType or
                   x28_loadedGenDesc->xPortXfmd != kPortXfmdFollowUnscaled;
   xPortVars.Init(x28_loadedGenDesc->xPortVars.get());
   xPortVars.InitSys(x28_loadedGenDesc->xPortSys.get());
-  // A child is built inside its parent's update (or constructor), whose memory is current.
   xPortVars.SetParent(CPortVarGlobals::sCurrent);
   CPortVarScope portVarScope(&xPortVars);
   const bool portChildSeed = sPortChildSeedSet;
@@ -277,7 +260,6 @@ CElementGen::CElementGen(TToken< CGenDescription > gen, EModelOrientationType or
 #endif
   }
 #ifdef TARGET_PC
-  // Remastered keeps the seed as 32 bits (CElementGen ctor: +0x24, copied to the CRandom16 at +0x28).
   x27c_randState.SetSeed(x28_loadedGenDesc->xPortIrnd ? xPortSeed : uint(x94_randomSeed));
 #else
   x27c_randState.SetSeed(x94_randomSeed);
@@ -430,8 +412,6 @@ CElementGen::CElementGen(TToken< CGenDescription > gen, EModelOrientationType or
   }
 
 #ifdef TARGET_PC
-  // Remastered's ctor sizes the per-particle child list from PSMX at frame 0, else
-  // ceil(MAXP * 1.1).
   if (x28_loadedGenDesc->PortHasPsps()) {
     if (CIntElement* psmx = x28_loadedGenDesc->xPortPsmx) {
       psmx->GetValue(0, xPortPspsCap);
@@ -517,11 +497,6 @@ void CElementGen::Initialize() {
 void CElementGen::ShutDown() { sStaticListInitialized = false; }
 
 #ifdef TARGET_PC
-// XFMD 3/4 (build/mpr/vfx/RESOLVED-xfmd.md): Remastered keeps these particles in the emitter's
-// space, so they move, turn and scale with it after spawn. Retail applies the global translation
-// and the scales at render already, but bakes the local translation and the orientation at spawn
-// (and uses the global orientation only for facing). That baked part is PortEmitterFrame; when it
-// changes, the live particles are carried from the old frame to the new one.
 bool CElementGen::PortIsRemastered() const { return x28_loadedGenDesc->xPortIrnd; }
 
 bool CElementGen::PortFollowsEmitter() const {
@@ -536,13 +511,9 @@ bool CElementGen::PortFrameInWorld() const {
 
 CTransform4f CElementGen::PortEmitterFrame() const {
   if (x28_loadedGenDesc->xPortXfmd == kPortXfmdSystem) {
-    // XFMD 1: T_g is SYST's at identity rotation and unit scale; the render adds the global
-    // translation.
     return CTransform4f::Translate(xPortSysTranslation - xe8_globalTranslation);
   }
   if (PortHasMover()) {
-    // XFMD 4: T_g/Q_g are the mover's output (zero and identity with no SMVR) at unit scale; the
-    // render adds the global translation.
     return CTransform4f::Translate(xPortMover.pos - xe8_globalTranslation) * xPortMover.rot;
   }
   const CTransform4f rotation =
@@ -587,7 +558,7 @@ void CElementGen::SetTranslation(const CVector3f& translation) {
     CParticleGen* ch = *it;
 #ifdef TARGET_PC
     if (!xPortKssmChildren.empty() && PortFindKssmChild(ch) != nullptr) {
-      continue; // its component places it
+      continue;
     }
 #endif
     if (ch->Get4CharId() == 'ELSC') {
@@ -602,7 +573,6 @@ void CElementGen::SetTranslation(const CVector3f& translation) {
 
 void CElementGen::SetGlobalTranslation(const CVector3f& translation) {
 #ifdef TARGET_PC
-  // Keep where the system was before this tick's first move.
   const uint gen = CActor::PortTickGeneration();
   if (xPortGlobalGeneration != gen) {
     xPortPrevGlobalTranslation = xPortGlobalGeneration == 0 ? translation : xe8_globalTranslation;
@@ -613,8 +583,6 @@ void CElementGen::SetGlobalTranslation(const CVector3f& translation) {
     PortApplyIntFrame(true);
     return;
   }
-  // A mover's or XFMD 1's frame is held in world space (PortEmitterFrame), so it does not move
-  // with GT.
   const CTransform4f portBefore = PortFrameInWorld() ? PortEmitterFrame() : CTransform4f::Identity();
 #endif
   xe8_globalTranslation = translation;
@@ -626,7 +594,6 @@ void CElementGen::SetGlobalTranslation(const CVector3f& translation) {
   for (AUTO(it, x290_activePartChildren.begin()); it != x290_activePartChildren.end(); ++it) {
     (*it)->SetGlobalTranslation(translation);
 #ifdef TARGET_PC
-    // A child its component places stays where it was put until its next update.
     if (const PortKssmChild* state = xPortKssmChildren.empty() ? nullptr : PortFindKssmChild(*it)) {
       (*it)->SetTranslation(state->pos - translation);
     }
@@ -642,6 +609,16 @@ void CElementGen::PortGlobalIsPresented() {
     if ((*it)->Get4CharId() == 'PART')
       static_cast< CElementGen* >(*it)->PortGlobalIsPresented();
   }
+}
+
+static bool sPortHudMeshUpright = true;
+void CElementGen::PortSetHudMeshUpright(bool on) {
+  if (on != sPortHudMeshUpright) {
+    PortLog::Write("[vr] visor steam: HUD meshes %s (visor_steam_upright=%d)\n",
+                   on ? "stand upright (the converter's basis put back)" : "as before 2026-11-27 (lying flat)",
+                   on ? 1 : 0);
+  }
+  sPortHudMeshUpright = on;
 }
 
 void CElementGen::PortSetHudScene(float eyeScale) {
@@ -675,10 +652,6 @@ void CElementGen::SetGlobalScale(const CVector3f& scale) {
   PortSetSystemScale(PortSystemScale());
 }
 
-// CParticleDescription::Compile 0x289af0 (XFMD != 5): the system scale (+0x40) is INTS's when it
-// is authored, in place of the external scale (+0x30); it composes with the external one only
-// through an EXTS read inside it. The system draws at it and hands it to its children (SetupSpawn,
-// +0x2a0 = +0x40). Remastered has no local scale: the port's composes with it as retail's does.
 CVector3f CElementGen::PortSystemScale() {
   const CVectorElement* ints = x28_loadedGenDesc->xPortIntScale;
   if (ints == nullptr) {
@@ -691,10 +664,6 @@ CVector3f CElementGen::PortSystemScale() {
   return scale;
 }
 
-// SChildSystems::SetupSpawn 0x28d8ac: the children's external scale (+0x2a0) is SPWS when it is
-// authored, else the system scale; ConstructChildSystemCoords 0x24c594 hands it over at spawn
-// and UpdateChildSystemExternalDataSet 0x246508 every tick (PortStepMover).
-// const for ConstructChildParticleSystem; the evaluation scope only reads the system.
 CVector3f CElementGen::PortChildScale() const {
   const CVectorElement* spws = x28_loadedGenDesc->xPortSpawnScale;
   if (spws == nullptr) {
@@ -717,7 +686,6 @@ void CElementGen::PortSetSystemScale(const CVector3f& scale) {
   x13c_globalScaleTransformInverse = CTransform4f::Scale(
       1.f / x100_globalScale.GetX(), 1.f / x100_globalScale.GetY(), 1.f / x100_globalScale.GetZ());
 #ifdef TARGET_PC
-  // XFMD 4 and 1 draw at unit scale (S_g is one); the scale is still kept for the children.
   if (PortUnitScale()) {
     x10c_globalScaleTransform = CTransform4f::Identity();
     x13c_globalScaleTransformInverse = CTransform4f::Identity();
@@ -758,14 +726,10 @@ void CElementGen::SetLocalScale(const CVector3f& scale) {
 }
 
 #ifdef TARGET_PC
-// The children take it from the update loop, before their own update, around this system's
-// translation. A particle system sits on its parent's translation, so it needs no origin.
 void CElementGen::PortSetSpawnSpread(const CVector3f& spread, const CVector3f&) {
   xPortSpawnSpread = spread;
 }
 
-// `rel` is a new particle's offset from the system origin. With the emitter followed (XFMD 3) the
-// offset is already turned by the global orientation, so spread it in the unturned axes.
 CVector3f CElementGen::PortSpreadSpawn(const CVector3f& rel) const {
   if (xPortSpawnSpread == CVector3f(1.f, 1.f, 1.f)) {
     return rel;
@@ -796,7 +760,7 @@ void CElementGen::SetOrientation(const CTransform4f& orientation) {
 #ifdef TARGET_PC
     const PortKssmChild* state = xPortKssmChildren.empty() ? nullptr : PortFindKssmChild(*it);
     if (state != nullptr && state->hasRot) {
-      continue; // its component orients it
+      continue;
     }
 #endif
     (*it)->SetOrientation(orientation);
@@ -828,13 +792,6 @@ void CElementGen::SetGlobalOrientation(const CTransform4f& orientation) {
 }
 
 #ifdef TARGET_PC
-// CParticleDescription::Compile 0x289af0 (XFMD != 5): the system orientation (+0x38) and
-// translation (+0x3c) are INTR's and INTT's when authored, in place of the external ones; they
-// read those only through EXTR/EXTT. XFMD 2 bakes them at spawn (Q_l, vec 0x12 = T / S) with an
-// identity, zero global frame; 3 makes them the live global frame (SetupTransformMode 0x2887d8).
-// The port puts both in x1d8/xdc with x22c identity, which its spawn bakes and PortEmitterFrame
-// follows, and keeps xe8 the owner's so the presented-translation tracking is unchanged. Children
-// get the system values as their external ones (SetupSpawn +0x298/+0x29c, 0x246508).
 void CElementGen::PortApplyIntFrame(bool force) {
   const CGenDescription& desc = *x28_loadedGenDesc;
   CVector3f euler = CVector3f::Zero();
@@ -856,7 +813,6 @@ void CElementGen::PortApplyIntFrame(bool force) {
   xPortIntTranslation = translation;
   const CTransform4f portBefore = PortFollowsEmitter() ? PortEmitterFrame() : CTransform4f::Identity();
   if (desc.xPortIntRotation != nullptr) {
-    // PINR's Euler vector as PMRT's is turned into a rotation.
     CTransform4f rotation = CTransform4f::RotateZ(CRelAngle::FromDegrees(euler.GetZ()));
     rotation.RotateLocalY(CRelAngle::FromDegrees(euler.GetY()));
     rotation.RotateLocalX(CRelAngle::FromDegrees(euler.GetX()));
@@ -875,7 +831,7 @@ void CElementGen::PortApplyIntFrame(bool force) {
     const PortKssmChild* state = xPortKssmChildren.empty() ? nullptr : PortFindKssmChild(ch);
     ch->SetGlobalTranslation(xe8_globalTranslation);
     if (state != nullptr) {
-      ch->SetTranslation(state->pos - xe8_globalTranslation); // its component places it
+      ch->SetTranslation(state->pos - xe8_globalTranslation);
     } else if (ch->Get4CharId() == 'ELSC') {
       ch->SetTranslation(xdc_translation + x2c0_SEPO);
     } else if (ch->Get4CharId() == 'SWHC') {
@@ -892,11 +848,6 @@ void CElementGen::PortApplyIntFrame(bool force) {
   }
 }
 
-// XFMD 1 (SetupTransformMode 0x2887d8): T_g is SYST's and vec 0x12 TEMT's (zero without one),
-// evaluated with the other system vars (CAddVarSystem::Init/Update) and read through EXTT as the
-// owner last set it. T_g is followed live; vec 0x12 is baked into a particle at birth
-// (CreateNewParticles 0x24a5e4), so only later ones take its change. The setters move neither,
-// and children still get the external transform (Compile 0x289af0 +0x38/+0x3c/+0x40).
 void CElementGen::PortApplySystemFrame() {
   const CGenDescription& desc = *x28_loadedGenDesc;
   if (desc.xPortXfmd != kPortXfmdSystem) {
@@ -928,7 +879,6 @@ void CElementGen::SetGlobalOrientAndTrans(const CTransform4f& xf) {
 
 const bool CElementGen::Update(double dt) {
 #ifdef TARGET_PC
-  // +0xa0 bit 1: Update 0x2460e0 returns at once.
   if (xPortFrozen) {
     return false;
   }
@@ -941,10 +891,6 @@ const bool CElementGen::Update(double dt) {
   CParticleGlobals::SParticleSystem thisSystem('PART', this);
 #ifdef TARGET_PC
   CPortVarScope portVarScope(&xPortVars);
-  // SLDS (desc+0x520 = SLDS², Update 0x24616c): the first update (+0xa0 bit 0x1000) never sleeps;
-  // later ones test the previous frame's bounds against the camera first and, asleep, run nothing.
-  // (CParticleSystemParms byte0 bit 4 turns sleep off; only CFlameThrowerMP1 sets it, and its
-  // systems have no SLDS.)
   if (xPortMoverInit && x28_loadedGenDesc->xPortSleepDistanceSq > 0.f) {
     xPortAsleep = !(PortSleepDistanceSq() < x28_loadedGenDesc->xPortSleepDistanceSq);
     if (xPortAsleep) {
@@ -952,7 +898,6 @@ const bool CElementGen::Update(double dt) {
     }
   }
   if (!xPortMoverInit) {
-    // CAddVarSystem::Init 0x278438: every system variable once, on the generator's random.
     CGlobalRandom gr(x27c_randState);
     CParticleGlobals::SetEmitterTime(x74_curFrame);
 #ifdef TARGET_PC
@@ -979,8 +924,6 @@ const bool CElementGen::Update(double dt) {
 
 #ifdef TARGET_PC
   const bool ret = InternalUpdate(dt);
-  // KILL (0x24620c), after the tick: true sets +0xa0 bit 0 (deletable) and clears +0x208 bit 3, so
-  // the deletable check that follows sets bit 1 too.
   if (x28_loadedGenDesc->xPortKill) {
     xPortKilled = true;
     xPortFrozen = true;
@@ -992,9 +935,6 @@ const bool CElementGen::Update(double dt) {
 }
 
 #ifdef TARGET_PC
-// GetDistanceSquaredToCamera: from the camera (CParticleGen's camera transform) to the system
-// bounds (CAABox::DistanceSquaredToPoint 0x98ba8: per axis past the half extent), or with no bounds
-// to the system origin T_g + Q_g·(S_g∘T_l).
 float CElementGen::PortSleepDistanceSq() const {
   const CVector3f camera = CParticleGlobals::PortCameraTransform().GetTranslation();
   const CVector3f& min = x2f0_systemBounds.GetMinPoint();
@@ -1061,15 +1001,12 @@ bool CElementGen::InternalUpdate(double dt) {
     CParticleGlobals::SetParticleLifetime(x268_PSLT);
 
 #ifdef TARGET_PC
-    // CODE emitter: no automatic rate-driven spawn (TickSystem_Node 0x24a16c skips the rate
-    // element and its remainder when desc[0x2fa] bit 4 is set).
     if (x74_curFrame < x268_PSLT && x88_particleEmission && !x28_loadedGenDesc->xPortCodeSpawn) {
 #else
     if (x74_curFrame < x268_PSLT && x88_particleEmission) {
 #endif
       float grte = 0.0f;
 #ifdef TARGET_PC
-      // Retail data always has a GRTE; a mod's PART may not (no particles then).
       if (x28_loadedGenDesc->x20_GRTE != nullptr &&
           x28_loadedGenDesc->x20_GRTE->GetValue(x74_curFrame, grte)) {
 #else
@@ -1077,7 +1014,6 @@ bool CElementGen::InternalUpdate(double dt) {
 #endif
         x30_particles.clear();
 #ifdef TARGET_PC
-        // No particle is left for a per-particle child to follow.
         for (size_t i = 0; i < xPortPsps.size(); ++i) {
           xPortPsps[i].particle = -1;
         }
@@ -1108,7 +1044,6 @@ bool CElementGen::InternalUpdate(double dt) {
     UpdateChildParticleSystems(kTickTime);
 
 #ifdef TARGET_PC
-    // UpdateCountdownTimerForShutdown (0x27b864): counts down while positive, shuts down at zero.
     if (xPortShutdownCountdown > 0 && --xPortShutdownCountdown == 0) {
       PortDoShutdownBehavior(0xff);
     }
@@ -1131,8 +1066,6 @@ bool CElementGen::InternalUpdate(double dt) {
   if (frameUpdateCount > 0 && x28_loadedGenDesc->xPortVfx) {
     PortVfxUpdateSystem();
   }
-  // Only a system that stepped exactly one frame this tick can be drawn
-  // between its last two frames; anything else keeps the retail draw.
   if (frameUpdateCount == 1 && x80_timeDeltaScale == 1.0f) {
     xPortStepGeneration = CActor::PortTickGeneration();
   } else if (frameUpdateCount != 0 || x80_timeDeltaScale != 1.0f) {
@@ -1157,11 +1090,7 @@ bool CElementGen::InternalUpdate(double dt) {
 
 void CElementGen::UpdateLightParameters() {
 #ifdef TARGET_PC
-  // A light whose PART leaves out one of its properties keeps that value's
-  // default instead of calling through a null element (tablet crash: a light
-  // with no LOFF).
   CGenDescription* desc = x28_loadedGenDesc;
-  // Remastered evaluates a PLON light once, at frame 0, so a RAND LINT holds still.
   if (desc->xPortLightOnce && xPortLightEvaluated) {
     return;
   }
@@ -1219,7 +1148,6 @@ void CElementGen::UpdateAdvanceAccessParameters(int particleFrame, int particleI
   float* params = x60_advValues[particleFrame].values;
   CParticleGlobals::mParticleAccessParameters = params;
 #ifdef TARGET_PC
-  // PPVR: Remastered's ADV1..9 / IAV0..3 with its constant-after-start rule.
   if (x28_loadedGenDesc->xPortPartVars) {
     CRealElement* const advs[8] = {
         x28_loadedGenDesc->x10c_ADV1, x28_loadedGenDesc->x110_ADV2, x28_loadedGenDesc->x114_ADV3,
@@ -1228,7 +1156,6 @@ void CElementGen::UpdateAdvanceAccessParameters(int particleFrame, int particleI
     x28_loadedGenDesc->xPortPartVars->Eval(advs, spawn, particleIndex, params);
     return;
   }
-  // Remastered sorts its variables so one is evaluated after those it reads (SortVars 0x276188).
   if (!x28_loadedGenDesc->xPortAdvOrder.empty()) {
     CRealElement* const advs[8] = {
         x28_loadedGenDesc->x10c_ADV1, x28_loadedGenDesc->x110_ADV2, x28_loadedGenDesc->x114_ADV3,
@@ -1272,11 +1199,6 @@ bool CElementGen::UpdateVelocitySource(int velIdx, int frame, CParticle& particl
   bool reset;
 #ifdef TARGET_PC
   if (xPortVelocityGlobal[velIdx]) {
-    // VGD mode 2: Compile 0x291b90 converts the particle to the global frame around
-    // the evaluator (0x292710/0x292810, inverse 0x2928f0/0x2929f0). In this port the
-    // emitter rotation is already in the particle; PortWorldFromLocal supplies the
-    // remaining global translation and scale. Transform the live particle so element
-    // reads through CParticleGlobals see the same coordinates as the modifier arguments.
     const CTransform4f toWorld = CTransform4f::Translate(xe8_globalTranslation) * x10c_globalScaleTransform;
     const CTransform4f fromWorld = x13c_globalScaleTransformInverse * CTransform4f::Translate(-xe8_globalTranslation);
     reset = PortParticleMath::EvaluateGlobalVelocity(toWorld, fromWorld, particle.x1c_vel, particle.x4_pos,
@@ -1343,8 +1265,6 @@ void CElementGen::UpdateExistingParticles() {
       }
     }
 #ifdef TARGET_PC
-    // UpdateExistingParticles 0x24a26c runs _Update_Particle (0x24a34c) before the move (0x24a374),
-    // so OVEC sees the position and previous position from before it (PLCD the last tick's step).
     if (CVectorElement* ovec = x28_loadedGenDesc->xPortOvec) {
       const int ovecFrame = x74_curFrame - p->x28_startFrame;
       CParticleGlobals::mCurrentParticle = &*p;
@@ -1357,7 +1277,6 @@ void CElementGen::UpdateExistingParticles() {
 #endif
     p->x10_prevPos = p->x4_pos;
 #ifdef TARGET_PC
-    // Remastered omits `pos += vel` when a VEL source finalizes the position (0x291b90).
     if (!xPortVelFinalizes) {
       p->x4_pos += p->x1c_vel;
     }
@@ -1451,9 +1370,6 @@ void CElementGen::CreateNewParticles(int count) {
     newCount = x90_MAXP - x30_particles.size();
   }
 
-  // Remastered's CreateNewParticles (0x24a4cc) clamps only to MAXP: the 0xa00 global cap is gone,
-  // for every system. Busy rooms (Exterior Docking Hangar idles near 1900) otherwise starve
-  // projectile emitters. Their last one gone, the count can still be past 0xa00: clamp at zero.
   if (sPortIrndSystems == 0 && newCount + mParticleAliveCount > 0xa00) {
     newCount = rstl::max_val(0, 0xa00 - mParticleAliveCount);
   }
@@ -1464,8 +1380,6 @@ void CElementGen::CreateNewParticles(int count) {
   if (x26d_28_enableADV && x60_advValues.capacity() < newCount + x30_particles.size()) {
     int newCap = x60_advValues.capacity() * 2;
 #ifdef TARGET_PC
-    // One doubling can fall short of a burst (MAXP is re-read every tick, and Remastered bursts
-    // run to the hundreds): the ADVs past the end were written into the heap.
     x60_advValues.reserve(rstl::max_val(newCount + static_cast< int >(x30_particles.size()),
                                         rstl::min_val(x90_MAXP, newCap)));
 #else
@@ -1476,7 +1390,6 @@ void CElementGen::CreateNewParticles(int count) {
     }
   }
 #ifdef TARGET_PC
-  // Sized to MAXP's first value; a MAXP that grows later would index past it.
   if (PortParentMatrices()) {
     while (x50_parentMatrices.size() < newCount + x30_particles.size()) {
       x50_parentMatrices.push_back(CMatrix3f::Identity());
@@ -1487,11 +1400,6 @@ void CElementGen::CreateNewParticles(int count) {
   CParticleGlobals::mParticleAccessParameters = NULL;
 
 #ifdef TARGET_PC
-  // CreateNewParticles 0x24a4cc: the system's change of translation since the last tick (EMRV, 0 on
-  // the first), clamped to IEVM's length (0x24a540) and scaled by ISVF, joins each new velocity
-  // (the element is read once), and ITPE spreads the `count` particles of a tick back along the
-  // unclamped delta when it is above 2^-23 (0x24a630: step = delta / (count + 1), the i-th of
-  // count is put (count - i) steps back, so the last is one step behind the system).
   CVector3f inheritVel = CVector3f::Zero();
   if (const CRealElement* isvf = x28_loadedGenDesc->xPortInheritVel) {
     float factor = 0.f;
@@ -1511,8 +1419,6 @@ void CElementGen::CreateNewParticles(int count) {
 #endif
 
   for (int i = 0; i < newCount; ++i) {
-    // TODO: The x1c_vel values somehow get frsp'd, despite being
-    // floats from CVector3f::Zero and being stored as floats in CParticle.
     x30_particles.push_back(CParticle());
 
     int particleIndex = x30_particles.size() - 1;
@@ -1550,7 +1456,6 @@ void CElementGen::CreateNewParticles(int count) {
 
     particle.x0_endFrame += x74_curFrame;
 #ifdef TARGET_PC
-    // _Init_Particle: the KPIN latches the ADVs did not already read.
     for (const CREPortKeep* keep : x28_loadedGenDesc->xPortKeeps) {
       keep->Latch(0);
     }
@@ -1571,7 +1476,6 @@ void CElementGen::CreateNewParticles(int count) {
       emtr->GetValue(x74_curFrame, particle.x4_pos, particle.x1c_vel);
 #ifdef TARGET_PC
       if (PortFollowsEmitter()) {
-        // Also turned by the global orientation, which PortFollowEmitter follows.
         const CTransform4f frame = PortSpawnFrame();
         particle.x4_pos =
             frame.GetTranslation() + PortSpreadSpawn(frame.Rotate(particle.x4_pos) + xf4_POFS);
@@ -1593,7 +1497,6 @@ void CElementGen::CreateNewParticles(int count) {
              xdc_translation) +
             xf4_POFS;
 #endif
-        // IVSE 0 (PIVS): the velocity is not turned by the system orientation
         if (!x28_loadedGenDesc->xPortNoIvse) {
           particle.x1c_vel = x1d8_orientation.Rotate(particle.x1c_vel);
         }
@@ -1610,8 +1513,6 @@ void CElementGen::CreateNewParticles(int count) {
 #endif
       particle.x4_pos = compPos + xf4_POFS;
 #ifdef TARGET_PC
-      // CreateNewParticles 0x24a9ec: only a missing EMTR uses the DVVN default;
-      // IVSE applies to this velocity too, before inherited emitter motion is added.
       particle.x1c_vel = PortParticleMath::DefaultParticleVelocity(x28_loadedGenDesc->xPortDefaultValuesVersion);
       if (!x28_loadedGenDesc->xPortNoIvse) {
         particle.x1c_vel = PortFollowsEmitter() ? PortSpawnFrame().Rotate(particle.x1c_vel)
@@ -1658,10 +1559,6 @@ void CElementGen::CreateNewParticles(int count) {
 
 #ifdef TARGET_PC
     PortEvalParticleMaterial(x28_loadedGenDesc, particle, 0);
-    // CreateNewParticles 0x24abd0 invokes the complete velocity program after initial values.
-    // Compile 0x291b90 prepends pos += vel unless a source finalizes position itself;
-    // the killing op 0x292b88 terminates the program immediately. Keep prevPos/launchDir
-    // from before this step, and remove a killed newborn before it can be rendered.
     if (x28_loadedGenDesc->xPortVelocityAtCreation) {
       if (!xPortVelFinalizes) {
         particle.x4_pos += particle.x1c_vel;
@@ -1674,16 +1571,12 @@ void CElementGen::CreateNewParticles(int count) {
         }
       }
       if (killed) {
-        // Remastered +0x168 is the per-tick active count (UpdateExistingParticles 0x24a26c),
-        // not the cumulative +0x1e8 returned by GetTotalParticlesCreated 0x24db30.
-        // Failed births still consume a cumulative particle number.
         x30_particles.pop_back();
         --mParticleAliveCount;
         --x25c_activeParticleCount;
         continue;
       }
     }
-    // CreateNewParticles 0x24a4cc: each surviving newborn gets its PSPS child.
     if (x28_loadedGenDesc->PortHasPsps()) {
       PortPspsSpawn(int(x30_particles.size()) - 1, particle.x4_pos);
     }
@@ -1712,10 +1605,6 @@ void CElementGen::UpdatePSTranslationAndOrientation() {
 }
 
 #ifdef TARGET_PC
-// Remastered's child seed (0x2c59e0, called from 0x27b014 for every child a generator constructs):
-// FNV-1a over 32-bit words of the parent's seed, the child description's GUID word 0, the parent's
-// frame and the parent's live child count before the push.
-// A per-particle child (0x24be18) hashes its own list's size instead.
 uint CElementGen::PortChildSeed(u32 childGuidWord, uint siblings) const {
   const uint kPrime = 0x01000193;
   uint hash = (xPortSeed ^ 0x811c9dc5u) * kPrime;
@@ -1724,11 +1613,6 @@ uint CElementGen::PortChildSeed(u32 childGuidWord, uint siblings) const {
   return (hash ^ siblings) * kPrime;
 }
 
-// ConstructParticleSpawnedChildSystem 0x24bc00, for a particle CreateNewParticles has just made
-// and kept (0x24ac4c): nothing once the list is at capacity. The child starts at the particle's
-// world position (Remastered maps it through the CRefCoords 0x24a734 builds from desc
-// +0xa8/+0xac/+0xb0; the port keeps particles system-local, so PortWorldFromLocal, where they
-// draw) and inherits the parent's generator rate (vcalls +0xd0/+0xc8).
 void CElementGen::PortPspsSpawn(int index, const CVector3f& pos) {
   if (int(xPortPsps.size()) >= xPortPspsCap) {
     return;
@@ -1761,9 +1645,6 @@ void CElementGen::PortPspsSpawn(int index, const CVector3f& pos) {
   xPortPsps.push_back(entry);
 }
 
-// UpdateParticleSpawnedSystems 0x2491fc, after the regular children with the same dt: an
-// attached child moves to its particle's world position, then every child updates; a deletable
-// one is deleted and its slot emptied for the trim.
 void CElementGen::PortPspsUpdate(double dt) {
   if (xPortPsps.empty()) {
     return;
@@ -1789,7 +1670,6 @@ void CElementGen::PortPspsUpdate(double dt) {
   }
 }
 
-// TrimParticleChildSystems 0x24951c: the emptied slots go, the rest keep their order.
 void CElementGen::PortPspsTrim() {
   if (!xPortPspsTrim) {
     return;
@@ -1804,8 +1684,6 @@ void CElementGen::PortPspsTrim() {
   xPortPsps.resize(out);
 }
 
-// RemoveParticle 0x24b130: the dead particle's child is let go (index -1) and keeps living;
-// the last particle, moved into its slot, takes its child along.
 void CElementGen::PortPspsRemoved(int removed, int countBefore) {
   if (!x28_loadedGenDesc->PortHasPsps()) {
     return;
@@ -1827,7 +1705,6 @@ void CElementGen::PortPspsRemoved(int removed, int countBefore) {
   }
 }
 
-// Every child type gets the seed (0x27b220, before ConstructNewParticleSystem 0x27ab20).
 void CElementGen::PortSeedSwooshChild(TToken< CSwooshDescription > child) const {
   if (x28_loadedGenDesc->xPortIrnd && (*child)->xPortIrnd) {
     CParticleSwoosh::sPortChildSeed = PortChildSeed((*child)->xPortGuidWord);
@@ -1835,8 +1712,6 @@ void CElementGen::PortSeedSwooshChild(TToken< CSwooshDescription > child) const 
   }
 }
 
-// A swoosh or electric child: Remastered places every child it constructs alike
-// (ConstructChildSystemCoords 0x24c594, no per-type offset when no component is given).
 void CElementGen::PortAddChild(CParticleGen* child) {
   child->SetGlobalTranslation(xe8_globalTranslation);
   child->SetGlobalOrientation(x22c_globalOrientation);
@@ -1851,12 +1726,7 @@ void CElementGen::PortAddChild(CParticleGen* child) {
   x290_activePartChildren.push_back(child);
 }
 
-// Remastered's spawn-table components (SEVT(SMOV) placing a child), as its component update runs
-// them: the pos tree is evaluated (a top-level KPIN only at frame 0), then the rot tree, then the
-// mover adds the velocity (GRAV adds its vector to the velocity first). The math below is the
-// Switch build's, operation for operation.
 namespace {
-// CIRC's sine: the parabolic one of the wrapped angle.
 float PortKssmFastSin(float t) { return PortParticleMath::ParabolicSin(PortParticleMath::WrapAngle(t)); }
 
 CQuaternion PortKssmQuat(const PortParticleMath::Quat& q) { return CQuaternion(q.w, CVector3f(q.x, q.y, q.z)); }
@@ -1865,7 +1735,7 @@ PortParticleMath::Quat PortKssmQuat(const CQuaternion& q) {
   const CVector3f v = q.GetVector();
   return {q.GetScalar(), v.GetX(), v.GetY(), v.GetZ()};
 }
-} // namespace
+}
 
 CElementGen::PortKssmChild* CElementGen::PortFindKssmChild(const CParticleGen* child) {
   for (PortKssmChild& state : xPortKssmChildren) {
@@ -1886,7 +1756,6 @@ float CElementGen::PortKssmReal(PortKssmChild& state, u32 index) {
   case 'PSYR':
     return xPortVars.SysReal(node.slot);
   case 'KEYE': {
-    // GetAnimTime on the parent's frame.
     const int end = int(node.keys.size()) - 1;
     const int t = x74_curFrame;
     int key = t;
@@ -1911,7 +1780,6 @@ float CElementGen::PortKssmReal(PortKssmChild& state, u32 index) {
   }
   case 'IRND':
   case 'RAND': {
-    // IRND rolls once, at the instance's frame 0; RAND on every evaluation.
     if (node.op == 'IRND' && state.frame != 0) {
       return state.latches[node.slot];
     }
@@ -1928,9 +1796,6 @@ float CElementGen::PortKssmReal(PortKssmChild& state, u32 index) {
   }
 }
 
-// Between Remastered's particle space and the port's (CVEPortBasis): a point or direction, a
-// scale, and a rotation (conjugated by the basis change, a proper rotation, so its vector part
-// moves as a direction does). Each is its own inverse.
 static CVector3f PortBasis(const CVector3f& v) { return CVector3f(-v.GetX(), v.GetZ(), v.GetY()); }
 static CVector3f PortBasisScale(const CVector3f& v) { return CVector3f(v.GetX(), v.GetZ(), v.GetY()); }
 static CQuaternion PortBasis(const CQuaternion& q) { return CQuaternion(q.GetScalar(), PortBasis(q.GetVector())); }
@@ -1962,7 +1827,6 @@ CVector3f CElementGen::PortKssmVector(PortKssmChild& state, u32 index) {
     return CVector3f(a.GetX() * b.GetX(), a.GetY() * b.GetY(), a.GetZ() * b.GetZ());
   }
   case 'ROTV': {
-    // CVERotateVector::GetValue 0x2a0328: the rotation first, then the vector.
     const CQuaternion q = PortKssmRotation(state, node.args[1]);
     return PortParticleMath::QuatTransform(PortKssmQuat(q), PortKssmVector(state, node.args[0]));
   }
@@ -1978,9 +1842,6 @@ CVector3f CElementGen::PortKssmVector(PortKssmChild& state, u32 index) {
     const float angleConst = PortKssmReal(state, node.args[2]);
     const float angleLinear = PortKssmReal(state, node.args[3]);
     const float radius = PortKssmReal(state, node.args[4]);
-    // CVECircle: its ctor 0x2a05d8 builds u = n x (X or Y), v = n x u from AsNormalized 0x6b238
-    // (Normalize's math); GetValue 0x2a06b4 wraps a before b = a + pi/2, and sums
-    // c + (r u) sin b + sin a (r v) per axis.
     const CVector3f n = PortParticleMath::NormalizeInPlace(normal);
     const float nx = n.GetX(), ny = n.GetY(), nz = n.GetZ();
     float u[3];
@@ -2026,19 +1887,17 @@ CQuaternion CElementGen::PortKssmRotation(PortKssmChild& state, u32 index) {
     return CQuaternion(latch[0], CVector3f(latch[1], latch[2], latch[3]));
   }
   case 'REUL': {
-    // Order 0 (CERotationEuler::GetValue 0x29c944).
     const float x = PortKssmReal(state, node.args[0]);
     const float y = PortKssmReal(state, node.args[1]);
     const float z = PortKssmReal(state, node.args[2]);
     return PortKssmQuat(PortParticleMath::EulerQuat(x, y, z));
   }
   case 'RADD': {
-    // CERotationAdd::GetValue 0x29c370.
     const CQuaternion a = PortKssmRotation(state, node.args[0]);
     const CQuaternion b = PortKssmRotation(state, node.args[1]);
     return PortKssmQuat(PortParticleMath::QuatMultiply(PortKssmQuat(a), PortKssmQuat(b)));
   }
-  default: // IDNT
+  default:
     return CQuaternion::NoRotation();
   }
 }
@@ -2069,7 +1928,6 @@ void CElementGen::PortGlobalFrame(CVector3f& t, CQuaternion& q, CVector3f& s) co
     break;
   case kPortXfmdFollowUnscaled:
     if (PortHasMover()) {
-      // Zero and identity until the mover is initialised, and with no SMVR.
       t = xPortMover.pos;
       q = xPortMover.hasRot ? xPortMover.rotQuat : CQuaternion::NoRotation();
     } else {
@@ -2079,7 +1937,6 @@ void CElementGen::PortGlobalFrame(CVector3f& t, CQuaternion& q, CVector3f& s) co
     s = CVector3f(1.f, 1.f, 1.f);
     break;
   case kPortXfmdSystem:
-    // SYST and the SYSR/SYSS defaults (the converter drops any other).
     t = xPortSysTranslation;
     q = CQuaternion::NoRotation();
     s = CVector3f(1.f, 1.f, 1.f);
@@ -2092,9 +1949,6 @@ void CElementGen::PortGlobalFrame(CVector3f& t, CQuaternion& q, CVector3f& s) co
   }
 }
 
-// CParticleLight::Update 0x2df3f0: a point light takes the translation of
-// BuildCombinedSystemEmitterTransform 0x27bdcc (T_g + Q_g(S_g * (Q_l v + vec12))); a spot takes the
-// whole transform, and UpdateLightFromTransform 0x2e0744 aims it along its local +Z, port local +Y.
 void CElementGen::PortNestedLightFrame(CVector3f& pos, CVector3f& axis) const {
   CVector3f t;
   CQuaternion qg;
@@ -2114,7 +1968,6 @@ void CElementGen::PortNestedLightFrame(CVector3f& pos, CVector3f& axis) const {
     }
     break;
   case kPortXfmdSystem:
-    // Q_l is TEMR's identity and vec 0x12 TEMT's.
     pos = t + xPortTemTranslation;
     break;
   default:
@@ -2131,8 +1984,6 @@ bool CElementGen::PortHasMover() const {
   return x28_loadedGenDesc->xPortMover && x28_loadedGenDesc->xPortXfmd == kPortXfmdFollowUnscaled;
 }
 
-// CAddVarSystem::Init at the first Update (CElementGen::Update 0x2460e0, before the PSWT warm-up):
-// the mover starts at frame 0, evaluated once and moved one step.
 void CElementGen::PortInitMover() {
   xPortMoverInit = true;
   if (!PortHasMover()) {
@@ -2157,23 +2008,14 @@ void CElementGen::PortInitKssmMover(PortKssmChild& state, const CGenDescription:
 
 CTransform4f CElementGen::PortSpawnFrame() const {
   if (x28_loadedGenDesc->xPortXfmd == kPortXfmdSystem) {
-    // CreateNewParticles 0x24a5e4: pos = emtr + vec12 (Q_l identity), T_g at render.
     return PortEmitterFrame() * CTransform4f::Translate(xPortTemTranslation);
   }
   if (xPortEmvr.kssm == nullptr) {
     return PortEmitterFrame();
   }
-  // CreateNewParticles 0x24a5e4: pos = Q_l emtr + vec12 and the velocity turned by Q_l, then
-  // T_g/Q_g at render as for any XFMD 4 particle.
   return PortEmitterFrame() * CTransform4f::Translate(xPortEmvr.pos) * xPortEmvr.rot;
 }
 
-// The system variables in PSYS order, at the emitter's frame: all of them (CAddVarSystem::Init
-// 0x278438) or those that are not init-only (CAddVarSystem::Update 0x278638). [I] Remastered
-// keeps separate Init and Update lists; their order is taken as PSYS's.
-// They are evaluated on the generator's own time context, whose slot 0 is the system's PSLT (a
-// tag-1 ILPT in one of them is the port's PLPT offset 0), so the port's lifetime globals are the
-// system's while they run; the rest of the update reads a particle's own life.
 void CElementGen::PortEvalSys(bool init) {
   const CPortSys* sys = x28_loadedGenDesc->xPortSys.get();
   if (sys == nullptr) {
@@ -2219,8 +2061,6 @@ void CElementGen::PortEvalSys(bool init) {
   CParticleGlobals::mParticleLifetimePercentageRemainder = percentageRemainder;
 }
 
-// CAddVarSystem::Update at the start of each tick (TickSystem_Complete 0x24ac98), before the
-// particles update and spawn. The live particles stay put in the mover's frame.
 void CElementGen::PortStepMover() {
   PortEvalSys(false);
   if (x28_loadedGenDesc->xPortIntScale != nullptr) {
@@ -2240,7 +2080,6 @@ void CElementGen::PortStepMover() {
   }
   PortApplySystemFrame();
   if (xPortEmvr.kssm != nullptr) {
-    // Baked into the particles at spawn: the live ones stay where they are.
     ++xPortEmvr.frame;
     PortKssmEvaluate(xPortEmvr);
   }
@@ -2253,11 +2092,6 @@ void CElementGen::PortStepMover() {
   PortFollowEmitter(before);
 }
 
-// CVEVelocityCalc (SetupTransformMode 0x2893f8): V12(f) - V12(f-1), 0 at the first, no time step.
-// V12 is the reciprocal of the system scale times its translation, per component (CVEReciprocal
-// then multiply, not a division), plus the constant POFS (Remastered's INTT) under XFMD 5 (the
-// CVEAdd at 0x289338).
-// The delta is in the port's axes and the converter's BSIS takes it into Remastered's.
 void CElementGen::PortStepPemv() {
   const u8 mode = x28_loadedGenDesc->xPortPemv;
   if (mode == 0) {
@@ -2279,8 +2113,6 @@ void CElementGen::PortStepPemv() {
   xPortPemvPrev = cur;
 }
 
-// Holds the child where its component puts it: it keeps the parent's global translation and
-// orientation (ConstructChildParticleSystem/PortAddChild), so its local ones make up the rest.
 void CElementGen::PortKssmPlace(const PortKssmChild& state) {
   state.child->SetTranslation(state.pos - xe8_globalTranslation);
   if (state.hasRot) {
@@ -2288,9 +2120,6 @@ void CElementGen::PortKssmPlace(const PortKssmChild& state) {
   }
 }
 
-// The spawns of the first entry of table `table` at `frame`, as Remastered's callback (0x24dd5c) runs
-// them: a generator whose OPTS the parent enables is skipped, the rest start GetNumInstances
-// (0x2940fc) times.
 void CElementGen::PortSpawnTableEntry(size_t table, int frame) {
   for (const CGenDescription::PortKssmEntry& entry : x28_loadedGenDesc->xPortKssm->tables[table].entries) {
     if (int(entry.frame) != frame) {
@@ -2305,12 +2134,10 @@ void CElementGen::PortSpawnTableEntry(size_t table, int frame) {
       }
       int instances = 1;
       if (spawn.instances != nullptr) {
-        // Once per spawn (GetNumInstances 0x2940fc); a PSYI count reads this system's slots.
         CPortVarScope portVarScope(&xPortVars);
         spawn.instances->GetValue(x74_curFrame, instances);
       }
       for (int i = 0; i < instances; ++i) {
-        // A component starts at its frame 0: evaluated once and moved one step.
         PortKssmChild state;
         state.kssm = x28_loadedGenDesc->xPortKssm.get();
         if (spawn.component != ~0u) {
@@ -2345,7 +2172,6 @@ void CElementGen::PortSpawnTableEntry(size_t table, int frame) {
   }
 }
 
-// CSpawnSystemKeyframeData::Update (0x293930) for each table at the current frame.
 void CElementGen::PortSpawnTables() {
   const CGenDescription::PortKssm& kssm = *x28_loadedGenDesc->xPortKssm;
   if (xPortKssmPeriods.size() != kssm.tables.size()) {
@@ -2378,13 +2204,10 @@ void CElementGen::PortSpawnTables() {
   }
 }
 
-// Remastered's CElementGen::SpawnChildSystems (0x249bd8): the death spawns first, nothing more
-// from the last frame on, then ICTS, IITS, the swoosh, the electric and the spawn tables.
 void CElementGen::PortSpawnChildSystems() {
   if (x84_prevFrame == x74_curFrame) {
     return;
   }
-  // The children's components step before anything spawns (frame++, evaluate, move).
   for (PortKssmChild& state : xPortKssmChildren) {
     ++state.frame;
     PortKssmEvaluate(state);
@@ -2474,7 +2297,6 @@ void CElementGen::PortSpawnChildSystems() {
   if (desc->xPortKssm) {
     PortSpawnTables();
   } else if (desc->xbc_KSSM.get() != nullptr) {
-    // A spawn table the converter could not carry exactly: retail's reading of it.
     rstl::vector< CSpawnSystemKeyframeData::CSpawnSystemKeyframeInfo >& spawns =
         desc->xbc_KSSM->GetSpawnedSystemsAtFrame(x74_curFrame);
     for (int i = 0; i < spawns.size(); ++i) {
@@ -2531,7 +2353,6 @@ void CElementGen::UpdateChildParticleSystems(double dt) {
   }
 #endif
 
-  // ICTS - child particle systems spawned at CSSD frame
   if (x28_loadedGenDesc->x78_ICTS && x84_prevFrame != x74_curFrame && x74_curFrame == x2a0_CSSD) {
     int ncsyVal = 1;
     if (CIntElement* ncsy = x28_loadedGenDesc->x88_NCSY) {
@@ -2548,7 +2369,6 @@ void CElementGen::UpdateChildParticleSystems(double dt) {
     }
   }
 
-  // IITS - child particle systems spawned periodically
   if (x28_loadedGenDesc->xa4_IITS && x84_prevFrame != x74_curFrame && x74_curFrame < x268_PSLT &&
       x88_particleEmission == true && x74_curFrame >= x2a4_SISY &&
       ((x74_curFrame - x2a4_SISY) % x2a8_PISY) == 0) {
@@ -2560,7 +2380,6 @@ void CElementGen::UpdateChildParticleSystems(double dt) {
     }
   }
 
-  // KSSM - spawn system keyframe data
   if (x28_loadedGenDesc->xbc_KSSM.get() != nullptr && x84_prevFrame != x74_curFrame &&
       x74_curFrame < x268_PSLT) {
     const ushort backupSeed = sSeed;
@@ -2579,7 +2398,6 @@ void CElementGen::UpdateChildParticleSystems(double dt) {
     sSeed = backupSeed;
   }
 
-  // IDTS - child particle systems spawned at death
   if (x74_curFrame == x268_PSLT && x84_prevFrame != x74_curFrame && x28_loadedGenDesc->x90_IDTS) {
     int ndsyVal = 1;
     if (CIntElement* ndsy = x28_loadedGenDesc->xa0_NDSY) {
@@ -2596,7 +2414,6 @@ void CElementGen::UpdateChildParticleSystems(double dt) {
     }
   }
 
-  // SSWH - swoosh child particle system
   if (x28_loadedGenDesc->xc0_SSWH && x84_prevFrame != x74_curFrame && x74_curFrame == x2ac_SSSD) {
 #ifdef TARGET_PC
     PortSeedSwooshChild(*x28_loadedGenDesc->xc0_SSWH);
@@ -2621,7 +2438,6 @@ void CElementGen::UpdateChildParticleSystems(double dt) {
   }
 
 #ifdef TARGET_PC
-  // PSWX - the further swooshes a converted Remastered effect starts
   if (x84_prevFrame != x74_curFrame) {
     for (auto& extra : x28_loadedGenDesc->xPortExtraSwooshes) {
       if (x74_curFrame != extra.frame) {
@@ -2642,7 +2458,6 @@ void CElementGen::UpdateChildParticleSystems(double dt) {
   }
 #endif
 
-  // SELC - electric child particle system
   if (x28_loadedGenDesc->xd8_SELC && x84_prevFrame != x74_curFrame && x74_curFrame == x2bc_SESD) {
     CParticleElectric* electric = rs_new CParticleElectric(*x28_loadedGenDesc->xd8_SELC);
     electric->SetGlobalTranslation(xe8_globalTranslation);
@@ -2665,7 +2480,6 @@ void CElementGen::UpdateChildParticleSystems(double dt) {
 #ifdef TARGET_PC
 update_children:
 #endif
-  // Update all child particle systems
   AUTO(it, x290_activePartChildren.begin());
   while (it != x290_activePartChildren.end()) {
     CParticleGen* child = *it;
@@ -2675,7 +2489,6 @@ update_children:
     child->Update(dt);
 #ifdef TARGET_PC
     PortKssmChild* placed = xPortKssmChildren.empty() ? nullptr : PortFindKssmChild(child);
-    // A child its component holds still in the world was not carried by the parent's move.
     if (placed != nullptr && child->Get4CharId() == 'PART' &&
         !x28_loadedGenDesc->xPortKssm->components[placed->component].liveExtt) {
       static_cast< CElementGen* >(child)->PortGlobalIsPresented();
@@ -2715,8 +2528,6 @@ void CElementGen::SetParticleEmission(bool emission) {
 }
 
 #ifdef TARGET_PC
-// CParticleGen::ShutdownEffect (0x27a66c): with a SHTT the countdown is armed once, else the
-// shutdown acts now.
 void CElementGen::ShutdownEffect() {
   if (x28_loadedGenDesc->xPortShutdownTime == nullptr) {
     PortDoShutdownBehavior(0xff);
@@ -2732,10 +2543,6 @@ void CElementGen::ShutdownEffect() {
   }
 }
 
-// CParticleGen::DoShutdownBehavior (0x27b88c): mode 0xff is the description's SHTM. Modes 0 and 1
-// stop the emission and mode 1 also destroys the live particles. With ISDT (the default) the
-// children get the same call with the same mode, so 0xff acts at once on each one's own SHTM
-// (CElementGen's override 0x2499b8 does the same); without it they get their own ShutdownEffect.
 void CElementGen::PortDoShutdownBehavior(u32 mode) {
   const u32 use = mode == 0xff ? PortShutdownMode() : (mode & 0xff);
   if (use < 2) {
@@ -2802,8 +2609,6 @@ void CElementGen::ForceParticleCreation(int amount) {
   CParticleGlobals::SParticleSystem thisSystem('PART', this);
 #ifdef TARGET_PC
   CPortVarScope portVarScope(&xPortVars);
-  // The MP1 callers' wrapper (elementgen_force_particle_creation_after_external_transform_data_was_set
-  // 0xca65c0) clears +0xa0 bit 1, so a killed system updates again.
   xPortFrozen = false;
 #endif
   CParticleGlobals::SetEmitterTime(x74_curFrame);
@@ -2814,9 +2619,6 @@ void CElementGen::ForceParticleCreation(int amount) {
 }
 
 #ifdef TARGET_PC
-// Remastered CElementGen::_CreateNewParticleAtPositionsIncludingChildren 0x24bfd0: the PART
-// children first, each one's new particles added to this generator's recursive count, then this
-// generator's own (the visor goo splat manager spawns one splat into the whole effect).
 void CElementGen::PortCreateParticlesAtPositionsIncludingChildren(int n, const CVector3f* pos) {
   for (AUTO(it, x290_activePartChildren.begin()); it != x290_activePartChildren.end(); ++it) {
     if (*it == nullptr || (*it)->Get4CharId() != 'PART') {
@@ -2837,9 +2639,6 @@ void CElementGen::PortCreateParticlesAtPositionsIncludingChildren(int n, const C
   PortCreateParticlesAtPositions(n, pos);
 }
 
-// Remastered CElementGen::_CreateNewParticlesAtPositions 0x24c0dc: up to MAXP particles at the
-// given positions, raw (no POFS, orientation or translation), at rest, without the EMTR. The
-// order is ADV, COLR, SIZE, then ROTA; there is no 0xa00 cap and no LINE case.
 void CElementGen::PortCreateParticlesAtPositions(int n, const CVector3f* pos) {
   if (!sStaticListInitialized) {
     Initialize();
@@ -2856,8 +2655,6 @@ void CElementGen::PortCreateParticlesAtPositions(int n, const CVector3f* pos) {
   if (x26d_28_enableADV && x60_advValues.capacity() < newCount + x30_particles.size()) {
     int newCap = x60_advValues.capacity() * 2;
 #ifdef TARGET_PC
-    // One doubling can fall short of a burst (MAXP is re-read every tick, and Remastered bursts
-    // run to the hundreds): the ADVs past the end were written into the heap.
     x60_advValues.reserve(rstl::max_val(newCount + static_cast< int >(x30_particles.size()),
                                         rstl::min_val(x90_MAXP, newCap)));
 #else
@@ -2868,7 +2665,6 @@ void CElementGen::PortCreateParticlesAtPositions(int n, const CVector3f* pos) {
     }
   }
 #ifdef TARGET_PC
-  // Sized to MAXP's first value; a MAXP that grows later would index past it.
   if (PortParentMatrices()) {
     while (x50_parentMatrices.size() < newCount + x30_particles.size()) {
       x50_parentMatrices.push_back(CMatrix3f::Identity());
@@ -2976,7 +2772,6 @@ void CElementGen::DestroyParticles() {
     (*it)->DestroyParticles();
   }
 #ifdef TARGET_PC
-  // DestroyParticles 0x24ca74: every per-particle child is let go.
   for (size_t i = 0; i < xPortPsps.size(); ++i) {
     if (CParticleGen* child = xPortPsps[i].sys) {
       child->DestroyParticles();
@@ -2988,7 +2783,6 @@ void CElementGen::DestroyParticles() {
 
 bool CElementGen::IsSystemDeletable() const {
 #ifdef TARGET_PC
-  // +0xa0 bit 0 (KILL): IsSystemDeletable_MP1 0x24cd78 returns true before anything else.
   if (xPortKilled) {
     return true;
   }
@@ -2999,7 +2793,6 @@ bool CElementGen::IsSystemDeletable() const {
     }
   }
 #ifdef TARGET_PC
-  // AllParticleChildSystemsAreDeletable 0x24976c.
   for (size_t i = 0; i < xPortPsps.size(); ++i) {
     if (CParticleGen* child = xPortPsps[i].sys) {
       if (!child->IsSystemDeletable()) {
@@ -3017,7 +2810,6 @@ bool CElementGen::IsSystemDeletable() const {
 void CElementGen::Render() {
   CStopwatch timer;
 #ifdef TARGET_PC
-  // Asleep (SLDS): GetSystemEnabled is enabled && awake, and the scene proxy goes inactive.
   if (xPortAsleep) {
     return;
   }
@@ -3043,11 +2835,11 @@ void CElementGen::Render() {
 
 #ifdef TARGET_PC
   if (x28_loadedGenDesc->xPortVisibilityQuery) {
-    PortVisibilityQuery(); // before `fx mute`: a muted system still keeps its visibility
+    PortVisibilityQuery();
   }
   if (PortFx::gMuteActive && PortFx::IsMuted(*this)) {
     CGraphics::SetLightState(x274_backupLightActive);
-    return; // `fx mute`: still updates and lives, just not drawn
+    return;
   }
 #endif
 
@@ -3057,9 +2849,6 @@ void CElementGen::Render() {
 #endif
 
 #ifdef TARGET_PC
-  // A trail left by a moving local emitter (projectiles) is in world space: an
-  // enclosing actor shift would drag it back and forth every tick, so it drops
-  // that shift and moves only its newborn particles with the emitter instead.
   const bool portLineShift = xPortLineShiftSet;
   xPortLineShiftSet = false;
   CVector3f portSpawnOffset;
@@ -3105,8 +2894,6 @@ void CElementGen::Render() {
 }
 
 #ifdef TARGET_PC
-// CElementGen::PortBeginPresent and the newborn shift helpers live in
-// platform/port_element_gen.cpp.
 #endif
 
 void CElementGen::RenderBasicParticlesNoRotTS(const CTransform4f& xf) {
@@ -3255,9 +3042,6 @@ void CElementGen::RenderParticles() {
 
 #ifdef TARGET_PC
   if (PortVfxActive(*x28_loadedGenDesc)) {
-    // Render() runs RenderModels() first. A model PART's TEXR is its VMAT's ramp texture, not a
-    // sprite: drawing it as a card too put a 1x1 slab beside the mesh, or round each of the
-    // PMDV variants RenderModels draws as retail models.
     if (x28_loadedGenDesc->xPortPrimitive == 1 ||
         x28_loadedGenDesc->x31_26_PMUS || !x28_loadedGenDesc->x48_PMDL) {
       PortRenderParticlesVfx();
@@ -3431,7 +3215,6 @@ void CElementGen::RenderParticles() {
       CParticle& particle = x30_particles[i];
       const CVector3f& delta = particle.x4_pos - particle.x10_prevPos;
       const CVector3f& pos = delta * x80_timeDeltaScale + particle.x10_prevPos;
-      // TODO: I think this is the constructor, but need the copy to be elided
       sortItems[i].x4_viewPoint = systemCameraCopy * pos;
       sortItems[i].x0_partIdx = static_cast< ushort >(i);
     }
@@ -3473,11 +3256,6 @@ void CElementGen::RenderParticles() {
           CParticleGlobals::SetParticleLifetime(particle.x0_endFrame - particle.x28_startFrame);
           CParticleGlobals::UpdateParticleLifetimeTweenValues(partFrame);
 #ifdef TARGET_PC
-          // Remastered evaluates COLR in UpdateExistingParticles 0x24a26c with ctx+0x38 = this particle
-          // and ctx+0x20 = its own var block (this+0x170 + stride * index), after _Update_Particle.
-          // TMTR is read from that same block by FillInParticleTextureTransformMaterialData
-          // 0x2acfc0 (ctx+0x20 = block + index * stride; the _WithParticleIndices form 0x2ad058
-          // does the same per index). Binding the particle's x60_advValues here matches.
           if (x26d_28_enableADV) {
             CParticleGlobals::mParticleAccessParameters = x60_advValues[&particle - &x30_particles[0]].values;
           }
@@ -3604,7 +3382,6 @@ void CElementGen::RenderParticles() {
 #endif
       }
     } else {
-      // ORNT
       CVector3f fwd = systemViewCopy.GetForward();
       CVector3f origin = systemViewCopy.GetTranslation();
 #ifdef TARGET_PC
@@ -3738,7 +3515,6 @@ void CElementGen::RenderParticles() {
       }
     }
   } else {
-    // MBLR
     float mbspFac = 1.f / static_cast< float >(mbspVal);
     for (int i = 0; i < particleCount; ++i) {
       CParticle* particle = &x30_particles[i];
@@ -3903,12 +3679,6 @@ void CElementGen::RenderParticles() {
 void CElementGen::RenderParticlesFlameThrower(CElementGen* const* gens, int count) {
   VrParticleBillboard billboard;
 #ifdef TARGET_PC
-  // The batch below draws each generator's own particles as plain textured
-  // cards. A Remastered effect converted to PART can need more: a root with no
-  // TEXR only spawns and its children draw (NFTMainFire's three fire layers),
-  // and a VMAT material or a model (NFTSecondaryFire's PMDL) needs Render()'s
-  // model and material paths. Draw those generators the usual way; the batch
-  // then skips them. Retail effects never match, so they keep the batch.
   const auto drawnAlone = [](const CElementGen* gen) {
     const CGenDescription& desc = *gen->x28_loadedGenDesc;
     return (desc.xPortPrimitive != 255 && desc.xPortPrimitive != 1) ||
@@ -3996,10 +3766,8 @@ void CElementGen::RenderParticlesFlameThrower(CElementGen* const* gens, int coun
       if (particle.x0_endFrame == -1)
         continue;
 
-      // ?
       sortItems[activeCount].x4_viewPoint = systemCameraCopy * particle.x4_pos;
 
-      // TODO: this should be the constructor
       sortItems[activeCount].x4_viewPoint =
           systemCameraCopy *
           ((particle.x4_pos - particle.x10_prevPos) * timeDelta + particle.x10_prevPos);
@@ -4115,12 +3883,6 @@ void CElementGen::RenderParticlesIndirectTexture() {
                    systemViewCopy * x178_localScaleTransform;
   CGraphics::SetModelMatrix(systemViewCopy);
 #ifdef TARGET_PC
-  // Port: the screen copy is sampled where each vertex itself lands on the screen, through a
-  // screen-projecting texture matrix (GX_TEXCOORD1 below), instead of the rectangle retail worked
-  // out on the CPU for its copy of just that rectangle; the port copies the whole viewport once.
-  // PortVr: that CPU rectangle was the mono (body) camera's, so in the headset each eye refracted
-  // a piece of its view from the wrong place. Told the slots, the stereo replay derives the
-  // matrix again per eye, and the particle refracts what lies behind it in that eye's own view.
   CGraphics::LoadScreenProjectionTexMtx(GX_TEXMTX0);
   AuroraSetStereoScreenTexMtx(GX_TEXMTX0, GX_PNMTX0);
 #endif
@@ -4182,7 +3944,6 @@ void CElementGen::RenderParticlesIndirectTexture() {
   CGX::SetNumTexGens(3);
   CGX::SetTexCoordGen(GX_TEXCOORD0, GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY, false, GX_PTIDENTITY);
 #ifdef TARGET_PC
-  // Port: the copy's coordinates from the position, through the matrix loaded above.
   CGX::SetTexCoordGen(GX_TEXCOORD1, GX_TG_MTX3x4, GX_TG_POS, GX_TEXMTX0, false, GX_PTIDENTITY);
 #else
   CGX::SetTexCoordGen(GX_TEXCOORD1, GX_TG_MTX2x4, GX_TG_TEX1, GX_IDENTITY, false, GX_PTIDENTITY);
@@ -4252,7 +4013,6 @@ void CElementGen::RenderParticlesIndirectTexture() {
   }
 
 #ifdef TARGET_PC
-  // Port: no TEX1; the copy's coordinates come from the position (GX_TEXCOORD1 above).
   static const GXVtxDescList skIndVtxDescList[] = {
       {GX_VA_POS, GX_DIRECT},
       {GX_VA_CLR0, GX_DIRECT},
@@ -4269,10 +4029,6 @@ void CElementGen::RenderParticlesIndirectTexture() {
   CGX::SetVtxDescv(skIndVtxDescList);
 
 #ifdef TARGET_PC
-  // Retail copies the screen behind every particle. Here each copy ends the render pass (and
-  // resolves the whole frame under MSAA), so a visor full of rain drops cost dozens of passes a
-  // frame. Copy the viewport once, when the first particle on screen needs it, and give each
-  // particle its own part of that copy. Particles of one system no longer refract each other.
   bool portCopied = false;
   int portLeft, portTop, portWidth, portHeight;
   CGraphics::GetViewport(portLeft, portTop, portWidth, portHeight);
@@ -4332,9 +4088,6 @@ void CElementGen::RenderParticlesIndirectTexture() {
         CVector3f(vpX - size, vpY, vpZ - size), CVector3f(size + vpX, vpY, size + vpZ), kTF_RGB565);
 
 #ifdef TARGET_PC
-    // PortVr: the rectangle is the body camera's screen, and immersive the eyes look elsewhere
-    // (the head turns, looks up and down and stands off the body on its own), so there any
-    // particle in front of the camera is drawn and the eyes clip it themselves.
     bool visible = clipRect.IsValid();
     if (!visible && PortVr::VrImmersive()) {
       const CVector3f viewPos = CGraphics::GetViewMatrix().TransposeMultiply(
@@ -4357,7 +4110,6 @@ void CElementGen::RenderParticlesIndirectTexture() {
                                            CGraphics::kSpareBufferTexMapID);
         portCopied = true;
       }
-      // No TEX1: the copy's coordinates come from the position (GX_TEXCOORD1 above).
       uint color = particle->x34_color.GetColor_u32();
       CGX::Begin(GX_QUADS, GX_VTXFMT0, 4);
 
@@ -4721,7 +4473,6 @@ void CElementGen::RenderModels() {
     }
   }
 
-  // Primitive 2 uses the sprite pass's states, not retail PMUS's PMAB states.
 #ifdef TARGET_PC
   if (x28_loadedGenDesc->xPortPrimitive == 2) {
     CGraphics::SetDepthWriteMode(x26c_28_zTest, PortNoZTest() ? kE_Always : kE_LEqual,
@@ -4749,14 +4500,6 @@ void CElementGen::RenderModels() {
 #ifdef TARGET_PC
   CPortVfxMeshBatch vfxMeshes;
   const bool vfxMesh = !square && PortVfxHasMesh(*x28_loadedGenDesc);
-  // A Remastered HUD billboard's model (VisorSteam): Remastered draws it in the HUD camera's
-  // space under the system transform BuildTransform4f(Q_g, T_g, S_g) (UpdateModelRenderState
-  // 0x246758), so the translation is never scaled and the scale covers the particle's position
-  // and model alike. Retail's trans above undoes the local scale, which the local scale on the
-  // right never puts back: the steam landed 1 / scale times as far away. The port's HUD local
-  // scale is in camera axes (as the sprite paths apply it), and the scene is pushed out from the
-  // eye so that the game's near plane clips where the HUD camera's does
-  // (CHUDBillboardEffect::PreRender).
   const bool vfxHudMesh = vfxMesh && xPortHudEyeScale > 0.f;
   CTransform4f vfxHudSystem(CTransform4f::Identity());
   if (vfxHudMesh) {
@@ -4769,6 +4512,9 @@ void CElementGen::RenderModels() {
                    x10c_globalScaleTransform * viewRot * x178_localScaleTransform *
                    viewRot.GetQuickInverse();
     trans = CVector3f::Zero();
+    if (sPortHudMeshUpright) {
+      orient = orient * CTransform4f(-1.f, 0.f, 0.f, 0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 1.f, 0.f, 0.f);
+    }
   }
 #endif
   CTransform4f rot(CTransform4f::Identity());
@@ -4779,11 +4525,8 @@ void CElementGen::RenderModels() {
     rot.RotateLocalY(CRelAngle::FromDegrees(pmrtVal.GetY()));
     rot.RotateLocalX(CRelAngle::FromDegrees(pmrtVal.GetX()));
   }
-  // PMRF 1 (Remastered PMRB/PMCF without a global rotation) leaves the orientation out of the model.
   const u8 pmrqFrame = x28_loadedGenDesc->xPortPmrqFrame;
   const CTransform4f modelOrient = pmrqFrame == 1 ? CTransform4f::Identity() : orient;
-  // PMOV (Remastered SolveParticleTransform 0x246f14) replaces the system orientation per particle;
-  // Fixup deletes it under a PMRQ base rotation, so it only counts with PMRF 0.
   const CVectorElement* const pmov = pmrqFrame == 0 ? x28_loadedGenDesc->xPortPmov : nullptr;
   const CTransform4f pmrtConstRot = rot;
   rot = modelOrient * rot;
@@ -4794,7 +4537,6 @@ void CElementGen::RenderModels() {
 #endif
   CColor col = x338_moduColor;
 
-  // PlanarSquareModel uses the same depth sort as sprites (0x2bb0e0).
   struct PlanarSortEntry { int index; float depth; };
   std::vector<PlanarSortEntry> planarOrder;
   if (x28_loadedGenDesc->xPortPrimitive == 2 && x28_loadedGenDesc->x30_28_SORT) {
@@ -4834,10 +4576,6 @@ void CElementGen::RenderModels() {
         x28_loadedGenDesc->x58_PMOP->GetValue(partFrame, pmopVec);
       }
 
-      // This particle's orientation: the system's, or PMOV's. PMOV is a direction (the model's
-      // forward, +Y in the port's model space); a zero one falls back to the system's. The model's
-      // up is world up. The basis is Remastered's (x = up x f, y = f x x, z = f) after the
-      // conversion B, which maps its columns (x, y, z) to the port's (-x, f, y).
       const CTransform4f* particleOrient = &orient;
       const CTransform4f* particleModelOrient = &modelOrient;
       CTransform4f pmovOrient(CTransform4f::Identity());
@@ -4849,7 +4587,6 @@ void CElementGen::RenderModels() {
           const CVector3f up(0.f, 0.f, 1.f);
           CVector3f side = CVector3f::Cross(up, dir);
           if (side.MagSquared() < 4.7683716e-07f) {
-            // Parallel to up: Remastered builds the frame from the left vector instead.
             const CVector3f yAxis = CVector3f::Cross(dir, CVector3f(-1.f, 0.f, 0.f));
             side = CVector3f::Cross(yAxis, dir);
             side.Normalize();
@@ -4867,9 +4604,6 @@ void CElementGen::RenderModels() {
         }
       }
 
-      // PBOR (Remastered ORTC): the system orientation this particle was born under replaces the
-      // current one (SolveParticleTransform 0x247150), unless PMOV or a PMRQ base applies. kMOT_One
-      // already applies the birth matrix below.
       CTransform4f birthOrient(CTransform4f::Identity());
       if (pmov == nullptr && pmrqFrame == 0 && x2c_orientType != kMOT_One &&
           x28_loadedGenDesc->xPortBirthOrientation) {
@@ -4905,7 +4639,6 @@ void CElementGen::RenderModels() {
         partTrans *= (particleOrient == &orient ? rot : *particleOrient);
       }
       if (pmrqFrame != 0) {
-        // Remastered turns PMOP by the PMRQ base rotation (SolveParticleTransform 0x246f14).
         partTrans.AddTranslation(partTrans.Rotate(pmopVec));
       }
 
@@ -4913,7 +4646,6 @@ void CElementGen::RenderModels() {
         CVector3f pmscVal(0.f, 0.f, 0.f);
         x28_loadedGenDesc->x60_PMSC->GetValue(partFrame, pmscVal);
         if (x28_loadedGenDesc->xPortPrimitive == 2 || x28_loadedGenDesc->xPortPrimitive == 3) {
-          // SolveParticleTransform 0x2472ac clamps each scale component to 1/256.
           pmscVal = CVector3f(std::max(pmscVal.GetX(), 0.00390625f),
                               std::max(pmscVal.GetY(), 0.00390625f),
                               std::max(pmscVal.GetZ(), 0.00390625f));
@@ -4921,8 +4653,6 @@ void CElementGen::RenderModels() {
         partTrans *= CTransform4f::Scale(pmscVal.GetX(), pmscVal.GetY(), pmscVal.GetZ());
       }
 
-      // PMPV: a pivot offset in the model's final frame (rotation, PMRT, PMSC), added to the
-      // translation (Remastered's translation = M * PMPV + t).
       if (x28_loadedGenDesc->xPortPmpv != nullptr) {
         CVector3f pmpvVal(0.f, 0.f, 0.f);
         x28_loadedGenDesc->xPortPmpv->GetValue(partFrame, pmpvVal);
@@ -4940,7 +4670,6 @@ void CElementGen::RenderModels() {
       CGraphics::SetModelMatrix(x10c_globalScaleTransform * partTrans * x178_localScaleTransform);
 
       if (square) {
-        // B(x,y,z)=(-x,z,y); retail PMUS uses the opposite UV handedness.
         const float halfX = x28_loadedGenDesc->xPortPrimitive == 2 ? -0.5f : 0.5f;
 #ifdef TARGET_PC
         if (x28_loadedGenDesc->xPortPrimitive == 2 && PortVfxActive(*x28_loadedGenDesc)) {
@@ -4985,7 +4714,6 @@ void CElementGen::RenderModels() {
       } else {
 #ifdef TARGET_PC
         if (vfxMesh) {
-          // Drawn through the VMAT by PortRenderMeshesVfx, below (and whenever a draw's worth is queued).
           if (vfxMeshes.WouldOverflow(*x28_loadedGenDesc->xPortVfx)) {
             PortRenderMeshesVfx(vfxMeshes);
           }
@@ -5004,9 +4732,6 @@ void CElementGen::RenderModels() {
             model = variant;
           }
         }
-        // RenderNonInstanced 0x2bd27c: DIFC = (COLR.rgb x max(ITEN, 0) x inverse exposure, COLR.a);
-        // the exposure is the blended one unless the PBDM row is opaque (static state bit 0x200).
-        // x338_moduColor folds in as it does for `col` (unverified against Remastered).
         const bool difc = PortModelDifc(x28_loadedGenDesc);
         if (difc) {
           const float gain = std::max(particle.xPortIten, 0.f) *
@@ -5132,7 +4857,6 @@ void CElementGen::BuildParticleSystemBounds() {
     }
   }
 #ifdef TARGET_PC
-  // AddParticleChildSystemBounds 0x24b05c.
   for (size_t i = 0; i < xPortPsps.size(); ++i) {
     if (CParticleGen* child = xPortPsps[i].sys) {
       rstl::optional_object< CAABox > chBounds = child->GetBounds();
@@ -5148,10 +4872,6 @@ void CElementGen::BuildParticleSystemBounds() {
   x264_recursiveParticleCount = GetParticleCountAllInternal();
 
 #ifdef TARGET_PC
-  // Remastered's CBoundsFixedEval::SolveFunc 0x27fe9c: the authored box under the system's
-  // translation * orientation * scale, in place of the particles' bounds; FXBI leaves the
-  // children's out (CElementGen::InitBounds 0x2455cc). The retail particle-count gate in
-  // GetBounds stays.
   const CGenDescription* desc = x28_loadedGenDesc;
   if (desc->xPortFixedBounds) {
     const CTransform4f system = CTransform4f::Translate(xe8_globalTranslation) *
@@ -5167,7 +4887,6 @@ void CElementGen::BuildParticleSystemBounds() {
         CVector3f(x2ec_maxSize, x2ec_maxSize, x2ec_maxSize), x100_globalScale);
 
 #ifdef TARGET_PC
-    // Following particles are already turned by the global orientation.
     const CTransform4f orientation =
         PortFollowsEmitter() ? CTransform4f::Identity() : CTransform4f(x22c_globalOrientation);
 #else
@@ -5207,7 +4926,6 @@ bool CElementGen::SystemHasLight() const { return x308_lightType != kLT_None; }
 
 CLight CElementGen::GetLight() const {
 #ifdef TARGET_PC
-  // A beam effect's light takes the picked beam colour too.
   CColor lclr = x30c_LCLR;
   if (xPortBeamTint >= 0) {
     float rgb[3] = {lclr.GetRed(), lclr.GetGreen(), lclr.GetBlue()};
@@ -5299,7 +5017,7 @@ bool CElementGen::GetParticleEmission() const { return x88_particleEmission; }
 const CTransform4f& CElementGen::GetGlobalOrientation() const {
 #ifdef TARGET_PC
   if (xPortIntFrame) {
-    return xPortExtGlobalOrientation; // what the owner set (PortApplyIntFrame)
+    return xPortExtGlobalOrientation;
   }
 #endif
   return x22c_globalOrientation;
@@ -5308,6 +5026,4 @@ const CTransform4f& CElementGen::GetGlobalOrientation() const {
 const CVector3f& CElementGen::GetGlobalTranslation() const { return xe8_globalTranslation; }
 
 #ifdef TARGET_PC
-// CElementGen::PortFxAsset, PortCollectNestedLightSnapshots and PortFxDescribe
-// live in platform/port_element_gen.cpp.
 #endif

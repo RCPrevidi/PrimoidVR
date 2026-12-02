@@ -52,8 +52,6 @@ namespace aurora::gx::fifo {
 namespace {
 constexpr Module Log{"aurora::gx::fifo"};
 
-// The triangle-list indices a primitive takes: its vertices as GX_TRIANGLES
-// for a strip, fan or quads, and those indices written out.
 u32 list_index_count(GXPrimitive prim, u16 vtxCount) noexcept {
   switch (prim) {
   case GX_QUADS:
@@ -135,14 +133,12 @@ void write_list_indices(u16* out, GXPrimitive prim, u16 vtxStart, u16 vtxCount) 
   }
 }
 
-// Sized once and written directly (upstream 2f044fe6 did the same): this runs for nearly every draw.
 u32 prepare_idx_buffer(ByteBuffer& buf, GXPrimitive prim, u16 vtxStart, u16 vtxCount) noexcept {
   const u32 count = list_index_count(prim, vtxCount);
   write_list_indices(reinterpret_cast<u16*>(buf.append_uninitialized(count * sizeof(u16))), prim, vtxStart, vtxCount);
   return count;
 }
 
-// GX FIFO opcodes - use CP_ prefix to avoid clashing with GXCommandList.h macros
 constexpr u8 CP_CMD_NOP = GX_NOP;
 constexpr u8 CP_CMD_LOAD_CP_REG = GX_LOAD_CP_REG;
 constexpr u8 CP_CMD_LOAD_XF_REG = GX_LOAD_XF_REG;
@@ -154,7 +150,6 @@ constexpr u8 CP_CMD_CALL_DL = GX_CMD_CALL_DL;
 constexpr u8 CP_CMD_INVAL_VTX = GX_CMD_INVL_VC;
 constexpr u8 CP_CMD_LOAD_BP_REG = GX_LOAD_BP_REG & GX_OPCODE_MASK;
 
-// Primitive type mask
 constexpr u8 CP_OPCODE_MASK = GX_OPCODE_MASK;
 constexpr u8 CP_VAT_MASK = GX_VAT_MASK;
 
@@ -182,24 +177,16 @@ struct PipelineMemo {
   bool shadowCaster = false;
   bool cutCaster = false;
 };
-// Keyed by pipeline ref (the config's hash); entries stay valid until the config's pipeline is
-// dropped, which gfx::touch_pipeline reports.
 absl::flat_hash_map<gfx::PipelineRef, PipelineMemo> sPipelineMemo;
-
-// aurora_gpu_selftest_run sets blocking_pipelines() for its passes, so a draw of those passes is not
-// skipped for a pipeline that is still compiling (gx.cpp).
 
 struct DrawCache {
   PipelineConfig config{};
   ShaderInfo shaderInfo{};
   gfx::PipelineRef pipelineRef{};
-  // The sun's shadow-map pipeline, for a draw that casts (GXPortSetShadowCaster)
   gfx::PipelineRef shadowPipelineRef{};
   bool shadowCaster = false;
-  // A cutout caster's own texture group: the receiver layout holds the shadow map being drawn into.
   gfx::PipelineRef cutPipelineRef{};
   bool cutCaster = false;
-  // GX_AURORA_PORT_DEPTH_PREPASS pass 1 and a draw that can't go in it (depth_prepass_eligible)
   bool prepassSkip = false;
   GXBindGroups cutBindGroups{};
   GXBindGroups bindGroups{};
@@ -216,11 +203,6 @@ struct DrawCache {
   std::array<uint32_t, 2> stereoUniformOffsets{UINT32_MAX, UINT32_MAX};
   std::array<gfx::BindGroupRef, 2> stereoBindGroups{};
   uint64_t stereoEpoch = 0;
-  // Multiview stereo replay (gfx/stereo_multiview.hpp): the pipelines drawing both
-  // views, one per MultiviewMode, made for the current config when a multiview
-  // frame first needs one (bit `mode` of the mask); the mode the staged uniform
-  // needs (gfx::stereo_multiview_mode); the stereo bind groups are then
-  // [multiview bind group, 0].
   std::array<gfx::PipelineRef, 4> multiviewPipelineRefs{};
   u8 multiviewPipelineMask = 0;
   u8 multiviewMode = MultiviewNone;
@@ -232,34 +214,29 @@ struct DrawCache {
 };
 DrawCache sDrawCache;
 
-// Indexed vertex attributes resolved on the CPU (GXState::deindexVertices): the
-// plan for the current vertex format and arrays, mirroring populate_pipeline_config's
-// resolved layout, and the FIFO records rewritten with the array elements inline.
 std::atomic<bool> sDeindexRequested{false};
 struct DeindexAttr {
-  const u8* data = nullptr; // the array; null when none is set
+  const u8* data = nullptr;
   u32 size = 0;
   u32 stride = 0;
-  u32 base = 0;      // GX_AURORA_LOAD_ARRAY_BASE_INDEX
-  u16 srcOffset = 0; // of the index, or the direct data, in the FIFO record
-  u16 dstOffset = 0; // in the resolved record
-  u8 bytes = 0;      // per index: the element, or one slice of it (NBT3)
-  u8 indexSize = 0;  // 0: direct data, copied as it is
-  u8 indices = 1;    // 3 for GX_NRM_NBT3, one per slice
+  u32 base = 0;
+  u16 srcOffset = 0;
+  u16 dstOffset = 0;
+  u8 bytes = 0;
+  u8 indexSize = 0;
+  u8 indices = 1;
 };
 struct DeindexPlan {
   GXVtxFmt fmt = GX_MAX_VTXFMT;
   u32 srcStride = 0;
   u32 dstStride = 0;
-  bool active = false; // any indexed attribute
+  bool active = false;
   u32 count = 0;
   std::array<DeindexAttr, GX_VA_TEX7 + 1> attrs{};
 };
 DeindexPlan sDeindexPlan;
 u32 sDeindexOutOfRange = 0;
 
-// Rebuilt after any state change (the dirty bits clear with the first draw, so
-// the strips that follow reuse it).
 const DeindexPlan& deindex_plan(GXVtxFmt fmt) noexcept {
   auto& plan = sDeindexPlan;
   if (plan.fmt == fmt && g_gxState.dirty == 0) {
@@ -269,7 +246,6 @@ const DeindexPlan& deindex_plan(GXVtxFmt fmt) noexcept {
   plan.count = 0;
   plan.active = false;
   const auto& vtxFmt = g_gxState.vtxFmts[fmt];
-  // gx.hpp deindexed_attr_align: the layout populate_pipeline_config describes
   const bool aligned = deindexed_layout();
   u32 src = 0;
   u32 dst = 0;
@@ -313,8 +289,6 @@ const DeindexPlan& deindex_plan(GXVtxFmt fmt) noexcept {
   return plan;
 }
 
-// One attribute of `count` records: `Bytes` per element (0: a.bytes at run time),
-// `IndexSize` bytes per big-endian index (0: direct data, copied).
 template <u32 Bytes, u32 IndexSize>
 void deindex_attr(const DeindexAttr& a, const u8* src, u32 srcStride, u32 count, u8* dst, u32 dstStride) noexcept {
   const u32 bytes = Bytes != 0 ? Bytes : a.bytes;
@@ -329,7 +303,6 @@ void deindex_attr(const DeindexAttr& a, const u8* src, u32 srcStride, u32 count,
       if (offset + bytes <= a.size) [[likely]] {
         std::memcpy(dst, a.data + offset, bytes);
       } else {
-        // The GPU path would read whatever follows the array
         std::memset(dst, 0, bytes);
         ++sDeindexOutOfRange;
       }
@@ -358,19 +331,15 @@ void deindex_attr_sized(const DeindexAttr& a, const u8* src, u32 srcStride, u32 
   }
 }
 
-// `count` FIFO records at `src` resolved into records at `dst`, attribute by
-// attribute. An index past its array reads as zeros.
 void deindex_records(const DeindexPlan& plan, const u8* src, u32 count, u8* dst) noexcept {
   for (u32 k = 0; k < plan.count; ++k) {
     const auto& a = plan.attrs[k];
     if (a.indices != 1) {
-      // GX_NRM_NBT3: three indices, one per 3-vector slice
       for (u32 s = 0; s < a.indices; ++s) {
         DeindexAttr slice = a;
         slice.srcOffset = static_cast<u16>(a.srcOffset + s * a.indexSize);
         slice.dstOffset = static_cast<u16>(a.dstOffset + s * a.bytes);
         slice.base = a.base;
-        // The slice's element starts s slices into the array element
         slice.data = a.data != nullptr ? a.data + s * a.bytes : nullptr;
         slice.size = a.size > s * a.bytes ? a.size - s * a.bytes : 0;
         slice.indices = 1;
@@ -396,10 +365,6 @@ void deindex_records(const DeindexPlan& plan, const u8* src, u32 count, u8* dst)
   }
 }
 
-// The frame's vertex and index staging are mapped regions of a fixed size (gfx/frame.cpp):
-// a push past their end aborts. What no longer fits is skipped for this frame and counted
-// (staging_report at the frame's end), and the geometry cache leaves the frame room for its
-// plain draws before uploading new surfaces (handle_cached_display_list).
 struct StagingShortfall {
   u32 skippedDraws = 0;
   u32 deferredUploads = 0;
@@ -413,8 +378,6 @@ struct StagingShortfall {
 StagingShortfall sStaging;
 
 bool staging_room(const ByteBuffer* buffer, size_t bytes, size_t reserve = 0) noexcept {
-  // No buffer (no frame recording: the push itself refuses) or a growable one (tests):
-  // no fixed end to keep to.
   return buffer == nullptr || buffer->owned() ||
          AURORA_ALIGN(buffer->size(), 4) + bytes + reserve <= buffer->capacity();
 }
@@ -431,7 +394,6 @@ void note_skipped_draw() noexcept {
   }
 }
 
-// At the frame's end: what did not fit, logged now and then.
 void staging_report() noexcept {
   if (sStaging.skippedDraws != 0 && (sStaging.reports < 20 || sStaging.reports % 300 == 0)) {
     Log.warn("Frame staging full: {} draws skipped (vertices {} of {} KB, indices {} of {} KB)",
@@ -450,8 +412,6 @@ void staging_report() noexcept {
   sStaging.reports = reports;
 }
 
-// The records of a draw staged: resolved when the plan asks, else as they are. Empty when
-// the frame's vertex staging cannot hold them (the draw is skipped).
 std::optional<gfx::Range> push_vertex_records(const DeindexPlan* plan, std::span<const u8> data, u32 vtxCount,
                                               size_t alignment) noexcept {
   const bool resolve = plan != nullptr && plan->active;
@@ -473,27 +433,21 @@ std::optional<gfx::Range> push_vertex_records(const DeindexPlan* plan, std::span
   return range;
 }
 
-// The texture bind groups by what build_texture_bind_group reads. Prime binds a
-// few hundred texture sets a frame, each for a run of draws, so the descriptor
-// hashing and sampler lookups behind build_bind_groups only run for a set the
-// cache has not seen; direct-mapped by the key's hash, the whole key compared.
 struct BindGroupKey {
   struct Slot {
-    const void* view = nullptr; // the texture's sample view
-    u32 mode0 = 0;              // wrap, filters, LOD bias, anisotropy
-    u32 mode1 = 0;              // LOD clamps
-    u32 flags = 0;              // replacement, arbitrary mips
+    const void* view = nullptr;
+    u32 mode0 = 0;
+    u32 mode1 = 0;
+    u32 flags = 0;
     u32 reserved = 0;
   };
   std::array<Slot, MaxTextures> slots{};
   u32 sampled = 0;
   u32 pbr = 0;
-  // The PBR probes by id, under the generation of their creations and
-  // destructions (an id's views are fixed in between).
   u32 pbrCube = 0;
   u32 pbrVolume = 0;
   u32 probeGeneration = 0;
-  u32 reserved = 0;
+  u32 pbrLightmap = 0;
 };
 static_assert(std::has_unique_object_representations_v<BindGroupKey>);
 u32 sProbeGeneration = 0;
@@ -507,7 +461,6 @@ struct BindGroupCacheEntry {
   bool monoValid = false;
   bool multiviewValid = false;
 };
-// By the key's hash; the entries nothing used for a while are dropped now and then.
 absl::flat_hash_map<uint64_t, BindGroupCacheEntry> sBindGroupCache;
 constexpr uint32_t BindGroupCacheRetainFrames = 64;
 uint32_t sBindGroupCachePrunedFrame = 0;
@@ -527,19 +480,14 @@ BindGroupKey bind_group_key(const ShaderInfo& info) noexcept {
     slot.mode1 = tex.texObj.mode1;
     slot.flags = (tex.ref->isReplacement ? 1u : 0u) | (tex.ref->hasArbitraryMips ? 2u : 0u);
   }
-  // Resolution has already applied texture invalidations. Key the resulting
-  // views, not that global generation: EFB copies can invalidate bindings
-  // every frame without changing any of the world's material descriptors.
   key.pbr = g_gxState.pbr ? 1u : 0u;
   key.pbrCube = g_gxState.pbrCube;
   key.pbrVolume = g_gxState.pbrVolume;
   key.probeGeneration = sProbeGeneration;
+  key.pbrLightmap = g_gxState.pbrLightmap;
   return key;
 }
 
-// The entry for the current textures, or null when the draw samples none. Once
-// a frame it keeps the entry's bind groups from expiring in the gfx cache; one
-// that has expired is built again.
 BindGroupCacheEntry* current_bind_group_entry(const ShaderInfo& info) noexcept {
   if (!info.sampledTextures.any() && !info.sampledIndTextures.any()) {
     return nullptr;
@@ -558,7 +506,6 @@ BindGroupCacheEntry* current_bind_group_entry(const ShaderInfo& info) noexcept {
   if (inserted) {
     entry.key = key;
   } else if (std::memcmp(&entry.key, &key, sizeof(key)) != 0) {
-    // A hash collision: the newcomer takes the entry
     entry = BindGroupCacheEntry{};
     entry.key = key;
   }
@@ -664,7 +611,7 @@ u8 line_mode_for_prim(GXPrimitive prim) noexcept {
     return 0;
   }
 }
-} // namespace
+}
 
 static void handle_draw(u8 cmd, ByteReader& reader) noexcept;
 static void handle_aurora(ByteReader& reader) noexcept;
@@ -740,7 +687,6 @@ ProcessResult process(const u8* data, u32 size) noexcept {
     }
 
     case CP_CMD_CALL_DL: {
-      // Call display list: 8 bytes (address + size)
       Log.warn("Ignoring nested GX_CMD_CALL_DL");
       reader.skip(8);
       break;
@@ -755,7 +701,6 @@ ProcessResult process(const u8* data, u32 size) noexcept {
     }
 
     case GX_AURORA: {
-      // A cached display list's draws count under their own buckets, not this one.
       if (reader.remaining() >= 2 && read_bits<u16>(reader.data() + reader.offset()) == GX_AURORA_CALL_CACHED_DL) {
         reader.skip(2);
         handle_cached_display_list(reader);
@@ -766,7 +711,6 @@ ProcessResult process(const u8* data, u32 size) noexcept {
       break;
     }
 
-    // Draw commands: 0x80-0xBF
     case GX_DRAW_QUADS:
     case GX_DRAW_TRIANGLES:
     case GX_DRAW_TRIANGLE_STRIP:
@@ -779,11 +723,9 @@ ProcessResult process(const u8* data, u32 size) noexcept {
     }
 
     default:
-      // Check if it's a draw command (0x80-0xBF range)
       if (cmd >= 0x80) {
         handle_draw(cmd, reader);
       } else {
-        // Hex dump surrounding bytes for debugging
         {
           const size_t pos = reader.offset();
           size_t dumpStart = (pos > 17) ? pos - 17 : 0;
@@ -805,9 +747,6 @@ ProcessResult process(const u8* data, u32 size) noexcept {
   return {size, false};
 }
 
-// A static world surface's display list the geometry cache cannot take (no
-// de-indexing, not a pure surface, no room): processed where it lives, like FIFO
-// bytes, and counted (perf_counters.hpp g_fifoCachedDl*).
 static void process_display_list_in_place(const u8* data, u32 size) noexcept {
   const bool perfOn = gfx::perf::enabled();
   const ByteBuffer* const verts = perfOn ? gfx::staging_verts() : nullptr;
@@ -831,11 +770,10 @@ static void process_display_list_in_place(const u8* data, u32 size) noexcept {
 }
 
 [[noreturn]] static void handle_draw_overrun(size_t totalVtxBytes, const ByteReader& reader) noexcept {
-  // Hex dump around the draw command for debugging
   const size_t pos = reader.offset();
   const size_t size = reader.size();
   const u8* data = reader.data();
-  size_t cmdPos = pos - 2 - 1; // opcode byte position (before vtxCount and pos++)
+  size_t cmdPos = pos - 2 - 1;
   size_t dumpStart = (cmdPos > 16) ? cmdPos - 16 : 0;
   size_t dumpEnd = (cmdPos + 32 < size) ? cmdPos + 32 : size;
   std::string hex;
@@ -875,11 +813,6 @@ static u32 calc_vtx_size(GXVtxFmt fmt) noexcept {
   return vtxSize;
 }
 
-// The multiview shader variant the uniform just staged needs
-// (gfx::stage_stereo_uniforms), or MultiviewNone, which leaves the draw out of
-// the eye passes, when the staged data does not sit where that variant reads it:
-// the clip matrices or the second eye copy at the shader's uniform size
-// (shader.cpp to_multiview_source).
 static u8 staged_multiview_mode(const DrawCache& cache) noexcept {
   const u8 mode = gfx::stereo_multiview_mode();
   const auto& offsets = cache.stereoUniformOffsets;
@@ -908,9 +841,6 @@ static void select_native_vertices(bool native) noexcept {
   }
 }
 
-// A texgen reading a UV set the vertices don't carry draws with zero UVs (shader.cpp
-// vtx_attr). Names the draw from GX_AURORA_SET_DRAW_TAG, once per model, material and
-// texcoord, so a bad mod model can be found.
 static void warn_missing_uv_sets(const ShaderConfig& config, const ShaderInfo& info) noexcept {
   static std::vector<std::array<u32, 4>> sReported;
   for (u32 i = 0; i < info.sampledTexCoords.size(); ++i) {
@@ -941,9 +871,6 @@ static void warn_missing_uv_sets(const ShaderConfig& config, const ShaderInfo& i
   }
 }
 
-// A draw whose data the frame's buffers have no room left for (e.g. an oversized replacement
-// model) is dropped instead of aborting the game: true when range overflowed. Warns once per
-// model. Whatever was pushed before the drop is orphaned, so the next draw must not merge.
 static bool drop_overflowed_draw(gfx::Range range, const char* buffer) noexcept {
   if (!gfx::overflowed(range))
     LIKELY { return false; }
@@ -962,42 +889,23 @@ static bool drop_overflowed_draw(gfx::Range range, const char* buffer) noexcept 
   return true;
 }
 
-// --- Vertex array overrun check (MP_GX_CHECK_ARRAYS) -------------------------------------------------
-//
-// 807013b1e: a skinned PBR draw read its bind pose through GX_VA_TEX7 while TEX7's array held 8-byte UVs.
-// The shader reads 12-byte positions there, so it read past the array, which on Vulkan with Dawn's
-// robustness off crashed. The check below walks a draw's vertex indices and gives the verdict the
-// shader's own fetches would: the index comes out of the vertex (shader.cpp attr_address: raw_fetch_u8_1
-// / raw_fetch_u16_1(..., false)), the element's byte size from the fetch that reads it (fetch_attr,
-// fetch_color_attr). Off unless MP_GX_CHECK_ARRAYS is set to anything but "0"; a build without NDEBUG
-// has it on.
-
-// The bytes one shader fetch reads for an attribute, given the vertex format's component type and count.
 static u32 attr_element_bytes(GXAttr attr, GXCompType type, u32 cnt) noexcept {
   if (attr == GX_VA_CLR0 || attr == GX_VA_CLR1) {
-    // fetch_color_attr unpacks one packed colour, whatever the format's count says.
     return comp_type_size(attr, type);
   }
   if (type == GX_RGBA8) {
-    return 4; // unpack4x8unorm(load_u32_raw(&abuf, offs))
+    return 4;
   }
-  // A normal's NBT slices read from the same element, up to 3 comps at (cnt - 3) comps in, so the
-  // full cnt covers them.
   return u32(comp_type_size(attr, type)) * cnt;
 }
 
 struct IndexedAttrFetch {
   GXAttr attr;
-  u8 descType;   // GX_INDEX8 or GX_INDEX16
-  u32 vtxOffset; // where the vertex holds the index (populate_pipeline_config's walk)
+  u8 descType;
+  u32 vtxOffset;
   u32 elementBytes;
 };
 
-// Whether the shader uses a texture coordinate attribute: a texgen reads it, or it is the PBR lightmap's
-// UV (populate_pipeline_config). The shader loads every attribute in the vertex description, but the
-// load of one nothing uses is dead code. Retail does leave such indices past their array: a packed
-// lightmap draw (VTXFMT2) whose material has no lightmap keeps TEX0 in its description, with the
-// unpacked UVs bound and packed-UV indices, and its one texgen reading another attribute.
 static bool tex_attr_used(GXAttr attr) noexcept {
   const auto& state = g_gxState;
   if (state.pbr != 0 && state.pbrLightmapAttr == attr) {
@@ -1012,7 +920,6 @@ static bool tex_attr_used(GXAttr attr) noexcept {
   return false;
 }
 
-// The attributes the vertex shader fetches from an array, with the offset of their index in the vertex.
 static u32 collect_indexed_attr_fetches(GXVtxFmt fmt, IndexedAttrFetch* out) noexcept {
   const auto& vtxFmt = g_gxState.vtxFmts[fmt];
   u32 count = 0;
@@ -1024,7 +931,6 @@ static u32 collect_indexed_attr_fetches(GXVtxFmt fmt, IndexedAttrFetch* out) noe
     const u32 cnt = comp_cnt_count(attr, attrFmt.cnt);
     const bool nbt3 = attr == GX_VA_NRM && attrFmt.cnt == GX_NRM_NBT3;
     if (descType == GX_INDEX8 || descType == GX_INDEX16) {
-      // Only VA_POS..VA_TEX7 have a base in DrawImmediateData::arrayStart.
       if (i >= GX_VA_POS && (i < GX_VA_TEX0 || tex_attr_used(attr))) {
         out[count++] = IndexedAttrFetch{attr, u8(descType), vtxOffset, attr_element_bytes(attr, attrFmt.type, cnt)};
       }
@@ -1067,8 +973,6 @@ constexpr std::string_view attr_name(GXAttr attr) noexcept {
   }
 }
 
-// True when the array is missing, or the draw's last index's element reads past its end. shaderStride is
-// the step the shader takes between elements, which is the array's own stride except for the bind pose.
 static bool array_overrun(GXAttr attr, const AttrArray& array, u32 shaderStride, u32 maxIndex,
                           u32 elementBytes) noexcept {
   const u64 base = u64(array.baseIndex) * array.stride;
@@ -1076,7 +980,6 @@ static bool array_overrun(GXAttr attr, const AttrArray& array, u32 shaderStride,
   if (array.data != nullptr && needed <= array.size) {
     return false;
   }
-  // Once per (attribute, array), as drop_overflowed_draw reports a full buffer once.
   static std::vector<std::pair<GXAttr, const void*>> sReported;
   const std::pair<GXAttr, const void*> key{attr, array.data};
   if (sReported.size() < 64 && std::find(sReported.begin(), sReported.end(), key) == sReported.end()) {
@@ -1090,8 +993,6 @@ static bool array_overrun(GXAttr attr, const AttrArray& array, u32 shaderStride,
   return true;
 }
 
-// Whether the draw's bind pose is read from TEX7's array (shader.cpp, pbrBindPos): bind_pos_active, less
-// the actor shadow decal pass, which drops the PBR mode and with it the bind pose (populate_pipeline_config).
 static bool bind_pos_read(GXPrimitive prim) noexcept {
   if (!bind_pos_active()) {
     return false;
@@ -1104,9 +1005,6 @@ static bool bind_pos_read(GXPrimitive prim) noexcept {
   return !(state.actorDecal && shadow && !drawId && !depthOnly);
 }
 
-// True when this draw must be dropped: one of the arrays its shader reads does not hold the elements its
-// indices reach. vtxData is the draw's vertices as they are in the FIFO (or the display list) and
-// vtxStride their size in bytes.
 static bool check_indexed_arrays(const u8* vtxData, GXVtxFmt fmt, GXPrimitive prim, u16 vtxCount,
                                  u32 vtxStride) noexcept {
   if (!testing::vertexArrayCheck.load(std::memory_order_relaxed)) {
@@ -1118,12 +1016,10 @@ static bool check_indexed_arrays(const u8* vtxData, GXVtxFmt fmt, GXPrimitive pr
   auto& state = g_gxState;
   IndexedAttrFetch fetches[MaxIndexAttr];
   const u32 fetchCount = collect_indexed_attr_fetches(fmt, fetches);
-  // The largest index each array is read with, over the draw's vertices.
   u32 maxIndex[MaxIndexAttr] = {};
   for (u32 v = 0; v < vtxCount; ++v) {
     const u8* const vtx = vtxData + size_t(v) * vtxStride;
     for (u32 a = 0; a < fetchCount; ++a) {
-      // raw_fetch_u16_1(..., false): the index is big-endian, as GX data is.
       const u32 idx = fetches[a].descType == GX_INDEX8
                           ? u32{vtx[fetches[a].vtxOffset]}
                           : (u32{vtx[fetches[a].vtxOffset]} << 8) | u32{vtx[fetches[a].vtxOffset + 1]};
@@ -1136,9 +1032,6 @@ static bool check_indexed_arrays(const u8* vtxData, GXVtxFmt fmt, GXPrimitive pr
     drop = array_overrun(fetches[a].attr, array, array.stride, maxIndex[a], fetches[a].elementBytes) || drop;
   }
   if (bind_pos_read(prim)) {
-    // The bind pose is GX_VA_POS's index into TEX7's array, read as a 12-byte position's y (shader.cpp:
-    // `imm_array_start + index * 12u + 4u`, 4 bytes), whatever TEX7's array holds: 807013b1e was an
-    // 8-byte-UV array read that way.
     u32 maxPosIndex = 0;
     for (u32 a = 0; a < fetchCount; ++a) {
       if (fetches[a].attr == GX_VA_POS) {
@@ -1148,7 +1041,6 @@ static bool check_indexed_arrays(const u8* vtxData, GXVtxFmt fmt, GXPrimitive pr
     drop = array_overrun(GX_VA_TEX7, state.arrays[GX_VA_TEX7], 12, maxPosIndex, 8) || drop;
   }
   if (drop) {
-    // Whatever was pushed before the drop is orphaned: the next draw must not merge into it.
     sDrawCache.lastDrawFmt = GX_MAX_VTXFMT;
   }
   return drop;
@@ -1166,9 +1058,6 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u32 vtxCount, gfx::Rang
 
   DrawImmediateData immediates{
       .vtxStart = vertRange.offset, .currentPnMtx = state.currentPnMtx, .serial = state.drawSerial};
-  // The arrays, unless the vertices carry their elements already (deindexVertices), and
-  // TEX7's when it holds a skinned draw's bind pose, read with POS's index (bind_pos_active;
-  // de-indexed vertices have no POS index left to read it with).
   const bool bindPos = bind_pos_active();
   for (int i = GX_VA_POS; i <= GX_VA_TEX7 && !state.deindexVertices; ++i) {
     if (state.vtxDesc[i] != GX_INDEX8 && state.vtxDesc[i] != GX_INDEX16 && !(bindPos && i == GX_VA_TEX7)) {
@@ -1188,13 +1077,9 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u32 vtxCount, gfx::Rang
   const u8 lineMode = line_mode_for_prim(prim);
   const bool pipelineValid = cache.hasPipeline && (state.dirty & DirtyPipeline) == 0 && cache.fmt == fmt &&
                              cache.lineMode == lineMode && cache.config.msaaSamples == gfx::get_sample_count() &&
-                             // The pass's target, not only the FIFO's switch: a new frame (reset to LDR),
-                             // an offscreen pass or a colour pass must not keep an HDR pipeline, or back.
                              cache.config.shaderConfig.sceneHdr == gfx::scene_hdr_pass_active() &&
-                             // A lit config made before aurora_set_per_pixel_lighting changed.
                              cache.config.shaderConfig.perPixelLight ==
                                  config_per_pixel_light(cache.config.shaderConfig) &&
-                             // A PBR config made before its static flags (tone, BRDF table, debug view) changed.
                              (cache.config.shaderConfig.pbr == 0 ||
                               (cache.config.shaderConfig.pbrPlain | cache.config.shaderConfig.pbrNoDebug << 1) ==
                                   pbr_static_flags());
@@ -1208,18 +1093,10 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u32 vtxCount, gfx::Rang
     const bool prevUsesShell = cache.shaderInfo.usesShell;
     const bool prevUsesLightmap = cache.shaderInfo.usesLightmap;
     populate_pipeline_config(cache.config, prim, fmt);
-    // PrimedGun: the eye passes' pipelines (multiviewPipelineRefs) were the previous config's.
     cache.multiviewPipelineMask = 0;
-    // GX_AURORA_PORT_DEPTH_PREPASS: pass 2 shades an eligible draw where the depth is equal without
-    // writing it, yet it casts as the draw it stands for (LEQUAL, writing). Its config can equal a
-    // plain EQUAL draw's, which doesn't cast, so it bypasses the memo.
     const bool prepassEligible = state.depthPrepass != 0 && depth_prepass_eligible(lineMode);
     const bool prepassShade = state.depthPrepass == 2 && prepassEligible;
     cache.prepassSkip = (state.depthPrepass == 1 || state.depthPrepass == 3) && !prepassEligible;
-    // A frame switches pipelines hundreds of times between a few hundred configs. The config's
-    // hash is the pipeline's ref, so a config seen before reuses its shader info and shadow
-    // pipeline without the second lookup (shader info depends on the config alone). With blocking
-    // pipelines the lookup must still happen, since it is what waits for this draw's pipeline.
     const bool blocking = blocking_pipelines();
     const gfx::PipelineRef ref = xxh3_hash(cache.config, static_cast<HashType>(gfx::ShaderType::GX));
     auto memoIt = blocking || prepassShade ? sPipelineMemo.end() : sPipelineMemo.find(ref);
@@ -1237,8 +1114,6 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u32 vtxCount, gfx::Rang
       cache.shaderInfo = build_shader_info(cache.config.shaderConfig);
       warn_missing_uv_sets(cache.config.shaderConfig, cache.shaderInfo);
       cache.pipelineRef = gfx::pipeline_ref(cache.config, blocking);
-      // Only an opaque surface that writes depth casts: the shadow map's vertex-only pass can't
-      // alpha-test or blend. The game draws most opaque surfaces as a ONE/ZERO blend.
       const auto& sc = cache.config.shaderConfig;
       const bool opaque = cache.config.blendMode == GX_BM_NONE ||
                           (cache.config.blendMode == GX_BM_BLEND && cache.config.blendFacSrc == GX_BL_ONE &&
@@ -1246,7 +1121,6 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u32 vtxCount, gfx::Rang
       cache.shadowCaster = cache.shaderInfo.usesShadow && cache.config.depthCompare &&
                            (cache.config.depthUpdate || prepassShade) && opaque && !sc.alphaCompare &&
                            sc.depthOnly == 0;
-      // The caster pipelines take the draw's own depth state, not pass 2's.
       const auto casterConfig = [&](u8 shadowPass) {
         PipelineConfig config = cache.config;
         config.shadowPass = shadowPass;
@@ -1260,7 +1134,6 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u32 vtxCount, gfx::Rang
       if (cache.shadowCaster) {
         cache.shadowPipelineRef = gfx::pipeline_ref(casterConfig(1), blocking);
       }
-      // A Remastered cutout (the PBR cut bit of a draw's mode) casts through its own cut test.
       cache.cutCaster = cache.shadowCaster && sc.pbr != 0 && sc.shadow && shader_has_cut_caster(sc);
       if (cache.cutCaster) {
         cache.cutPipelineRef = gfx::pipeline_ref(casterConfig(2), blocking);
@@ -1278,8 +1151,6 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u32 vtxCount, gfx::Rang
     cache.fmt = fmt;
     cache.lineMode = lineMode;
     cache.hasPipeline = true;
-    // BP cmode0 (blend state) is DirtyPipeline. Always refresh uniforms even when only that
-    // register changed: non-PBR HDR's hdr_tev_blend follows the actual SRCALPHA/ONE or SRCALPHA/INVSRCALPHA blend.
     state.dirty = (state.dirty & ~DirtyPipeline) | DirtyUniform;
     gfx::perf::count(gfx::perf::g_fifoPipelineBuilds, perfOn);
     if (!hadPipeline || prevSampledTextures != cache.shaderInfo.sampledTextures ||
@@ -1311,13 +1182,10 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u32 vtxCount, gfx::Rang
     }
     cache.bindGeneration = texture::current_bind_generation();
     state.dirty &= ~DirtyTextures;
-    // For texture_size_bias uniform
     if (cache.bindGroups.textureBindGroup != prevBindGroup) {
       state.dirty |= DirtyUniform;
     }
   }
-  // Stereo replay: eye bind groups for draws that sample a per-eye EFB copy, or
-  // under multiview every draw's bind group of 2D array views.
   const bool multiview = gfx::recording_multiview();
   if (gfx::stereo_shadow::active()) {
     const uint64_t stereoEpoch = gfx::stereo_shadow::epoch();
@@ -1349,9 +1217,6 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u32 vtxCount, gfx::Rang
     state.dirty &= ~DirtyUniform;
   }
   const auto t2 = gfx::perf::stamp(perfOn);
-  // The eye passes' pipeline: under multiview the staged mode's; per eye, EyeClipImmediate
-  // for a draw staged with its eye clips (a MultiviewFull one keeps its per-eye uniform
-  // copies and the plain pipeline).
   gfx::PipelineRef multiviewPipeline{};
   const u8 eyeMode = multiview                                 ? cache.multiviewMode
                      : cache.multiviewMode == MultiviewClip ? static_cast<u8>(EyeClipImmediate)
@@ -1361,10 +1226,6 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u32 vtxCount, gfx::Rang
     if ((cache.multiviewPipelineMask & modeBit) == 0) {
       PipelineConfig eyeConfig = cache.config;
       eyeConfig.shaderConfig.multiview = eyeMode;
-      // A multiview eye pass must not run with any of its draws skipped for a pipeline still
-      // building: on the Quest 3 (Adreno 740) such a pass faults the GPU ("CP opcode error",
-      // VK_ERROR_DEVICE_LOST). The cache builds them at startup; one it did not have is waited
-      // for here, a hitch the first time instead. Per-eye passes (EyeClipImmediate) skip safely.
       const bool waitForBuild = eyeMode != EyeClipImmediate || blocking_pipelines();
       cache.multiviewPipelineRefs[eyeMode] = gfx::pipeline_ref(eyeConfig, waitForBuild);
       cache.multiviewPipelineMask |= modeBit;
@@ -1384,7 +1245,6 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u32 vtxCount, gfx::Rang
     }
   }
   immediates.fogRangeBase = cache.fogRange.offset / sizeof(u32);
-  // MultiviewFull: an eye pair (element view_index of it) or one uniform for both eyes.
   set_eye_mask(immediates, cache.stereoUniformOffsets[0] != cache.stereoUniformOffsets[1] ? 1 : 0);
 
   state.dirty &= ~DirtyImmediates;
@@ -1426,15 +1286,11 @@ static void push_gx_draw(GXPrimitive prim, GXVtxFmt fmt, u32 vtxCount, gfx::Rang
     DrawData caster = draw;
     caster.pipeline = cache.shadowPipelineRef;
     caster.bindGroups = {};
-    // The PBR mode's cut bit (512): the colour pass discards the pixel, so it casts no shadow either.
     if (cache.cutCaster && pbr_cut_mode(state.pbrBacklight)) {
       caster.pipeline = cache.cutPipelineRef;
       caster.bindGroups = cache.cutBindGroups;
     }
     if (state.actorLayer >= 0) {
-      // The node's own cull, as Remastered's RenderShadowMaps leaves it to the material. The map's
-      // frame is mirrored (z = -world z), which flips the winding: back and front swap. A cutout's
-      // caster (shadowPass 2) alpha-tests the same way and takes the same cull.
       PipelineConfig actorConfig = cache.config;
       actorConfig.shadowPass = caster.pipeline == cache.shadowPipelineRef ? 1 : 2;
       if (actorConfig.cullMode == GX_CULL_BACK) {
@@ -1478,8 +1334,6 @@ static void handle_draw_unmerged(GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, g
   push_gx_draw(prim, fmt, vtxCount, vertRange, idxRange, numIndices);
 }
 
-// Index staging for a merged draw: `count` more list indices, a new range
-// 4-byte aligned, its staged offset in `offset`.
 static u16* reserve_staged_indices(ByteBuffer& indices, u32 count, bool newRange, u32& offset) noexcept {
   if (newRange) {
     const size_t aligned = AURORA_ALIGN(indices.size(), 4);
@@ -1491,7 +1345,6 @@ static u16* reserve_staged_indices(ByteBuffer& indices, u32 count, bool newRange
   return reinterpret_cast<u16*>(indices.append_uninitialized(static_cast<size_t>(count) * sizeof(u16)));
 }
 
-// Counts why a draw could not join the last one (perf_counters.hpp MergeBreak).
 static void count_merge_breaks(bool formatOrModeDiffers, bool noLastDraw) noexcept {
   if (!gfx::perf::enabled()) {
     return;
@@ -1505,9 +1358,6 @@ static void count_merge_breaks(bool formatOrModeDiffers, bool noLastDraw) noexce
   gfx::perf::count_merge_break(gfx::perf::BreakNoDraw, dirty == 0 && !formatOrModeDiffers && noLastDraw);
 }
 
-// GX register writes can change unused state or temporarily change it and put
-// it back. Only the final shader, sampled textures and uniform bytes need to
-// agree to concatenate vertices. Keep submission order and all pass boundaries.
 static void reconcile_merge_state(GXPrimitive prim, GXVtxFmt fmt) noexcept {
   auto& state = g_gxState;
   auto& cache = sDrawCache;
@@ -1548,8 +1398,6 @@ static void reconcile_merge_state(GXPrimitive prim, GXVtxFmt fmt) noexcept {
     }
     cache.bindGeneration = texture::current_bind_generation();
     state.dirty &= ~DirtyTextures;
-    // Even an unchanged texture binding may have new logical dimensions or
-    // LOD bias. These live in the uniform, not in the bind-group descriptor.
     state.dirty |= DirtyUniform;
   }
   if ((state.dirty & DirtyUniform) != 0 && uniform_matches(cache.shaderInfo, cache.uniformBytes)) {
@@ -1557,8 +1405,6 @@ static void reconcile_merge_state(GXPrimitive prim, GXVtxFmt fmt) noexcept {
   }
 }
 
-// `cmd` is the FIFO draw command, whose following commands of the same kind
-// merge along; 0 for a draw delivered otherwise (GX_AURORA_DRAW_SIZED).
 static void draw_prim(u8 cmd, GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, ByteReader& reader) noexcept {
   ZoneScoped;
   select_native_vertices(false);
@@ -1572,26 +1418,17 @@ static void draw_prim(u8 cmd, GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, Byte
   if (totalVtxBytes > reader.remaining())
     UNLIKELY { handle_draw_overrun(totalVtxBytes, reader); }
 
-  // A draw whose indices read past its arrays reads garbage, or crashes where nothing bounds the
-  // read (807013b1e): dropped instead. Checked before a merge, whose vertices it would otherwise add.
   if (check_indexed_arrays(reader.data() + reader.offset(), fmt, prim, vtxCount, vtxSize)) UNLIKELY {
     reader.skip(totalVtxBytes);
     return;
   }
 
-  // One that makes no whole triangle draws nothing on GX (a 2-vertex strip, as Trilogy's scan
-  // lens draws for a one-degree run); kept, it would be a draw without indices that a following
-  // merge extends as if its vertices were triangles.
   const bool trianglePrim = prim != GX_LINES && prim != GX_LINESTRIP && prim != GX_POINTS;
   if (trianglePrim && vtxCount < (prim == GX_QUADS ? 4 : 3)) UNLIKELY {
     reader.skip(totalVtxBytes);
     return;
   }
 
-  // The GPU expands each strip segment to an independent quad already. Give it
-  // independent endpoint pairs so adjacent strips can share one instanced draw
-  // without creating a segment between strips. Expand the FIFO records before
-  // de-indexing, preserving all per-vertex attributes and their byte order.
   if (prim == GX_LINESTRIP) {
     const auto source = reader.take(totalVtxBytes);
     static ByteBuffer pairs;
@@ -1609,8 +1446,6 @@ static void draw_prim(u8 cmd, GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, Byte
     return;
   }
 
-  // Resolve the plan before clearing array dirtiness: after de-indexing, new
-  // array addresses/base indices change the copied records, not the GPU state.
   const DeindexPlan* const plan = g_gxState.deindexVertices ? &deindex_plan(fmt) : nullptr;
   if (g_gxState.dirty != 0 || fmt != sDrawCache.lastDrawFmt) {
     reconcile_merge_state(prim, fmt);
@@ -1618,8 +1453,6 @@ static void draw_prim(u8 cmd, GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, Byte
   const u32 drawDirty = g_gxState.dirty & ~(g_gxState.deindexVertices ? DirtyImmediates : 0u);
   const u8 lineMode = line_mode_for_prim(prim);
   const bool formatDiffers = fmt != sDrawCache.lastDrawFmt || sDrawCache.lineMode != lineMode;
-  // Independent lines and points are instances of the same quad. Line strips
-  // cannot concatenate: doing so would connect the end of one to the next.
   const bool cleanState = drawDirty == 0 && !g_gxState.shadowCasterOnly && !sDrawCache.prepassSkip && g_gxState.actorLayer < 0 &&
                           !formatDiffers && prim != GX_LINESTRIP;
   auto* lastDraw = cleanState ? gfx::get_last_draw_command<DrawData>() : nullptr;
@@ -1656,9 +1489,6 @@ static void draw_prim(u8 cmd, GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, Byte
     return;
   }
 
-  // Merge into the previous draw. Prime's world surfaces are thousands of short
-  // strips a frame, so this appends to the staging buffers directly, and takes
-  // the strips that follow under the same command in the same loop.
   g_gxState.dirty &= ~DirtyImmediates;
   u32 merged = 0;
   while (true) {
@@ -1667,8 +1497,6 @@ static void draw_prim(u8 cmd, GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, Byte
           "Non-consecutive vertex ranges ({} < {})", lastDraw->vertRange.offset + lastDraw->vertRange.size,
           verts->size());
     const u32 stagedBytes = deindex ? vtxCount * plan->dstStride : totalVtxBytes;
-    // This strip's records and, when indexed, its list indices (the first time, the previous
-    // draw's own as well): a strip the frame's staging cannot hold is skipped.
     const size_t indexBytes =
         lineMode != 0 ? 0
                       : (static_cast<size_t>(list_index_count(prim, vtxCount)) + lastDraw->vtxCount) * sizeof(u16) + 4;
@@ -1690,11 +1518,8 @@ static void draw_prim(u8 cmd, GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, Byte
       }
       lastDraw->vertRange.size += stagedBytes;
       if (lineMode != 0) {
-        // Keep the existing quad indices; instances address the appended points
-        // or independent pairs relative to the original draw's vertex start.
         lastDraw->instanceCount += prim == GX_LINES ? vtxCount / 2 : vtxCount;
       } else if (lastDraw->indexCount == 0 && prim != GX_TRIANGLES) {
-        // The previous draw's own triangles take their list indices first
         const u32 count = list_index_count(GX_TRIANGLES, static_cast<u16>(lastDraw->vtxCount));
         u32 offset = 0;
         write_list_indices(reserve_staged_indices(*indices, count, true, offset), GX_TRIANGLES, 0,
@@ -1721,7 +1546,6 @@ static void draw_prim(u8 cmd, GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, Byte
       ++merged;
     }
 
-    // The next command, when it is another strip of this kind
     if (cmd == 0 || reader.remaining() < 3 || reader.data()[reader.offset()] != cmd) {
       break;
     }
@@ -1742,8 +1566,6 @@ static void draw_prim(u8 cmd, GXPrimitive prim, GXVtxFmt fmt, u16 vtxCount, Byte
   }
 }
 
-// The layout a cached surface's records are resolved with (geometry_cache::Key::layout):
-// the format, the arrays and where each attribute lands.
 static u64 deindex_plan_hash(const DeindexPlan& plan) noexcept {
   u64 hash = 1469598103934665603ull;
   const auto mix = [&hash](u64 value) {
@@ -1769,7 +1591,6 @@ static u64 deindex_plan_hash(const DeindexPlan& plan) noexcept {
   return hash;
 }
 
-// A primitive's triangle-list indices, 32-bit, from vertex `base` on.
 static void append_list_indices(std::vector<u32>& out, GXPrimitive prim, u32 base, u16 vtxCount) noexcept {
   switch (prim) {
   case GX_QUADS:
@@ -1801,9 +1622,6 @@ static void append_list_indices(std::vector<u32>& out, GXPrimitive prim, u32 bas
   }
 }
 
-// A display list resolved for the cache: its draws' records de-indexed one after the
-// other (deindex_records), their triangle-list indices from the first record. False
-// when it holds anything but triangle draws of `fmt`.
 static bool resolve_display_list(const u8* data, u32 size, GXVtxFmt fmt, const DeindexPlan& plan,
                                  ByteBuffer& records, std::vector<u32>& indices) noexcept {
   u32 vertexCount = 0;
@@ -1837,15 +1655,11 @@ static bool resolve_display_list(const u8* data, u32 size, GXVtxFmt fmt, const D
   return vertexCount != 0 && !indices.empty();
 }
 
-// A cached surface's draw: its indices into the frame's index staging, joined to the
-// last draw when that one reads the cache under the same state (draw_prim's rules,
-// without the vertex staging: the records are in the geometry buffer, vtxStart 0).
 static void draw_cached_geometry(GXVtxFmt fmt, const geometry_cache::Entry& entry) noexcept {
   constexpr GXPrimitive prim = GX_TRIANGLES;
   if (g_gxState.dirty != 0 || fmt != sDrawCache.lastDrawFmt) {
     reconcile_merge_state(prim, fmt);
   }
-  // The immediates do not matter: vtxStart is 0 and the arrays are in the records.
   const u32 drawDirty = g_gxState.dirty & ~DirtyImmediates;
   const bool formatDiffers = fmt != sDrawCache.lastDrawFmt || sDrawCache.lineMode != 0;
   auto* lastDraw = drawDirty == 0 && !formatDiffers ? gfx::get_last_draw_command<DrawData>() : nullptr;
@@ -1884,11 +1698,6 @@ static void draw_cached_geometry(GXVtxFmt fmt, const geometry_cache::Entry& entr
   }
 }
 
-// Whether a cached surface's records take native vertex input (gx/native_vertex.hpp)
-// depends only on what populate_pipeline_config lays its attributes out from: the
-// vertex descriptor, the format's attribute formats, the arrays' byte order and the
-// de-indexing and map-batch modes. Thousands of cached display lists a frame share a
-// handful of these, so the decision is made once per combination.
 struct NativeVertexInputs {
   std::array<u8, GX_VA_TEX7 + 1> type{};
   std::array<u8, GX_VA_TEX7 + 1> cnt{};
@@ -1906,8 +1715,8 @@ static_assert(std::has_unique_object_representations_v<NativeVertexInputs>);
 struct NativeVertexChoice {
   bool native = false;
   u32 vtxStride = 0;
-  u64 layoutSalt = 0;    // into the geometry cache key's layout when native
-  ShaderConfig source{}; // its attributes and stride, for native_vertex::convert
+  u64 layoutSalt = 0;
+  ShaderConfig source{};
 };
 struct NativeVertexMemo {
   NativeVertexInputs last{};
@@ -1956,11 +1765,8 @@ static const NativeVertexChoice& native_vertex_choice(GXVtxFmt fmt) noexcept {
       choice.source.attrs = source.shaderConfig.attrs;
       choice.source.vtxStride = source.shaderConfig.vtxStride;
     }
-    // A hash collision replaces the other combination; it is decided again when it returns.
     it = memo.choices.insert_or_assign(hash, std::pair{inputs, choice}).first;
   }
-  // Only this function inserts, and it re-points the last choice after doing so: the
-  // pointer never outlives a rehash of the map's values.
   memo.last = inputs;
   memo.lastChoice = &it->second.second;
   return *memo.lastChoice;
@@ -1971,9 +1777,6 @@ void clear_native_vertex_choices() noexcept {
   sNativeVertexMemo.choices.clear();
 }
 
-// A static world surface's display list (GX_AURORA_CALL_CACHED_DL), read where it
-// lives: drawn from the geometry cache, resolved into it first when new, or
-// processed in place when the cache cannot take it.
 static void handle_cached_display_list(ByteReader& reader) noexcept {
   const u32 set = reader.read<u32>();
   const auto address = static_cast<uintptr_t>(reader.read<u64>());
@@ -1982,7 +1785,6 @@ static void handle_cached_display_list(ByteReader& reader) noexcept {
     return;
   }
   const auto* const data = reinterpret_cast<const u8*>(address);
-  // The records' layout follows the first draw's format
   size_t first = 0;
   while (first < size && data[first] == CP_CMD_NOP) {
     ++first;
@@ -2000,7 +1802,6 @@ static void handle_cached_display_list(ByteReader& reader) noexcept {
     const NativeVertexChoice& choice = native_vertex_choice(fmt);
     native = choice.native && choice.vtxStride == plan->dstStride;
     if (native) {
-      // Numeric encoding and source byte order affect the converted bytes too.
       layoutHash ^= choice.layoutSalt;
     }
   }
@@ -2015,9 +1816,6 @@ static void handle_cached_display_list(ByteReader& reader) noexcept {
       process_display_list_in_place(data, size);
       return;
     }
-    // New surfaces upload through the frame's vertex staging (gfx::queue_geometry_upload):
-    // a burst of them (an area coming into view) leaves a quarter of it to the frame's
-    // plain draws and is cached over the next frames, drawn in place meanwhile.
     const ByteBuffer* const verts = gfx::staging_verts();
     if (verts != nullptr && !staging_room(verts, records.size(), verts->owned() ? 0 : verts->capacity() / 4)) {
       ++sStaging.deferredUploads;
@@ -2042,8 +1840,6 @@ static void handle_cached_display_list(ByteReader& reader) noexcept {
   draw_cached_geometry(fmt, *entry);
 }
 
-// How many indices prepare_idx_buffer makes of a draw, or 0 for one it cannot make into
-// whole triangles.
 static u32 triangle_index_count(GXPrimitive prim, u16 vtxCount) noexcept {
   switch (prim) {
   case GX_TRIANGLES:
@@ -2062,9 +1858,6 @@ static u32 current_vtx_size(GXVtxFmt fmt) noexcept {
   return g_gxState.lastVtxFmt == fmt ? g_gxState.lastVtxSize : calc_vtx_size(fmt);
 }
 
-// Makes a retained display list into triangle lists in the resident buffers, as the
-// processor would draw it now (merged draws, with their index buffers). False when it holds
-// anything but triangle draws, or there is no room for it.
 static bool build_resident_dl(resident::Entry& entry) noexcept {
   ZoneScoped;
   const std::vector<u8>& bytes = *entry.bytes;
@@ -2098,7 +1891,6 @@ static bool build_resident_dl(resident::Entry& entry) noexcept {
       return false;
     }
     if (chunks.empty() || chunks.back().fmt != fmt || u32(chunks.back().vtxCount) + vtxCount > 0xFFFF) {
-      // A new draw starts where push_verts and push_indices would start one: 4-aligned.
       verts.resize(AURORA_ALIGN(verts.size(), 4));
       indices.resize(AURORA_ALIGN(indices.size(), 4));
       chunks.push_back(resident::Chunk{
@@ -2114,7 +1906,6 @@ static bool build_resident_dl(resident::Entry& entry) noexcept {
     }
     resident::Chunk& chunk = chunks.back();
     if (static_cast<u32>(pos) != chunk.srcOffset + chunk.vertSize) {
-      // Skipped bytes between the draws: the chunk has no contiguous run to read in the list's bytes.
       chunk.srcContiguous = false;
     }
     verts.insert(verts.end(), bytes.begin() + pos, bytes.begin() + pos + vtxBytes);
@@ -2141,14 +1932,11 @@ static void call_resident_dl(const void* key, u32 size) noexcept {
     Log.error("GX_AURORA_RESIDENT_CALL_DL: {} is not retained with {} bytes", key, size);
     return;
   }
-  // Port: with indexed vertices resolved on the CPU (GXState::deindexVertices) the pipeline reads
-  // resolved records, which the retained raw vertices are not: processed as if sent.
   if (g_gxState.deindexVertices) {
     process(entry->bytes->data(), size);
     return;
   }
   if (!entry->chunks.empty()) {
-    // Parsed with other vertex sizes: what the vertices are has changed since.
     for (int fmt = 0; fmt < GX_MAX_VTXFMT; ++fmt) {
       const u32 parsed = entry->vtxSizes[fmt];
       if (parsed != 0 && parsed != current_vtx_size(static_cast<GXVtxFmt>(fmt))) {
@@ -2162,21 +1950,18 @@ static void call_resident_dl(const void* key, u32 size) noexcept {
     build_resident_dl(*entry);
   }
   if (entry->chunks.empty()) {
-    // As GXCallDisplayList would have sent it.
     process(entry->bytes->data(), size);
     return;
   }
   for (const resident::Chunk& chunk : entry->chunks) {
     const gfx::Range vertRange{entry->vert.offset + chunk.vertOffset, chunk.vertSize};
     const gfx::Range idxRange{entry->idx.offset + chunk.idxOffset, chunk.idxCount * u32(sizeof(u16))};
-    // The same vertices as they are in the list's bytes, which is what the array check reads.
     const u8* const vtxData = chunk.srcContiguous ? entry->bytes->data() + chunk.srcOffset : nullptr;
     if (check_indexed_arrays(vtxData, chunk.fmt, GX_TRIANGLES, chunk.vtxCount, current_vtx_size(chunk.fmt))) UNLIKELY {
       continue;
     }
     push_gx_draw(GX_TRIANGLES, chunk.fmt, chunk.vtxCount, vertRange, idxRange, chunk.idxCount);
   }
-  // The next draw must not merge into these: its vertices are not after them.
   sDrawCache.lastDrawFmt = GX_MAX_VTXFMT;
 }
 
@@ -2186,9 +1971,6 @@ static void handle_draw(u8 cmd, ByteReader& reader) noexcept {
   draw_prim(cmd, prim, fmt, reader.read<u16>(), reader);
 }
 
-// Port: PrimedGun and upstream both append subcommand IDs to GXAurora.h. A duplicate still
-// compiles (handle_aurora's if-chain takes the first match) but hands the other command's
-// payload to the wrong handler, which then misreads the FIFO: fail the build instead.
 static constexpr bool aurora_subcommand_ids_unique() noexcept {
   constexpr u16 ids[] = {
       GX_AURORA_LOAD_VIEWPORT_RENDER,     GX_AURORA_LOAD_SCISSOR_RENDER,      GX_AURORA_LOAD_PROJECTION_FULL,
@@ -2213,14 +1995,12 @@ static constexpr bool aurora_subcommand_ids_unique() noexcept {
       GX_AURORA_PORT_SHADOW_FRAME,        GX_AURORA_PORT_SHADOW_RENDER,       GX_AURORA_PORT_ROOM_LIGHTS,
       GX_AURORA_PORT_PARTICLE_FOG,        GX_AURORA_PORT_XRAY,                GX_AURORA_PORT_THERMAL,
       GX2_SET_POLYGON_OFFSET,
-      // PrimedGun's
       GX_AURORA_STEREO_DRAW_ROUTE,        GX_AURORA_STEREO_HEAD_LOCKED_PLANE, GX_AURORA_STEREO_SCREEN_TEX_MTX,
       GX_AURORA_MAP_BATCH,                GX_AURORA_CALL_CACHED_DL,           GX_AURORA_FREE_GEOMETRY_SET,
-      GX_AURORA_STEREO_PLACEMENT_3D,
+      GX_AURORA_STEREO_PLACEMENT_3D,      GX_AURORA_STEREO_EYE_MASK,
   };
   constexpr size_t count = sizeof(ids) / sizeof(ids[0]);
   for (size_t i = 0; i < count; ++i) {
-    // GX_AURORA_LOAD_ARRAYBASE takes the attribute in its low four bits.
     if (ids[i] >= GX_AURORA_LOAD_ARRAYBASE && ids[i] <= (GX_AURORA_LOAD_ARRAYBASE | 0x0f)) {
       return false;
     }
@@ -2234,13 +2014,11 @@ static constexpr bool aurora_subcommand_ids_unique() noexcept {
 }
 static_assert(aurora_subcommand_ids_unique(), "GXAurora.h: two Aurora subcommands share an ID");
 
-// PrimedGun: our own subcommands stay in their block (GXAurora.h PRIMEDGUN_AURORA_SUBCMD_FIRST..LAST),
-// which upstream's numbering never reaches, so its next IDs cannot land on ours again.
 static constexpr bool primedgun_aurora_subcommands_in_block() noexcept {
   constexpr u16 ids[] = {
       GX_AURORA_STEREO_DRAW_ROUTE, GX_AURORA_STEREO_HEAD_LOCKED_PLANE, GX_AURORA_STEREO_SCREEN_TEX_MTX,
       GX_AURORA_MAP_BATCH,         GX_AURORA_CALL_CACHED_DL,           GX_AURORA_FREE_GEOMETRY_SET,
-      GX_AURORA_STEREO_PLACEMENT_3D,
+      GX_AURORA_STEREO_PLACEMENT_3D, GX_AURORA_STEREO_EYE_MASK,
   };
   for (const u16 id : ids) {
     if (id < PRIMEDGUN_AURORA_SUBCMD_FIRST || id > PRIMEDGUN_AURORA_SUBCMD_LAST) {
@@ -2284,7 +2062,6 @@ void handle_aurora(ByteReader& reader) noexcept {
         proj[r][c] = reader.read<f32>();
       }
     }
-    // Invalidate projection XF regs
     for (u32 reg = 0x20; reg <= 0x26; ++reg) {
       g_gxState.xfRegValid.reset(reg);
     }
@@ -2295,11 +2072,15 @@ void handle_aurora(ByteReader& reader) noexcept {
       g_gxState.mapBatch = enabled;
       g_gxState.dirty |= DirtyPipeline;
     }
+  } else if (subCmd == GX_AURORA_STEREO_EYE_MASK) {
+    const u8 mask = reader.read<u8>() & 3u;
+    if (mask != gfx::stereo_eye_mask()) {
+      g_gxState.dirty |= DirtyUniform;
+      gfx::set_stereo_eye_mask(mask);
+    }
   } else if (subCmd == GX_AURORA_STEREO_DRAW_ROUTE) {
     const u8 route = reader.read<u8>();
     if (route != gfx::stereo_draw_route()) {
-      // The eye uniform copies depend on the route, and a draw under a new
-      // route must not merge into the previous one.
       g_gxState.dirty |= DirtyUniform;
       gfx::set_stereo_draw_route(route);
     }
@@ -2310,7 +2091,6 @@ void handle_aurora(ByteReader& reader) noexcept {
     const auto current = gfx::stereo_head_locked_plane();
     if (current.tanHalfWidth != tanHalfWidth || current.tanHalfHeight != tanHalfHeight ||
         current.distance != distance) {
-      // The eye copies of a 2D draw on the plane depend on it.
       g_gxState.dirty |= DirtyUniform;
       gfx::set_stereo_head_locked_plane(tanHalfWidth, tanHalfHeight, distance);
     }
@@ -2325,7 +2105,6 @@ void handle_aurora(ByteReader& reader) noexcept {
     placement.headZ = reader.read<f32>();
     placement.follow = reader.read<f32>();
     if (!(placement == gfx::stereo_placement_3d())) {
-      // The eye copies of an anchored or floating 3D draw depend on it.
       g_gxState.dirty |= DirtyUniform;
       gfx::set_stereo_placement_3d(placement);
     }
@@ -2334,7 +2113,6 @@ void handle_aurora(ByteReader& reader) noexcept {
     const u8 pnSlot = reader.read<u8>();
     const auto current = gfx::stereo_screen_tex_mtx();
     if (current.texSlot != texSlot || current.pnSlot != pnSlot) {
-      // The eye uniform copies depend on it.
       g_gxState.dirty |= DirtyUniform;
       gfx::set_stereo_screen_tex_mtx(texSlot, pnSlot);
     }
@@ -2347,14 +2125,11 @@ void handle_aurora(ByteReader& reader) noexcept {
     auto& array = g_gxState.arrays[attrIdx];
     const auto newData = reinterpret_cast<void*>(arrayAddr);
     if (array.data != newData || array.size != arraySize || array.le != le) {
-      // Only an indexed attribute's array, or TEX7's under pbr (bind_pos_active), is in the
-      // pipeline config (a VCD or pbr change dirties it anyway).
       const auto type = g_gxState.vtxDesc[attrIdx];
       const bool inConfig =
           type == GX_INDEX8 || type == GX_INDEX16 || (attrIdx == GX_VA_TEX7 && g_gxState.pbr != 0);
       if (inConfig &&
           (array.le != le || (attrIdx == GX_VA_TEX7 && (array.data == nullptr) != (newData == nullptr)))) {
-        // Endianness is baked into the shader
         g_gxState.dirty |= DirtyPipeline;
       }
       array.data = newData;
@@ -2373,7 +2148,7 @@ void handle_aurora(ByteReader& reader) noexcept {
     const u32 newHeight = reader.read<u32>();
     const auto newFormat = static_cast<GXTexFmt>(reader.read<u32>());
     const auto newTlut = static_cast<GXTlut>(reader.read<u32>());
-    u8 newFlags = slot.flags & ~0x80u; // Reset no-cache flag
+    u8 newFlags = slot.flags & ~0x80u;
     if (reader.read<u8>() != 0) {
       newFlags |= 1u;
     } else {
@@ -2404,7 +2179,7 @@ void handle_aurora(ByteReader& reader) noexcept {
     const u16 newNumEntries = reader.read<u16>();
     const u32 newTlutObjId = reader.read<u32>();
     const u32 newTlutDataVersion = reader.read<u32>();
-    const u8 newFlags = slot.flags & ~0x80u; // Reset no-cache flag
+    const u8 newFlags = slot.flags & ~0x80u;
     if (slot.data != newData || slot.format != newFormat || slot.numEntries != newNumEntries ||
         slot.tlutObjId != newTlutObjId || slot.tlutDataVersion != newTlutDataVersion || slot.flags != newFlags) {
       if (slot.tlutObjId != newTlutObjId || slot.tlutDataVersion != newTlutDataVersion) {
@@ -2486,7 +2261,6 @@ void handle_aurora(ByteReader& reader) noexcept {
   } else if (subCmd == GX_AURORA_RESIDENT_RELEASE) {
     const auto* key = reinterpret_cast<const void*>(reader.read<u64>());
     resident::release(key);
-    // An array still set to it reads its resident copy no more.
     for (auto& array : g_gxState.arrays) {
       if (array.data == key) {
         array.cachedRange = {};
@@ -2506,7 +2280,6 @@ void handle_aurora(ByteReader& reader) noexcept {
     AURORA_ASSERT(prim == GX_TRIANGLES, "GX_AURORA_DRAW_INDEXED: primitive must be GX_TRIANGLES, got {}",
                   static_cast<u32>(prim));
     const size_t idxBytes = static_cast<size_t>(indexCount) * sizeof(u16);
-    // Index data is always host-endian; push it to the GPU buffer as-is
     const auto indexData = reader.take(idxBytes);
     const gfx::Range idxRange = gfx::push_indices(indexData.data(), indexData.size(), 4);
     u32 vtxSize;
@@ -2594,7 +2367,6 @@ void handle_aurora(ByteReader& reader) noexcept {
         v.z() = reader.read<f32>();
         v.w() = reader.read<f32>();
       }
-      // The fragment's position over the target it draws into is the scene copy's uv.
       const auto target = gfx::get_render_target_size();
       auto& size = st.shellUniform[6];
       size.x() = 1.f / static_cast<float>(std::max(target.x, 1u));
@@ -2604,7 +2376,6 @@ void handle_aurora(ByteReader& reader) noexcept {
       st.dirty |= DirtyUniform;
     }
     if (mode == 1) {
-      // The slots' binds are resolved only at a draw, so they still hold the last draw's maps.
       st.shellTexObjs = {st.loadedTextures[GX_TEXMAP0], st.loadedTextures[GX_TEXMAP1]};
       st.shellTextures = {};
       st.dirty |= DirtyTextures;
@@ -2615,7 +2386,6 @@ void handle_aurora(ByteReader& reader) noexcept {
     const u8 shell = mode <= 2 ? mode : 0;
     if (st.shell != shell) {
       st.shell = shell;
-      // Slot 2 holds the scene copy while the colour pass is on; re-emit the bind groups either way.
       sDrawCache.hasPipeline = false;
       sDrawCache.bindGeneration = 0;
       sDrawCache.uniformRange = {};
@@ -2632,12 +2402,10 @@ void handle_aurora(ByteReader& reader) noexcept {
     const u32 serial = reader.read<u32>();
     if (g_gxState.drawSerial != serial) {
       g_gxState.drawSerial = serial;
-      // Draws with different serials must not merge.
       g_gxState.dirty |= DirtyImmediates;
     }
   } else if (subCmd == GX_AURORA_PORT_DRAW_ID_MODE) {
     bool on = reader.read<u8>() != 0;
-    // Draw-id output is a flat LDR colour: leave the HDR scene first, or stay out of draw-id mode.
     if (on && gfx::scene_hdr_active()) {
       if (gfx::set_scene_hdr(false)) {
         g_gxState.dirty |= DirtyPipeline;
@@ -2688,7 +2456,6 @@ void handle_aurora(ByteReader& reader) noexcept {
       value[i] = reader.read<f32>();
     }
     if (id == 0 || !gfx::probe::has_cube(id)) {
-      // No such cube: the probe, which is not HDR.
       id = 0;
       value = {};
     }
@@ -2828,7 +2595,6 @@ void handle_aurora(ByteReader& reader) noexcept {
     const bool hdrBefore = gfx::scene_hdr_active();
     gfx::bloom::record(params);
     if (gfx::scene_hdr_active() != hdrBefore) {
-      // An HDR post left the scene: the draws after it go to the display EFB's format.
       g_gxState.dirty |= DirtyPipeline;
     }
   } else if (subCmd == GX_AURORA_PORT_VOLUMETRIC_FOG) {
@@ -2839,14 +2605,11 @@ void handle_aurora(ByteReader& reader) noexcept {
     }
     std::memcpy(&params, words, sizeof(params));
     if (gfx::volfog::record(params)) {
-      // The draws after it fog themselves through the froxels it fills.
-      // w: where the world's depth range starts; nearer is the viewmodel (vf_depth).
       const Vec4<float> fogParams{params.depth[0], params.fog[0], params.colorA[3], params.depth[2]};
       std::array<Vec4<float>, 3> tone;
       for (size_t i = 0; i < tone.size(); ++i) {
         tone[i] = {params.tone[i][0], params.tone[i][1], params.tone[i][2], params.tone[i][3]};
       }
-      // The viewmodel's depth reading (vf_depth) needs 1 - near / far; tone[0].w is unused.
       tone[0] = {params.tone[0][0], params.tone[0][1], params.tone[0][2], 1.f - params.depth[0] / params.depth[1]};
       if (!g_gxState.volFog) {
         g_gxState.volFog = true;
@@ -2857,7 +2620,6 @@ void handle_aurora(ByteReader& reader) noexcept {
         g_gxState.volFogTone = tone;
         g_gxState.dirty |= DirtyUniform;
       }
-      // A new froxel texture when the frame's size changed.
       g_gxState.dirty |= DirtyTextures;
     }
   } else if (subCmd == GX_AURORA_PORT_VOLUMETRIC_FOG_END) {
@@ -2872,11 +2634,6 @@ void handle_aurora(ByteReader& reader) noexcept {
       word = reader.read<u32>();
     }
     std::memcpy(&params, words, sizeof(params));
-    // PrimedGun: an immersive frame's eye passes replay no encoder tasks (as bloom::record), so the
-    // post would reach only the mono EFB and split the eye passes in two. The game draws retail's
-    // visor in such a frame (CStateManager::DrawWorld); this covers a frame whose presentation
-    // became immersive after the game checked. The payload is read above either way, so the FIFO
-    // stays in step.
     if (!gfx::stereo_shadow::active()) {
       gfx::xray::record(params);
     }
@@ -2887,13 +2644,9 @@ void handle_aurora(ByteReader& reader) noexcept {
       word = reader.read<u32>();
     }
     std::memcpy(&params, words, sizeof(params));
-    // PrimedGun: skipped in an immersive frame, as the X-ray post above.
-    if (!gfx::stereo_shadow::active()) {
-      gfx::thermal::record(params);
-    }
+    gfx::thermal::record(params);
   } else if (subCmd == GX_AURORA_PORT_SCENE_HDR) {
     const u8 requested = reader.read<u8>();
-    // Eye replay has no HDR composite pass; keep immersive frames on the LDR path.
     const u8 value = gfx::stereo_shadow::active() ? 0 : requested;
     if (value > 2) {
       Log.warn("GX_AURORA_PORT_SCENE_HDR: invalid value {}", value);
@@ -2979,7 +2732,6 @@ void handle_aurora(ByteReader& reader) noexcept {
         value.y() = static_cast<f32>(count);
       }
     }
-    // x holds a u32 offset as float bits: compare bits, since denormals may compare equal under FTZ/DAZ.
     if (std::memcmp(&g_gxState.pbrRoomLights, &value, sizeof(value)) != 0) {
       g_gxState.pbrRoomLights = value;
       g_gxState.dirty |= DirtyUniform;
@@ -3023,8 +2775,6 @@ void handle_aurora(ByteReader& reader) noexcept {
         st.actorDecal = false;
         st.dirty |= DirtyPipeline | DirtyUniform;
       }
-      // The caster/decal layers bound their own pipelines, bind groups and uniforms (and the depth
-      // passes forgot the texture groups): re-emit everything for the draws that follow.
       sDrawCache.hasPipeline = false;
       sDrawCache.bindGeneration = 0;
       sDrawCache.uniformRange = {};
@@ -3116,8 +2866,6 @@ void handle_aurora(ByteReader& reader) noexcept {
     const f32 f0 = reader.read<f32>();
     const f32 alpha = std::clamp(reader.read<f32>(), 0.f, 1.f);
     const bool alphaReplaces = reader.read<u32>() != 0;
-    // w is the fade as the shader reads it: 0 none, 1 + alpha in place of the material's
-    // alpha, -(1 + alpha) times it.
     const f32 fade = alphaReplaces ? 1.f + alpha : alpha < 1.f ? -(1.f + alpha) : 0.f;
     const Vec4<float> value{diffuse, f0, 0.f, fade};
     if (g_gxState.pbrLightScale != value) {
@@ -3159,10 +2907,8 @@ void handle_aurora(ByteReader& reader) noexcept {
       const f32 b = reader.read<f32>();
       row = {r, g, b, 0.f};
     }
-    rows[0].w() = mode == 2 ? 1.f : 0.f; // glow only
+    rows[0].w() = mode == 2 ? 1.f : 0.f;
     if (g_gxState.colorMatrixOn != on || g_gxState.colorMatrix != rows) {
-      // On or off is ShaderConfig::colorMatrix: two draws with the same TEV state either side of
-      // the switch would otherwise share the first one's pipeline.
       if (g_gxState.colorMatrixOn != on) {
         g_gxState.dirty |= DirtyPipeline;
       }
@@ -3180,7 +2926,6 @@ void handle_aurora(ByteReader& reader) noexcept {
       const f32 w = reader.read<f32>();
       const Vec4<float> value{x, y, z, w};
       if (*v != value) {
-        // The cut bit is in the shader key (ShaderConfig::pbrCut).
         if (v == &g_gxState.pbrBacklight && pbr_cut_mode(*v) != pbr_cut_mode(value)) {
           g_gxState.dirty |= DirtyPipeline;
         }
@@ -3201,9 +2946,6 @@ void handle_aurora(ByteReader& reader) noexcept {
 
 void clear_draw_cache() noexcept {
   staging_report();
-  // Uniform/vertex ranges belong to this frame, but texture bind groups do
-  // not. Keep their descriptor cache warm; current_bind_group_entry() checks
-  // the resource cache's lifetime before reusing an entry in a later frame.
   sDrawCache.bindGeneration = 0;
   sDrawCache.uniformRange = {};
   sDrawCache.stereoUniformOffsets = {UINT32_MAX, UINT32_MAX};
@@ -3213,12 +2955,10 @@ void clear_draw_cache() noexcept {
   sDrawCache.fogRange = {};
   sDrawCache.hasFogRange = false;
   g_gxState.copySceneLinear = false;
-  // GX_AURORA_PORT_ROOM_LIGHTS points into this frame's storage buffer.
   if (g_gxState.pbrRoomLights.y() != 0.f) {
     g_gxState.pbrRoomLights = {};
     g_gxState.dirty |= DirtyUniform;
   }
-  // Vertex de-indexing changes between frames only, with the pipelines
   const bool deindex = sDeindexRequested.load(std::memory_order_relaxed);
   if (deindex != g_gxState.deindexVertices) {
     g_gxState.deindexVertices = deindex;
@@ -3228,25 +2968,20 @@ void clear_draw_cache() noexcept {
 }
 
 void reset_draw_cache() noexcept {
-  // Initialization/shutdown can replace layouts and default texture views.
   sBindGroupCache.clear();
-  // The memo's pipelines go with the pipeline cache's shutdown, and its uniform sizes follow the
-  // device's uniform alignment.
   sPipelineMemo.clear();
   sDrawCache = {};
   geometry_cache::clear();
   clear_native_vertex_choices();
 }
 
-} // namespace aurora::gx::fifo
+}
 
 extern "C" void aurora_set_gx_deindex_vertices(bool enabled) {
   aurora::gx::fifo::sDeindexRequested.store(enabled, std::memory_order_relaxed);
 }
 namespace aurora::gx::testing {
 namespace {
-// Read once, at start-up: MP_GX_CHECK_ARRAYS=0 keeps it off, any other value turns it on, and with no
-// environment a build without NDEBUG has it on.
 bool check_on_by_default() noexcept {
   if (const char* value = std::getenv("MP_GX_CHECK_ARRAYS"); value != nullptr) {
     return std::strcmp(value, "0") != 0;
@@ -3257,7 +2992,7 @@ bool check_on_by_default() noexcept {
   return true;
 #endif
 }
-} // namespace
+}
 
 std::atomic<bool> vertexArrayCheck{check_on_by_default()};
 std::atomic<uint32_t> vertexArrayOverruns{0};
@@ -3265,4 +3000,4 @@ std::atomic<uint32_t> vertexArrayOverruns{0};
 void set_vertex_array_check(bool enabled) noexcept {
   vertexArrayCheck.store(enabled, std::memory_order_relaxed);
 }
-} // namespace aurora::gx::testing
+}

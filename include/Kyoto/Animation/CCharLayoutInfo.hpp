@@ -47,6 +47,7 @@ public:
   CSegId GetOriginalParent(const CSegId& seg) const { return GetSegmentData(seg).GetParent(); }
 #ifdef TARGET_PC
   bool ContainsSegment(const CSegId& seg) const { return mNodes->ContainsDataFor(seg); }
+  const rstl::map< rstl::string, CSegId >& PortNameMap() const { return mNameMap; }
 #endif
 
 private:
@@ -56,4 +57,4 @@ private:
 };
 CHECK_SIZEOF(CCharLayoutInfo, 0x2c)
 
-#endif // _CCHARLAYOUTINFO
+#endif

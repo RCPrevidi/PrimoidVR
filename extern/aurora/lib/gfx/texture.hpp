@@ -32,7 +32,6 @@ struct TextureFormatInfo {
 };
 TextureFormatInfo format_info(wgpu::TextureFormat format) noexcept;
 uint64_t calc_texture_size(wgpu::TextureFormat format, uint32_t width, uint32_t height, uint32_t mips) noexcept;
-// Refresh the cached Dawn memory totals (at most once a second); call from the thread that submits to Dawn.
 void sample_dawn_memory() noexcept;
 bool is_block_aligned(wgpu::TextureFormat format, uint32_t width, uint32_t height) noexcept;
 
@@ -41,20 +40,15 @@ struct TextureRef {
   wgpu::Texture texture;
   wgpu::TextureView sampleTextureView;
   wgpu::TextureView attachmentTextureView;
-  // The sample view as a 2D array, for the multiview stereo replay
-  // (stereo_multiview.hpp); made on first use (array_texture_view), or set by
-  // whoever made the texture with more than one layer.
   wgpu::TextureView arrayTextureView;
+  std::vector<wgpu::TextureView> mipLevelViews;
   wgpu::Extent3D size;
   wgpu::TextureFormat format;
   uint32_t mipCount;
   u32 gxFormat;
   bool hasArbitraryMips = false;
   bool isReplacement = false;
-  // Compatibility devices only, block-compressed formats only: the bytes uploaded (every mip, tightly packed in
-  // block rows), because such a texture can't be copied on the GPU there; the VFX atlas fills its layers from them.
   std::shared_ptr<const std::vector<uint8_t>> cpuBytes;
-  // The creation label (interned, so it outlives the texture), for the live-texture breakdown.
   const char* label = nullptr;
 
   TextureRef(wgpu::Texture texture, wgpu::TextureView sampleTextureView, wgpu::TextureView attachmentTextureView,
@@ -75,7 +69,6 @@ struct TextureRef {
   ~TextureRef() { count_live(-1); }
 
 private:
-  // Live totals for aurora_get_texture_stats (render targets apart from sampled textures).
   void count_live(int sign) noexcept;
 };
 
@@ -83,17 +76,13 @@ TextureHandle new_static_texture_2d(uint32_t width, uint32_t height, uint32_t mi
                                     ArrayRef<uint8_t> data, bool tlut, const char* label) noexcept;
 TextureHandle new_dynamic_texture_2d(uint32_t width, uint32_t height, uint32_t mips, u32 gxFormat,
                                      const char* label) noexcept;
-// mips > 1: the sample view spans every level; the attachment view is level 0 only.
-// format: Undefined is the surface format (an EFB copy's).
 TextureHandle new_render_texture(uint32_t width, uint32_t height, u32 gxFormat, const char* label,
                                  uint32_t mips = 1,
                                  wgpu::TextureFormat format = wgpu::TextureFormat::Undefined) noexcept;
 TextureHandle new_conv_texture(uint32_t width, uint32_t height, u32 gxFormat, const char* label) noexcept;
 void write_texture(TextureRef& ref, ArrayRef<uint8_t> data) noexcept;
-// `ref`'s sample view as a 2D array view (all its mips, its first layer, the same
-// format and swizzle), created on first use. Recording thread.
 const wgpu::TextureView& array_texture_view(TextureRef& ref) noexcept;
-}; // namespace aurora::gfx
+};
 
 struct GXTexObj_ {
   u32 mode0 = 0;
@@ -136,12 +125,9 @@ struct GXTexObj_ {
   float min_lod() const noexcept { return static_cast<float>(get_bits(mode1, 8, 0)) / 16.0f; }
   float max_lod() const noexcept { return static_cast<float>(get_bits(mode1, 8, 8)) / 16.0f; }
 
-  // Custom flag for texture caching
   bool no_cache() const noexcept { return (flags & 0x80) != 0; }
   void set_no_cache(bool value) noexcept { flags = value ? flags | 0x80 : flags & ~0x80; }
 
-  // Hacky workaround for an instances where incremental IDs are used for GXCopyTex, but the copy tex was invalidated
-  // and the texture reference is still present.
   bool has_data() const noexcept { return reinterpret_cast<uintptr_t>(data) >= 0x10000; }
 };
 static_assert(sizeof(GXTexObj_) <= sizeof(GXTexObj), "GXTexObj too small!");
@@ -155,7 +141,6 @@ struct GXTlutObj_ {
   u32 tlutDataVersion = 0;
   u8 flags = 0;
 
-  // Custom flag for texture caching
   bool no_cache() const noexcept { return (flags & 0x80) != 0; }
   void set_no_cache(bool value) noexcept { flags = value ? flags | 0x80 : flags & ~0x80; }
 };
@@ -174,4 +159,4 @@ struct TextureBind {
   [[nodiscard]] wgpu::SamplerDescriptor get_descriptor() const noexcept;
   operator bool() const noexcept { return ref.operator bool(); }
 };
-} // namespace aurora::gfx
+}

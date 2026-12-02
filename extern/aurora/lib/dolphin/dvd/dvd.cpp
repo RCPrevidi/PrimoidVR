@@ -30,9 +30,6 @@ using namespace aurora::dvd::impl;
 namespace aurora::dvd::impl {
   NodHandle* s_partition = nullptr;
   std::vector<FSTEntry> s_fstEntries;
-  // Map from public FST entryNums (matching base disc, Aurora-assigned for new overlay entries)
-  // To the current FST indexes (that we use for navigating the tree).
-  // Unfilled spots are given the k_invalidFstEntry value.
   std::vector<FstIndex> s_entryNumToFstIndex;
   s32 s_baseEntryCount = 0;
   FstIndex s_currentDir = 0;
@@ -65,7 +62,6 @@ public:
 class CommandDataNod final : public CommandDataBase {
 public:
   NodHandle* handle;
-  // Port: false for files of a second image (aurora_disc_image_*), whose failures aren't the game disc's.
   bool reportErrors = true;
   explicit CommandDataNod(NodHandle* nod_handle) : handle(nod_handle) { }
   ~CommandDataNod() override {
@@ -83,8 +79,6 @@ public:
   }
 
 private:
-  // Port: a failed read of the image itself (not an overlay file) means it is cut
-  // short or damaged; tell the port once so it can refuse the image next launch.
   static int64_t reportFailure(int64_t result) {
     static std::atomic_bool s_reported{false};
     if (result < 0 && s_readErrorCallback != nullptr && !s_reported.exchange(true)) {
@@ -269,9 +263,6 @@ s32 readFromHandle(CommandDataBase* handle, void* out, s32 length, s32 offset, u
       return DVD_RESULT_FATAL_ERROR;
     }
     if (read == 0) {
-      // Port: 0 is end of file only at the file's end. Short of it (a failed
-      // block fetch), it used to finish the read as a silent success with the
-      // buffer unfilled; retry once from where it stopped, then fail.
       const int64_t end = handle->seek(0, 2);
       const int64_t at = static_cast<int64_t>(offset) + totalRead;
       if (end >= 0 && at >= end) {
@@ -518,6 +509,18 @@ public:
     }
   }
 
+  void prioritize(DVDCommandBlock* block) {
+    if (block == nullptr) {
+      return;
+    }
+    std::lock_guard lk{m_mutex};
+    const auto it = std::find(m_queue.begin(), m_queue.end(), block);
+    if (it != m_queue.end() && it != m_queue.begin()) {
+      m_queue.erase(it);
+      m_queue.push_front(block);
+    }
+  }
+
   void wait(const DVDCommandBlock* block) {
     if (block == nullptr) {
       return;
@@ -682,7 +685,7 @@ void cbForPrepareStreamAsync(s32 result, DVDCommandBlock* block) {
   }
 }
 
-} // namespace
+}
 
 extern "C" {
 
@@ -1050,6 +1053,8 @@ void DVDPause(void) {}
 
 void DVDResume(void) {}
 
+void DVDPortPrioritize(DVDCommandBlock* block) { s_worker.prioritize(block); }
+
 int DVDCancelAsync(DVDCommandBlock* block, DVDCBCallback callback) {
   s_worker.retire_command(block);
   if (callback != nullptr) {
@@ -1121,7 +1126,6 @@ s32 DVDConvertPathToEntrynum(const char* pathPtr) {
     size_t compLen = static_cast<size_t>(compEnd - p);
 
     if (compLen == 1 && p[0] == '.') {
-      // no-op
     } else if (compLen == 2 && p[0] == '.' && p[1] == '.') {
       current = static_cast<s32>(s_fstEntries[current].parent);
     } else {
@@ -1197,8 +1201,6 @@ BOOL DVDFastOpen(s32 entrynum, DVDFileInfo* fileInfo) {
   return TRUE;
 }
 
-// The base disc's EntryNums are its own FST indexes, which nod opens directly.
-// No FST lock: overlay open callbacks run under it.
 void* aurora_dvd_base_open(s32 entrynum) {
   if (s_partition == nullptr || entrynum <= 0 || entrynum >= s_baseEntryCount) {
     return nullptr;
@@ -1222,7 +1224,6 @@ void aurora_dvd_base_close(void* handle) { delete static_cast<CommandDataNod*>(h
 
 void aurora_dvd_set_read_error_callback(void (*callback)(void)) { s_readErrorCallback = callback; }
 
-// Port: a second, read-only image beside the game's disc.
 struct AuroraDiscImage {
   NodHandle* disc = nullptr;
   NodHandle* partition = nullptr;
@@ -1327,8 +1328,6 @@ void aurora_disc_image_close(AuroraDiscImage* image) {
   delete image;
 }
 
-// Port: from the raw fst.bin, whose 12-byte entries hold a file's offset at +4
-// (big-endian; Wii stores it divided by 4).
 int64_t aurora_dvd_base_offset(s32 entrynum) {
   NodPartitionMeta meta{};
   if (s_partition == nullptr || entrynum <= 0 || entrynum >= s_baseEntryCount ||
@@ -1338,7 +1337,7 @@ int64_t aurora_dvd_base_offset(s32 entrynum) {
   }
   const u8* entry = meta.raw_fst.data + static_cast<size_t>(entrynum) * 12;
   if (entry[0] != 0) {
-    return -1; // a directory
+    return -1;
   }
   const int64_t offset = (int64_t{entry[4]} << 24) | (entry[5] << 16) | (entry[6] << 8) | entry[7];
   return nod_partition_is_wii(s_partition) ? offset * 4 : offset;
@@ -1413,6 +1412,7 @@ s32 DVDReadPrio(DVDFileInfo* fileInfo, void* addr, s32 length, s32 offset, s32 p
   if (!DVDReadAsyncPrio(fileInfo, addr, length, offset, nullptr, prio)) {
     return DVD_RESULT_FATAL_ERROR;
   }
+  s_worker.prioritize(&fileInfo->cb);
   s_worker.wait(&fileInfo->cb);
   const s32 state = atomic_load_acquire(fileInfo->cb.state);
   if (state == DVD_STATE_END) {
@@ -1717,4 +1717,4 @@ u32 DVDLowGetCoverStatus(void) { return s_initialized ? 0 : 1; }
 
 void DVDDumpWaitingQueue(void) {}
 
-} // extern "C"
+}

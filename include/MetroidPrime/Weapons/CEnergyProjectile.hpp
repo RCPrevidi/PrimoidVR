@@ -13,7 +13,7 @@
 #include "Kyoto/Math/CVector3f.hpp"
 
 class CEnergyProjectile : public CGameProjectile {
-  friend struct PortEntitySchema; // save-state field schema (platform/include/port_entity_schema.h)
+  friend struct PortEntitySchema;
 public:
   CEnergyProjectile(const bool active, const TToken< CWeaponDescription >& desc,
                     const EWeaponType type, const CTransform4f& xf, const EMaterialTypes excludeMat,
@@ -23,13 +23,11 @@ public:
                     const rstl::optional_object< TLockedToken< CGenDescription > >& visorParticle,
                     const ushort visorSfx, const bool sendCollideMsg);
 
-  // CEntity
   DECLARE_TYPES_MATCH_OR_ACCEPT;
   ~CEnergyProjectile() override;
   void Think(float dt, CStateManager& mgr) override;
   void AcceptScriptMsg(EScriptObjectMessage msg, TUniqueId uid, CStateManager& mgr) override;
 
-  // CActor
   void AddToRenderer(const CFrustumPlanes&, const CStateManager&) const override;
 #ifdef TARGET_PC
   void PortAddThermalColdNode(const CFrustumPlanes&, const CStateManager&) const override;
@@ -37,11 +35,9 @@ public:
   void Render(const CStateManager&) const override;
   void Touch(CActor&, CStateManager&) override;
 
-  // CGameProjectile
   void ResolveCollisionWithActor(const CRayCastResult& res, CActor& act,
                                  CStateManager& mgr) override;
 
-  // CEnergyProjectile
   virtual const bool Explode(const CVector3f& pos, const CVector3f& normal,
                              const EWeaponCollisionResponseTypes type, CStateManager& mgr,
                              const CDamageVulnerability& dVuln, const TUniqueId hitActor);
@@ -57,8 +53,16 @@ public:
   void ChangeProjectileOwner(TUniqueId owner, CStateManager& mgr);
   void ResolveCollisionWithWorld(const CRayCastResult& res, CStateManager& mgr);
 #ifdef TARGET_PC
-  // CEnergyProjectileMP1::SetRemainingRicochetCount (0x1013554); read only by Remastered Explode.
   void PortSetRemainingRicochetCount(int count) { xPortRicochets = count; }
+  void PortSetTwoHandFactor(float factor) {
+    xPortTwoHandFactor = factor;
+    xPortImpactScale = factor;
+  }
+  void PortSetImpactScale(float scale) { xPortImpactScale = scale; }
+  void PortSetFullImpact(bool full) { xPortFullImpact = full; }
+  void PortSetMeleeImpact(bool melee) { xPortMeleeImpact = melee; }
+  bool PortIsConcussive() const;
+  void PortSetForceDeflect(bool force) { xPortForceDeflect = force; }
 #endif
 
 private:
@@ -72,8 +76,14 @@ private:
   bool x3d0_27_camShakeDirty : 1;
   float x3d4_curTime;
 #ifdef TARGET_PC
-  CPortNestedLights xPortNestedLights; // lights of the nested PHDR children of the APSM effect
-  int xPortRicochets = 8; // CEnergyProjectileMP1 +0x528, ctor 0x1011bdc
+  CPortNestedLights xPortNestedLights;
+  int xPortRicochets = 8;
+  float xPortTwoHandFactor = 1.f;
+  float xPortImpactScale = 1.f;
+  bool xPortFullImpact = false;
+  bool xPortMeleeImpact = false;
+  bool xPortForceDeflect = false;
+  bool xPortWallRolled = false;
 #endif
 
   static const CMaterialList kCheckMaterial;
@@ -82,4 +92,4 @@ CHECK_SIZEOF(CEnergyProjectile, (VERSION >= VERSION_GM8P_00 && VERSION != VERSIO
                                  : VERSION >= VERSION_GM8P_00                             ? 0x3e8
                                                                                           : 0x3d8));
 
-#endif // _CENERGYPROJECTILE
+#endif

@@ -21,6 +21,7 @@
 #include "port_debug.h"
 
 #include <cstring>
+#include <stdexcept>
 #endif
 
 union SGameTime {
@@ -36,13 +37,7 @@ uint CSystemState::GetBitCount(uint value) {
 }
 
 #ifdef TARGET_PC
-// The system options live in CMemoryCardDriver's 174-byte x30_systemData.
-// 1.00's worlds have few enough skippable cinematics for their bits to fit
-// after the fixed fields, but other discs (PAL) have more, and reading past the
-// buffer threw on file create. Cinematics past the cap are not remembered.
 static int CapCinematicBits(int count) {
-  // NES state, x68_, frozen fps/ball counts (2 + 2), power bomb ammo (1),
-  // log scan percent (7), five flags, auto-mapper key state (2).
   const int fixedBits = 98 * 8 + 64 * 8 + 2 + 2 + 1 + 7 + 5 + 2;
   const int maxBits = 174 * 8 - fixedBits;
   static bool sReported = false;
@@ -53,10 +48,6 @@ static int CapCinematicBits(int count) {
   return count > maxBits ? maxBits : count;
 }
 
-// PAL's system options keep the selected language (0x803c3788: ENGL GERM FREN
-// SPAN ITAL DUTC JAPN), which the PAL game applies at boot. Write the port's
-// text language so the save opens in it on a GameCube or Dolphin. The PAL disc
-// has no Dutch text (its GetLanguage maps Dutch to English), so Dutch is 0.
 static int PalSaveLanguage() {
   const char* code = PortDebug::TextLanguage();
   if (strcmp(code, "EUGE") == 0)
@@ -110,7 +101,6 @@ CSystemState::CSystemState(CInputStream& in) : x0_nesState(static_cast< uchar >(
 , xd0_29_allItemsCollected(false) {
 #endif
 #ifdef TARGET_PC
-  // PAL keeps an 18-byte NES state where USA has 98.
   const bool pal = PortSaveFormat::IsPal();
   const int nesBytes = pal ? 18 : 98;
 #else
@@ -301,16 +291,12 @@ void CWorldState::SetDesiredAreaAssetId(CAssetId id) { x10_desiredAreaAssetId = 
 rstl::ncrc_ptr< CScriptLayerManager >& CWorldState::GetLayerState() { return x14_layerState; }
 
 #ifdef TARGET_PC
-// Marks the Archipelago trailer after the retail save data ("APX4"; "APX3"
-// before the ammo counts were kept, "APX2" before the broken blast shields
-// were, "APIX" before the checked locations were). The unused tail of a retail save is zero, so it cannot
-// match by accident.
 static const uint kPortApMagic = 0x41505834;
 static const uint kPortApMagicV3 = 0x41505833;
 static const uint kPortApMagicV2 = 0x41505832;
 static const uint kPortApMagicV1 = 0x41504958;
-// The seen-pickups trailer ("PKSN") after it: the magic and four 32-bit words.
 static const uint kPortSeenMagic = 0x504B534E;
+static const uint kPortAmmoMagic = 0x414D4D58;
 #endif
 
 CGameState::CGameState() : x0_(static_cast< uchar >(0))
@@ -323,7 +309,8 @@ CGameState::CGameState() : x0_(static_cast< uchar >(0))
 , x228_24_hardMode(false)
 , x228_25_initPowerupsAtFirstSpawn(true) {
 #ifdef TARGET_PC
-  // A new game holds no received items, whichever session it ends up in.
+  CPlayerState::PortMetroidReset();
+  CPlayerState::PortClearExtraScanTimes();
   xpc_apProgress.recorded = true;
   xpc_apProgress.identity = 0;
   xpc_apProgress.appliedIndex = 0;
@@ -368,6 +355,10 @@ CGameState::CGameState(CInputStream& in, int saveIdx) : x0_(static_cast< uchar >
   time.bits |= low;
   xa0_playTime = time.value;
   x98_playerState = rs_new CPlayerState(in);
+#ifdef TARGET_PC
+  CPlayerState::PortMetroidReset();
+  CPlayerState::PortClearExtraScanTimes();
+#endif
   x17c_gameOptions = CGameOptions(in);
   x1f8_hintOptions = CHintOptions(in);
 
@@ -388,7 +379,6 @@ CGameState::CGameState(CInputStream& in, int saveIdx) : x0_(static_cast< uchar >
     xpc_backupBeamDoors[i] = 0;
   }
   {
-    // The first trailer had no checked locations, the second no shields.
     uint magic = in.ReadBits(32);
     const bool hasShields = magic == kPortApMagic || magic == kPortApMagicV3;
     const bool hasChecked = hasShields || magic == kPortApMagicV2;
@@ -400,7 +390,6 @@ CGameState::CGameState(CInputStream& in, int saveIdx) : x0_(static_cast< uchar >
     for (int i = 0; i < 4; ++i)
       xpc_apProgress.shields[i] = hasShields ? in.ReadBits(32) : 0;
     if (magic == kPortApMagic) {
-      // A seed may hold more ammo than the retail fields above can.
       static const CPlayerState::EItemType kAmmo[] = {CPlayerState::kIT_Missiles,
                                                       CPlayerState::kIT_PowerBombs};
       for (int i = 0; i < 2; ++i) {
@@ -409,17 +398,29 @@ CGameState::CGameState(CInputStream& in, int saveIdx) : x0_(static_cast< uchar >
         x98_playerState->PortRestoreAmmo(kAmmo[i], amount, capacity);
       }
     }
-    // The Archipelago trailer is optional, so the seen one follows either it
-    // or the retail data; anything else (an old save's zeros) leaves it empty.
     if (xpc_apProgress.recorded)
       magic = in.ReadBits(32);
+    bool ammoSaved = false;
     if (magic == kPortSeenMagic) {
       for (int i = 0; i < kPortSeenWords; ++i)
         xpc_seenPickups[i] = in.ReadBits(32);
-      // The room marks follow it; an older save has zeros here.
-      if (in.ReadBits(32) == PortMapMarks::kMagic) {
+      uint next = in.ReadBits(32);
+      if (next == kPortAmmoMagic) {
+        const int amount = in.ReadBits(16);
+        const int capacity = in.ReadBits(16);
+        x98_playerState->PortRestoreAmmo(CPlayerState::kIT_Missiles, amount, capacity);
+        ammoSaved = true;
+        next = in.ReadBits(32);
+      }
+      if (next == PortMapMarks::kMagic) {
         xpc_mapMarks = PortMapMarks::Get([&in](unsigned bits) { return static_cast< uint >(in.ReadBits(bits)); });
       }
+    }
+    if (!ammoSaved && !xpc_apProgress.recorded && CPlayerState::PortMissileExpansion() != 5) {
+      const int scale = CPlayerState::PortMissileExpansion();
+      const int capacity = x98_playerState->GetItemCapacity(CPlayerState::kIT_Missiles) * scale / 5;
+      const int amount = x98_playerState->GetItemAmount(CPlayerState::kIT_Missiles) * scale / 5;
+      x98_playerState->PortRestoreAmmo(CPlayerState::kIT_Missiles, amount, capacity);
     }
   }
   xpc_apProgress.reconciled = false;
@@ -447,7 +448,11 @@ void CGameState::InitializeMemoryWorlds() {
 
 CGameState::GameFileStateInfo CGameState::LoadGameFileState(const void* data) {
   GameFileStateInfo result;
+#ifdef TARGET_PC
+  CMemoryInStream in(data, PortSaveFormat::SlotBytes());
+#else
   CMemoryInStream in(data, 4096);
+#endif
   for (int i = 0; i < 128; ++i)
     in.ReadBits(8);
   uint timestamp = in.ReadBits(32);
@@ -462,6 +467,38 @@ CGameState::GameFileStateInfo CGameState::LoadGameFileState(const void* data) {
   time.bits |= low;
   result.x0_playTime = time.value;
   CPlayerState player(in);
+#ifdef TARGET_PC
+  try {
+    CGameOptions options(in);
+    CHintOptions hints(in);
+    const rstl::vector< CMemoryCard::MemoryWorld >& worlds = gpMemoryCard->GetMemoryWorlds();
+    for (AUTO(it, worlds.begin()); it != worlds.end(); ++it) {
+      TLockedToken< CWorldSaveGameInfo > saveWorld = gpSimplePool->GetObj(
+          SObjectTag('SAVW', it->second.GetSaveWorldAssetId()));
+      CWorldState world(in, it->first, **saveWorld);
+    }
+    uint magic = in.ReadBits(32);
+    const bool hasShields = magic == kPortApMagic || magic == kPortApMagicV3;
+    const bool hasChecked = hasShields || magic == kPortApMagicV2;
+    const bool recorded = hasChecked || magic == kPortApMagicV1;
+    const int apWords = (recorded ? 2 : 0) + (hasChecked ? 4 : 0) + (hasShields ? 4 : 0) +
+                        (magic == kPortApMagic ? 2 : 0);
+    for (int i = 0; i < apWords; ++i)
+      in.ReadBits(32);
+    if (recorded)
+      magic = in.ReadBits(32);
+    if (magic == kPortSeenMagic) {
+      for (int i = 0; i < kPortSeenWords; ++i)
+        in.ReadBits(32);
+      if (in.ReadBits(32) == kPortAmmoMagic) {
+        const int amount = in.ReadBits(16);
+        const int capacity = in.ReadBits(16);
+        player.PortRestoreAmmo(CPlayerState::kIT_Missiles, amount, capacity);
+      }
+    }
+  } catch (const std::runtime_error&) {
+  }
+#endif
   result.xc_health = player.GetHealthInfo().GetHP();
   result.x10_energyTanks = player.GetItemCapacity(CPlayerState::kIT_EnergyTanks);
   result.x14_timestamp = timestamp;
@@ -519,8 +556,10 @@ void CGameState::PutTo(COutputStream& out) {
   out.WriteBits(kPortSeenMagic, 32);
   for (int i = 0; i < kPortSeenWords; ++i)
     out.WriteBits(xpc_seenPickups[i], 32);
+  out.WriteBits(kPortAmmoMagic, 32);
+  out.WriteBits(x98_playerState->GetItemAmount(CPlayerState::kIT_Missiles), 16);
+  out.WriteBits(x98_playerState->GetItemCapacity(CPlayerState::kIT_Missiles), 16);
   {
-    // The room marks that still fit the stream, after the seen ones.
     const size_t fit = PortMapMarks::Fit(xpc_mapMarks.count, out.PortCapacityBits(),
                                          out.PortBitsWritten());
     if (fit != 0) {

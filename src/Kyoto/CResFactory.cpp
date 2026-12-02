@@ -15,14 +15,25 @@
 #include "Kyoto/CPakFile.hpp"
 #include "port_log.h"
 
+#include <chrono>
 #include <cstring>
 #include <exception>
 #include <stdexcept>
+
+static const double kPortLoadLogMs = 20.0;
+static double PortLoadMs(std::chrono::steady_clock::time_point from) {
+  return std::chrono::duration< double, std::milli >(std::chrono::steady_clock::now() - from).count();
+}
+static void PortLogLoad(const char* what, const SObjectTag& tag, double ms, int listed, int reading) {
+  const uint type = tag.GetType();
+  PortLog::Write("[load] %s %c%c%c%c %08X: %.0f ms on the game thread (load list %d, %d still reading)\n", what,
+                 char(type >> 24), char(type >> 16), char(type >> 8), char(type), unsigned(tag.GetId()), ms, listed,
+                 reading);
+}
 #endif
 
 static const int kDecompChunkSize = 4096;
 
-// Written by CMFGameLoader; its purpose is not yet identified.
 int gResFactoryUnknown = 2;
 
 #ifdef TARGET_PC
@@ -85,12 +96,36 @@ rstl::auto_ptr< IObj > CResFactory::Build(const SObjectTag& tag, const CVParamTr
   AUTO(it, FindInLoadList(tag));
   if (it != x84_loadList.end()) {
     IObj** target = it->x10_target;
+#ifdef TARGET_PC
+    const auto waitFrom = std::chrono::steady_clock::now();
+    int listed = 0, reading = 0;
+    PortLoadListCounts(listed, reading);
+    it->x8_dvdReq->PortPrioritize();
+    double buildMs = 0.0;
+    while (*target == nullptr) {
+      ARQPoll();
+      for (;;) {
+        const auto pumpFrom = std::chrono::steady_clock::now();
+        if (PumpResource(it, 0)) {
+          buildMs = PortLoadMs(pumpFrom);
+          break;
+        }
+        ARQPoll();
+      }
+    }
+    const double ms = PortLoadMs(waitFrom);
+    if (ms >= kPortLoadLogMs) {
+      PortLogLoad("Build waited for the queued", tag, ms, listed, reading);
+      PortLog::Write("[load]   of which %.0f ms building it\n", buildMs);
+    }
+#else
     while (*target == nullptr) {
       ARQPoll();
       while (!PumpResource(it, 0)) {
         ARQPoll();
       }
     }
+#endif
     return rstl::auto_ptr< IObj >(*target);
   }
   return BuildSync(tag, params);
@@ -98,6 +133,21 @@ rstl::auto_ptr< IObj > CResFactory::Build(const SObjectTag& tag, const CVParamTr
 
 rstl::auto_ptr< IObj > CResFactory::BuildSync(const SObjectTag& tag,
                                               const CVParamTransfer& params) {
+#ifdef TARGET_PC
+  struct Timer {
+    CResFactory& factory;
+    const SObjectTag& tag;
+    std::chrono::steady_clock::time_point from = std::chrono::steady_clock::now();
+    ~Timer() {
+      const double ms = PortLoadMs(from);
+      if (ms >= kPortLoadLogMs && std::uncaught_exceptions() == 0) {
+        int listed = 0, reading = 0;
+        factory.PortLoadListCounts(listed, reading);
+        PortLogLoad("BuildSync read and built", tag, ms, listed, reading);
+      }
+    }
+  } timer{*this, tag};
+#endif
   if (x5c_factoryMgr.CanMakeMemory(tag)) {
     char* buffer;
     int size;
@@ -150,7 +200,20 @@ void CResFactory::AsyncIdle(uint time) {
     uint elapsed = timer.GetElapsedMicros();
     AUTO(it, x84_loadList.begin());
     while (it != x84_loadList.end() && elapsed < time) {
+#ifdef TARGET_PC
+      const SObjectTag pumped = it->x0_tag;
+      const auto pumpFrom = std::chrono::steady_clock::now();
+      const bool pumpedWork = PumpResource(it, time - elapsed);
+      const double pumpMs = PortLoadMs(pumpFrom);
+      if (pumpMs >= kPortLoadLogMs) {
+        int listed = 0, reading = 0;
+        PortLoadListCounts(listed, reading);
+        PortLogLoad("AsyncIdle built", pumped, pumpMs, listed, reading);
+      }
+      if (pumpedWork) {
+#else
       if (PumpResource(it, time - elapsed)) {
+#endif
         work = true;
         break;
       }
@@ -170,7 +233,6 @@ int CResFactory::PortLoadState(const SObjectTag& tag) {
 }
 
 void CResFactory::PortReopenPaks(void (*between)()) {
-  // A load reads its whole resource in one request, from the PAK as it is now.
   while (!x84_loadList.empty() || !xb0_cancelledList.empty()) {
     AsyncIdle(1000000);
     ARQPoll();
@@ -192,12 +254,9 @@ void CResFactory::PortLoadListCounts(int& total, int& pending) {
 #endif
 
 #ifdef TARGET_PC
-// Port: a read that ended cancelled or short leaves the buffer unfilled, and the
-// factory would parse it anyway: a zeroed compressed TXTR inflates to 0 bytes and
-// aborts the game (issue #176). Read it again instead; give up after a few tries.
 bool CResFactory::PortRetryFailedRead(SLoadingData& data) {
   if (data.x24_zip.get() != nullptr) {
-    return false; // already inflating, so its buffer was checked
+    return false;
   }
   const int transferred = data.x8_dvdReq->PortTransferred();
   const char* how = nullptr;
@@ -207,7 +266,7 @@ bool CResFactory::PortRetryFailedRead(SLoadingData& data) {
     how = "short";
   } else if (data.x30_compression == CResLoader::kCompressionType_Compressed && data.x2c_size >= 4 &&
              *reinterpret_cast< const uint* >(data.x14_buffer.get()) == 0) {
-    how = "with an empty compressed header"; // no compressed resource inflates to 0 bytes
+    how = "with an empty compressed header";
   }
   if (how == nullptr) {
     return false;
@@ -247,8 +306,6 @@ bool CResFactory::PumpResource(const LoadList::iterator& it, uint time) {
     SLoadingData data(*it);
     EraseFromLoadList(it);
 #ifdef TARGET_PC
-    // Port: a resource the factory cannot read aborts the game; name it, and
-    // where it was read from, so a crash report says which one.
     const SObjectTag tag = data.x0_tag;
     const int size = data.x2c_size;
     const int compression = data.x30_compression;

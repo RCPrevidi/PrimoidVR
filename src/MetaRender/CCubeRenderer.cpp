@@ -1,6 +1,8 @@
 #include "MetaRender/CCubeRenderer.hpp"
 #ifdef TARGET_PC
+#include "port_room_env.h"
 #include "port_surface_culling.h"
+#include "port_vr_helmet.h"
 #include "vr/vr_view.h"
 #include "vr/vr_visibility.h"
 #endif
@@ -17,7 +19,7 @@
 #include "Kyoto/Graphics/CGX.hpp"
 #include "Kyoto/Graphics/CGraphics.hpp"
 #include "Kyoto/Graphics/CGraphicsPalette.hpp"
-#include "Kyoto/Graphics/CLight.hpp" // IWYU pragma: keep
+#include "Kyoto/Graphics/CLight.hpp"
 #include "Kyoto/Graphics/CModel.hpp"
 #include "Kyoto/Graphics/CModelFlags.hpp"
 #include "Kyoto/Graphics/CTexture.hpp"
@@ -233,8 +235,6 @@ void Sort() {
                      : false;
         }
 #ifdef TARGET_PC
-        // Remastered's WSTP 1/2 fix the sort type (5 above the water, 1 below) instead of
-        // taking it from the bounds (BinEntriesWithSortPlane 0x1f3140): entirely above or below.
         if (it->PortWaterSort() == 1 || it->PortWaterSort() == 2) {
           partial = full = it->PortWaterSort() == 1;
         }
@@ -304,7 +304,6 @@ struct StashSlot {
 };
 static StashSlot* sStash = nullptr;
 
-// Before Sort: the buckets hold pointers into sData only once sorted.
 void Stash(StashSlot& slot) {
   slot.data.clear();
   slot.planeObjects.clear();
@@ -337,7 +336,7 @@ void Restore(const StashSlot& slot) {
   sMinMaxDistance = slot.minMaxDistance;
 }
 #endif
-} // namespace Buckets
+}
 
 #ifdef TARGET_PC
 static bool sPortDrawablesOnly = false;
@@ -510,8 +509,6 @@ void CCubeRenderer::GenerateSphereRampTex() {
   for (int y = 0; y < height; ++y) {
     int start = y * width;
     for (int x = 0; x < width; ++x) {
-      // I8 block is 8x4 (WxH)
-      // Convert swizzled coords to linear
       float fx = static_cast< float >(((y % 4) << 3) + (x & 7));
       float fy = static_cast< float >(((y / 4) << 2) + (x >> 3));
       fx = (fx / halfRes) - 1.f;
@@ -565,8 +562,6 @@ void CCubeRenderer::AddStaticGeometry(const rstl::vector< CMetroidModelInstance 
             it->GetColorSize(), it->GetTCSize(), it->GetPackedTCSize()));
       }
 #ifdef TARGET_PC
-      // Port: one geometry set per area list item, for the cached draws of its
-      // surfaces (CCubeSurface::PortCallDisplayList); RemoveStaticGeometry frees it.
       static uint sPortGeometrySets = 0;
       const uint set = ++sPortGeometrySets;
       for (int i = 0; i < models->size(); ++i) {
@@ -593,7 +588,6 @@ void CCubeRenderer::RemoveStaticGeometry(const rstl::vector< CMetroidModelInstan
   AUTO(search, FindStaticGeometry(geometry));
   if (search != x1c_areaListItems.end()) {
 #ifdef TARGET_PC
-    // Port: the set's cached geometry goes with it.
     if (!search->GetModelList()->empty()) {
       AuroraFreeGeometrySet(search->GetModelList()->front().get()->PortGeometrySet());
     }
@@ -625,7 +619,6 @@ bool CCubeRenderer::BeginScene() {
   CGraphics::SetDepthWriteMode(true, kE_LEqual, true);
   CGraphics::SetBlendMode(kBM_Blend, kBF_SrcAlpha, kBF_InvSrcAlpha, kLO_Clear);
 #if NONMATCHING
-  // TODO: double check this
   float aspect = static_cast< float >(width) / static_cast< float >(height);
 #else
   float aspect = 1.3333334f;
@@ -666,8 +659,6 @@ void CCubeRenderer::AddParticleGen(const CParticleGen& gen) {
   if (bounds) {
     CVector3f closestPoint = bounds->ClosestPointAlongVector(GetViewPlane().GetNormal());
 #ifdef TARGET_PC
-    // Remastered adds SBIS to the sort depth (SSceneRenderSortEntry +0x24, SortFarToNear
-    // 0x1f3000); the view normal is unit length, so the shift along it adds exactly that.
     closestPoint += GetViewPlane().GetNormal() * gen.PortSortBias();
 #endif
     Buckets::Insert(closestPoint, *bounds, kDT_Particle, static_cast< const void* >(&gen),
@@ -693,9 +684,6 @@ void CCubeRenderer::AddPlaneObject(const void* obj, const CAABox& aabb, const CP
   float closestDist = GetViewPlane().GetHeight(closestPoint);
   CVector3f furthestPoint = aabb.FurthestPointAlongVector(GetViewPlane().GetNormal());
   float furthestDist = GetViewPlane().GetHeight(furthestPoint);
-  // Water may be behind the simulation camera while directly in either eye.
-  // Its PreRender/patch tests already use the headset frustum. Never discard
-  // the whole plane here using the untracked sorting camera (merge guard).
   if (closestDist < 0.f && furthestDist < 0.f
 #ifdef TARGET_PC
       && !PortVr::VrImmersive()
@@ -760,7 +748,6 @@ void CCubeRenderer::SetupCGraphicsStates() {
 }
 
 #ifdef TARGET_PC
-// Port: reject bounded static surfaces before inserting them into draw buckets.
 void CCubeRenderer::AddWorldSurfaces(CCubeModel& model, const PortSurfaceCulling::Context& culling) {
 #else
 void CCubeRenderer::AddWorldSurfaces(CCubeModel& model) {
@@ -802,10 +789,9 @@ void CCubeRenderer::RenderBucketItems(const CAreaListItem* areaListItem) {
         }
 #ifdef TARGET_PC
         CParticleGen* gen = static_cast< CParticleGen* >(drawable->GetData());
-        // PortVr: a visor effect follows the head (vr/vr_view.h).
         if (gen->PortIsVisor()) {
           PortVr::VrBeginVisorDraw();
-          gen->Render();
+          PortVrHelmet::DrawVisorCut([gen] { gen->Render(); });
           PortVr::VrEndVisorDraw();
         } else {
           gen->Render();
@@ -847,7 +833,6 @@ void CCubeRenderer::RenderBucketItems(const CAreaListItem* areaListItem) {
 }
 
 #ifdef TARGET_PC
-// Port: culling also applies when opaque material grouping is disabled.
 void CCubeRenderer::HandleUnsortedModel(const CAreaListItem* areaListItem, CCubeModel& model,
                                        const PortSurfaceCulling::Context& culling) {
 #else
@@ -898,7 +883,6 @@ void CCubeRenderer::DrawUnsortedGeometry(int areaIdx, uint mask, uint targetMask
 
   SetupRendererStates(true);
 #ifdef TARGET_PC
-  // Port: keep area/shadow draws on their original visibility path.
   const PortSurfaceCulling::Context culling(x44_frustumPlanes, !GetInAreaDraw());
 #endif
 
@@ -920,10 +904,6 @@ void CCubeRenderer::DrawUnsortedGeometry(int areaIdx, uint mask, uint targetMask
     }
 
 #ifdef TARGET_PC
-    // Port: group an area's solid, depth-writing world surfaces by material,
-    // so Aurora can merge their draws (each draw costs the Quest's GPU a
-    // fixed latency); blended and reflective surfaces remain ordering
-    // barriers. On by default; MP_SORT_OPAQUE=0 turns it off.
     static const bool batchMaterials = [] {
       const char* value = std::getenv("MP_SORT_OPAQUE");
       return value == nullptr || value[0] != '0';
@@ -1135,7 +1115,7 @@ IRenderer* AllocateRenderer(IObjectStore& objStore, COsContext& osContext, CMemo
   IWeaponRenderer::SetRenderer(renderer);
   return renderer;
 }
-} // namespace Renderer
+}
 
 void CCubeRenderer::PrimColor(float r, float g, float b, float a) {
   x2e0_primColor.Set(r, g, b, a);
@@ -1498,17 +1478,6 @@ void CCubeRenderer::_DrawSpaceWarp(const CVector3f& point, float strength) {
 }
 
 #ifdef TARGET_PC
-// Port: _DrawSpaceWarp anchored in the world (IRenderer::DrawSpaceWarpWorld). PortVr:
-// CStateManager::DrawSpaceWarp sends the warp here while the headset shows the world per eye.
-// Retail projects the point through the game camera, copies the square of the screen around it
-// and draws the copy back warped as an orthographic quad, which the stereo replay lays at the same
-// spot of both eye images. Here the square is a quad around the point in the world, facing the
-// viewer and as large as retail's square looks from the game camera. The whole viewport is
-// copied (the replay takes that copy from each eye), and the quad samples it where each of its
-// pixels lies, through a screen-projecting texture matrix the replay derives again per eye
-// (CGraphics::LoadScreenProjectionTexMtx, AuroraSetStereoScreenTexMtx), so each eye warps what it
-// sees around the point. The warp's offsets are counted in texels of the copy, which keeps the
-// logical size of the viewport, so they move the image as far on the screen as retail's do.
 void CCubeRenderer::DrawSpaceWarpWorld(const CVector3f& point, const CVector3f& viewer,
                                        float strength) {
   const CGraphics::CProjectionState& proj = CGraphics::GetProjectionState();
@@ -1527,18 +1496,13 @@ void CCubeRenderer::DrawSpaceWarpWorld(const CVector3f& point, const CVector3f& 
   }
   const CVector3f forward = toPoint * (1.f / distance);
 
-  // Retail's square reaches 0x60 viewport pixels each way from the point: as tangents of the game
-  // camera's view, the same angular size whatever the distance.
   const float nearZ = proj.GetNear();
   const float tanX = (static_cast< float >(0x60) / (0.5f * static_cast< float >(vpWidth))) *
                      ((proj.GetRight() - proj.GetLeft()) / (2.f * nearZ));
   const float tanY = (static_cast< float >(0x60) / (0.5f * static_cast< float >(vpHeight))) *
                      ((proj.GetTop() - proj.GetBottom()) / (2.f * nearZ));
-  // Kept beyond the near plane. The warp ignores depth, so pushing it back along the view keeps
-  // its look and hides nothing.
   const float depth = rstl::max_val(distance, 2.f * nearZ);
   const CVector3f center = viewer + forward * depth;
-  // Facing the viewer and upright (the camera's up), unless the point is straight above or below.
   const CTransform4f& cameraXf = CGraphics::GetViewMatrix();
   CVector3f right = CVector3f::Cross(forward, cameraXf.GetUp());
   if (right.CanBeNormalized()) {
@@ -1571,8 +1535,6 @@ void CCubeRenderer::DrawSpaceWarpWorld(const CVector3f& point, const CVector3f& 
   x150_reflectionTex.Load(GX_TEXMAP1, CTexture::kCM_Clamp);
   CGX::SetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_TEXC);
   CGX::SetTevColorOp(GX_TEVSTAGE0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, true, GX_TEVPREV);
-  // The copy's coordinates from the position (the matrix below); the warp texture's from the
-  // vertex, across the quad.
   CGX::SetTexCoordGen(GX_TEXCOORD0, GX_TG_MTX3x4, GX_TG_POS, GX_TEXMTX0, false, GX_PTIDENTITY);
   CGX::SetTexCoordGen(GX_TEXCOORD1, GX_TG_MTX3x4, GX_TG_TEX0, GX_IDENTITY, false, GX_PTIDENTITY);
   CGX::SetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, CGraphics::kSpareBufferTexMapID, GX_COLOR_NULL);
@@ -1599,7 +1561,6 @@ void CCubeRenderer::DrawSpaceWarpWorld(const CVector3f& point, const CVector3f& 
   };
   CGX::SetVtxDescv(vtxDescrs);
 
-  // World positions through the game camera, as any world draw.
   CGraphics::SetModelMatrix(CTransform4f::Identity());
   CGraphics::LoadScreenProjectionTexMtx(GX_TEXMTX0);
   AuroraSetStereoScreenTexMtx(GX_TEXMTX0, GX_PNMTX0);
@@ -1607,7 +1568,6 @@ void CCubeRenderer::DrawSpaceWarpWorld(const CVector3f& point, const CVector3f& 
   CGX::SetZMode(false, GX_ALWAYS, false);
   GXSetCullMode(GX_CULL_NONE);
 
-  // The corners in retail's order: top left, bottom left, bottom right, top right.
   const CVector3f topLeft = center - halfRight + halfUp;
   const CVector3f bottomLeft = center - halfRight - halfUp;
   const CVector3f bottomRight = center + halfRight - halfUp;
@@ -1761,9 +1721,6 @@ static void draw_box_or_model(const CAABox& aabb, const CModel* model, const CTr
 
     CTransform4f clipView(viewXf);
 #ifdef TARGET_PC
-    // Stereo merge guard: this CPU-generated cap must follow tracked head yaw,
-    // pitch and roomscale position. Eye replay cannot recover fog geometry
-    // already clipped away behind the simulation camera's near plane.
     if (PortVr::VrImmersive()) {
       clipView = PortVr::VrHeadFacingTransform(viewXf);
       CVector3f headOrigin, headDirection;
@@ -1823,11 +1780,6 @@ static void draw_box_or_model(const CAABox& aabb, const CModel* model, const CTr
 }
 
 namespace {
-// The thermal blend samples a random main-memory address on GameCube to produce
-// noise. The port's renderer dereferences the texture source, so hand it a real
-// scratch buffer of noise instead of a fake address. The seed picks one of a few fixed frames:
-// new noise every frame is a new texture every frame, which the renderer keeps alive for
-// seconds (gigabytes of GPU memory within ten seconds, issue #95).
 void* ThermalNoiseTextureData(uint seed, int width, int height) {
   const int kFrames = 8;
   const size_t bytes =
@@ -1847,7 +1799,18 @@ void* ThermalNoiseTextureData(uint seed, int width, int height) {
   }
   return sNoise[seed % kFrames].data();
 }
-} // namespace
+
+#ifdef TARGET_PC
+void* ThermalFlatTextureData(int width, int height) {
+  const size_t bytes = static_cast< size_t >(((width + 7) & ~7) * ((height + 3) & ~3));
+  static std::vector< uchar > sFlat;
+  if (sFlat.size() != bytes) {
+    sFlat.assign(bytes, 0x88);
+  }
+  return sFlat.data();
+}
+#endif
+}
 
 void CCubeRenderer::DoThermalBlendCold() {
   const float coldScale = 0.003921569f * static_cast< float >(x2f8_thermalColdScale);
@@ -1871,7 +1834,12 @@ void CCubeRenderer::DoThermalBlendCold() {
   CGraphics::LoadDolphinSpareTexture(width, height, GX_TF_I4, 0, CGraphics::kSpareBufferTexMapID);
 
   const uint rand = x2a8_thermalRand.Next();
+#ifdef TARGET_PC
+  const bool portClean = PortRoomEnv::VrThermalClean();
+  void* randTexData = portClean ? ThermalFlatTextureData(width, height) : ThermalNoiseTextureData(rand, width, height);
+#else
   void* randTexData = ThermalNoiseTextureData(rand, width, height);
+#endif
   CGraphics::LoadDolphinSpareTexture(width, height, GX_TF_IA4, randTexData, GX_TEXMAP0);
   CGraphics::LoadDolphinSpareTexture(width, height, GX_TF_IA4, randTexData, GX_TEXMAP1);
 
@@ -1883,6 +1851,11 @@ void CCubeRenderer::DoThermalBlendCold() {
       {0.f, 0.f, 0.f},
   };
   indMtx[0][0] = static_cast< float >(0.1 * (1.f - coldScale));
+#ifdef TARGET_PC
+  if (portClean) {
+    indMtx[0][0] = 0.f;
+  }
+#endif
   indMtx[1][1] = indMtx[0][0];
   GXSetIndTexMtx(GX_ITM_0, indMtx, -2);
 
@@ -2090,11 +2063,6 @@ void CCubeRenderer::ReallyRenderFogVolume(const CColor& color, const CAABox& aab
   int maxChunkW = 0x140;
   int maxChunkH = 0xe0;
 #ifdef TARGET_PC
-  // The GC tiles the fog into 320x224 chunks only because two chunk copies
-  // fit in the spare buffer. On PC each copy breaks the render pass (a full
-  // framebuffer store and reload, plus an MSAA resolve), so tiling made acid,
-  // lava and water fog cost ~8 pass breaks per volume per frame (issue #111).
-  // One chunk covering the viewport gives the same result with two copies.
   maxChunkW = vpWidth;
   maxChunkH = vpHeight;
 #endif
@@ -2184,9 +2152,6 @@ void CCubeRenderer::ReallyRenderFogVolume(const CColor& color, const CAABox& aab
 
   int drawRight = vpWidth;
   int drawBottom = vpHeight;
-  // A rectangle projected with the body camera can clip fog that an eye sees,
-  // especially while looking away from that camera. Each eye copies its own
-  // full depth buffer in VR; keep the composite over that same full view.
   if (!allOutside
 #ifdef TARGET_PC
       && !PortVr::VrImmersive()
@@ -2264,8 +2229,6 @@ void CCubeRenderer::ReallyRenderFogVolume(const CColor& color, const CAABox& aab
         uv0MaxX = static_cast< float >(chunkW - 1) / static_cast< float >(chunkW);
         uv0MaxY = static_cast< float >(chunkH - 1) / static_cast< float >(chunkH);
 
-        // A depth copy (li r5, 0x13 in the DOL): the ramp is indexed by the copy's upper
-        // 16 bits of Z, read back as IA8.
         GXSetTexCopyDst(static_cast< u16 >(chunkW), static_cast< u16 >(chunkH), GX_TF_Z16,
                         GX_FALSE);
 
@@ -2449,7 +2412,7 @@ struct fog_sorter {
     return dotA < dotB;
   }
 };
-} // namespace
+}
 
 void CCubeRenderer::PostRenderFogs() {
   for (AUTO(warpIt, x2c4_spaceWarps.begin()); warpIt != x2c4_spaceWarps.end(); ++warpIt) {
@@ -2469,9 +2432,128 @@ void CCubeRenderer::PostRenderFogs() {
   x2ac_fogVolumes.clear();
 }
 
+#ifdef TARGET_PC
+static CCubeRenderer::SPortVrBodyThermal sPortVrBodyThermal;
+
+void CCubeRenderer::PortSetVrBodyThermal(const SPortVrBodyThermal* look) {
+  sPortVrBodyThermal = look != nullptr ? *look : SPortVrBodyThermal();
+}
+
+static GXColor PortThermalGrey(const float v, const float a) {
+  const auto b = [](const float x) { return static_cast< u8 >(CMath::Clamp(0.f, x, 1.f) * 255.f + 0.5f); };
+  const u8 g = b(v);
+  return GXColor{g, g, g, b(a)};
+}
+
+static void PortVrBodyGlowSet(const bool has, void* ctx) {
+  CGX::SetTevKColor(GX_KCOLOR2, has ? *static_cast< const GXColor* >(ctx) : GXColor{0, 0, 0, 0});
+}
+
+void CCubeRenderer::PortDoVrBodyThermalDraw(const CCubeModel& model, const float* pos, const float* nrm,
+                                            const CModelFlags& flags) {
+  const SPortVrBodyThermal& t = sPortVrBodyThermal;
+  CGX::SetTexCoordGen(GX_TEXCOORD0, GX_TG_MTX3x4, GX_TG_NRM, GX_TEXMTX0, true, GX_PTTEXMTX0);
+  CGX::SetTexCoordGen(GX_TEXCOORD1, GX_TG_MTX2x4, GX_TG_POS, GX_TEXMTX1, false, GX_PTIDENTITY);
+  CGX::SetTexCoordGen(GX_TEXCOORD2, GX_TG_MTX2x4, GX_TG_TEX0, GX_IDENTITY, false, GX_PTIDENTITY);
+  CTransform4f texXf =
+      CGraphics::mViewMatrix.GetQuickInverse().MultiplyIgnoreTranslation(CGraphics::mModelMatrix);
+  texXf.SetTranslation(CVector3f::Zero());
+  GXLoadTexMtxImm(const_cast< MtxPtr >(texXf.GetCStyleMatrix()), GX_TEXMTX0, GX_MTX3x4);
+  static const float postMtx[3][4] = {
+      {0.5f, 0.f, 0.f, 0.5f},
+      {0.f, 0.f, 0.5f, 0.5f},
+      {0.f, 0.f, 0.f, 1.f},
+  };
+  GXLoadTexMtxImm(const_cast< MtxPtr >(postMtx), GX_PTTEXMTX0, GX_MTX3x4);
+  float rows[2][4];
+  std::memcpy(rows, t.gradRows, sizeof(rows));
+  GXLoadTexMtxImm(rows, GX_TEXMTX1, GX_MTX2x4);
+  x220_sphereRamp.Load(GX_TEXMAP0, CTexture::kCM_Clamp);
+  CGX::SetNumChans(0);
+  CGX::SetNumIndStages(0);
+  CGX::SetAlphaCompare(GX_ALWAYS, 0, GX_AOP_OR, GX_ALWAYS, 0);
+  CGX::SetBlendMode(GX_BM_BLEND, GX_BL_ONE, t.ice ? GX_BL_ZERO : GX_BL_ONE, GX_LO_CLEAR);
+  CGX::SetZMode((flags.GetOtherFlags() & CModelFlags::kF_DepthCompare) == CModelFlags::kF_DepthCompare, GX_LEQUAL,
+                (flags.GetOtherFlags() & CModelFlags::kF_DepthUpdate) == CModelFlags::kF_DepthUpdate);
+  for (int i = 0; i < 4; ++i) {
+    const GXTevStageID stage = static_cast< GXTevStageID >(GX_TEVSTAGE0 + i);
+    CGX::SetTevDirect(stage);
+    CGX::SetStandardTevColorAlphaOp(stage);
+    CGX::SetTevKColorSel(stage, GX_TEV_KCSEL_K0);
+    CGX::SetTevKAlphaSel(stage, GX_TEV_KASEL_K0_A);
+  }
+
+  if (t.ice) {
+    CGX::SetTevKColor(GX_KCOLOR0, PortThermalGrey(t.iceSuit, 1.f));
+    CGX::SetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_ZERO, GX_CC_ZERO, GX_CC_KONST);
+    CGX::SetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_KONST);
+    CGX::SetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR_NULL);
+  } else {
+    CGX::SetTevKColor(GX_KCOLOR0, PortThermalGrey(t.suitAdd, 0.2509804f));
+    GXSetTevColor(GX_TEVREG0, PortThermalGrey(t.suitMul, 1.f));
+    CGX::SetTevColorIn(GX_TEVSTAGE0, GX_CC_ZERO, GX_CC_C0, GX_CC_TEXC, GX_CC_KONST);
+    CGX::SetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_TEXA, GX_CA_A0, GX_CA_KONST);
+    CGX::SetTevOrder(GX_TEVSTAGE0, GX_TEXCOORD0, GX_TEXMAP0, GX_COLOR_NULL);
+  }
+  CGX::SetNumTexGens(1);
+  CGX::SetNumTevStages(1);
+  model.PortDrawFlatSplit(pos, nrm, t.cannonMask, false, GX_TEXMAP1, nullptr, nullptr, nullptr);
+
+  if (t.cannonMask != 0) {
+    GXColor glowColour = PortThermalGrey(t.glow, 0.f);
+    CGX::SetTevKColor(GX_KCOLOR1, PortThermalGrey(t.grad, 0.f));
+    CGX::SetTevKColor(GX_KCOLOR2, glowColour);
+    const GXTevStageID g0 = t.ice ? GX_TEVSTAGE0 : GX_TEVSTAGE1;
+    const GXTevStageID g1 = t.ice ? GX_TEVSTAGE1 : GX_TEVSTAGE2;
+    const GXTevStageID g2 = t.ice ? GX_TEVSTAGE2 : GX_TEVSTAGE3;
+    if (t.ice) {
+      CGX::SetTevKColor(GX_KCOLOR0, PortThermalGrey(t.iceCannon, 1.f));
+      CGX::SetTevAlphaIn(GX_TEVSTAGE0, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_KONST);
+    }
+    CGX::SetTevColorIn(g0, GX_CC_ZERO, GX_CC_TEXC, GX_CC_TEXC, GX_CC_ZERO);
+    CGX::SetTevColorOp(g0, GX_TEV_ADD, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVREG1);
+    if (!t.ice) {
+      CGX::SetTevAlphaIn(g0, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_APREV);
+    }
+    CGX::SetTevOrder(g0, GX_TEXCOORD1, GX_TEXMAP0, GX_COLOR_NULL);
+    CGX::SetTevKColorSel(g1, GX_TEV_KCSEL_K1);
+    CGX::SetTevColorIn(g1, GX_CC_ZERO, GX_CC_KONST, GX_CC_C1, t.ice ? GX_CC_ZERO : GX_CC_CPREV);
+    CGX::SetTevAlphaIn(g1, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_APREV);
+    CGX::SetTevOrder(g1, GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR_NULL);
+    CGX::SetTevKColorSel(g2, GX_TEV_KCSEL_K2);
+    CGX::SetTevColorIn(g2, GX_CC_ZERO, GX_CC_KONST, GX_CC_TEXC, GX_CC_CPREV);
+    CGX::SetTevAlphaIn(g2, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_APREV);
+    CGX::SetTevOrder(g2, GX_TEXCOORD2, GX_TEXMAP1, GX_COLOR_NULL);
+    if (t.ice) {
+      CGX::SetTevKColorSel(GX_TEVSTAGE3, GX_TEV_KCSEL_K0);
+      CGX::SetTevColorIn(GX_TEVSTAGE3, GX_CC_CPREV, GX_CC_ZERO, GX_CC_ZERO, GX_CC_KONST);
+      CGX::SetTevColorOp(GX_TEVSTAGE3, GX_TEV_SUB, GX_TB_ZERO, GX_CS_SCALE_1, GX_TRUE, GX_TEVPREV);
+      CGX::SetTevAlphaIn(GX_TEVSTAGE3, GX_CA_ZERO, GX_CA_ZERO, GX_CA_ZERO, GX_CA_APREV);
+      CGX::SetTevOrder(GX_TEVSTAGE3, GX_TEXCOORD_NULL, GX_TEXMAP_NULL, GX_COLOR_NULL);
+    }
+    CGX::SetNumTexGens(3);
+    CGX::SetNumTevStages(4);
+    model.PortDrawFlatSplit(pos, nrm, t.cannonMask, true, GX_TEXMAP1, &x220_sphereRamp, PortVrBodyGlowSet,
+                            &glowColour);
+  }
+  for (int i = 0; i < 4; ++i) {
+    const GXTevStageID stage = static_cast< GXTevStageID >(GX_TEVSTAGE0 + i);
+    CGX::SetStandardTevColorAlphaOp(stage);
+    CGX::SetTevKColorSel(stage, GX_TEV_KCSEL_K0);
+  }
+  CCubeMaterial::ResetCachedMaterials();
+}
+#endif
+
 void CCubeRenderer::DoThermalModelDraw(const CCubeModel& model, const CColor& mulCol,
                                        const CColor& addCol, const float* pos, const float* nrm,
                                        const CModelFlags& flags) {
+#ifdef TARGET_PC
+  if (sPortVrBodyThermal.model != nullptr && sPortVrBodyThermal.model == &model) {
+    PortDoVrBodyThermalDraw(model, pos, nrm, flags);
+    return;
+  }
+#endif
   CGX::SetTexCoordGen(GX_TEXCOORD0, GX_TG_MTX3x4, GX_TG_NRM, GX_TEXMTX0, true, GX_PTTEXMTX0);
   CGX::SetNumTexGens(1);
   CGX::SetNumChans(0);
@@ -2509,8 +2591,6 @@ void CCubeRenderer::DoThermalModelDraw(const CCubeModel& model, const CColor& mu
 
   const ushort drawFlags = flags.GetOtherFlags();
 #ifdef TARGET_PC
-  // A hot model's converted surfaces take Remastered's thermal override in the HDR scene
-  // (CCubeModel::PortDrawThermalOverride); the rest keep this ramp.
   const ESurfaceSelection which =
       (drawFlags & CModelFlags::kF_ThermalUnsortedOnly) != 0 ? kSS_Unsorted : kSS_All;
   const bool portOverride = CCubeModel::PortThermalOverrideActive() && model.TryLockTextures();
@@ -3054,11 +3134,6 @@ void CCubeRenderer::DoPhazonSuitIndirectAlphaBlur(float blurRadius, float blurRa
   }
 
 #ifdef TARGET_PC
-  // Port: the GC EFB saturates each ONE/ONE blend at 1, so the eight 0.3 taps leave the body's
-  // inside at 1 and the subtract below clears it to the halo. The HDR scene's float target keeps
-  // the sum (up to 2.4), and the whole body stays in the mask. All the taps add, so one clamp of
-  // the sum equals the per-blend saturation: an A8 copy (unorm) drawn back over the alpha. In the
-  // 8-bit display EFB the round trip changes nothing.
   CopyTex(4, false, GetRenderToTexBuffer(12), GX_TF_A8, false);
   GXSetColorUpdate(GX_FALSE);
   CGraphics::LoadDolphinSpareTexture(width >> 2, height >> 2, GX_TF_I8, GetRenderToTexBuffer(12),

@@ -54,7 +54,6 @@
 namespace aurora::gfx {
 using namespace detail;
 
-// stereo_uniform.hpp mirrors the GX uniform's fixed counts so the tests need no GX headers.
 static_assert(kStereoPositionMatrices == gx::MaxPnMtx);
 static_assert(kStereoTextureMatrices == gx::MaxTexMtx);
 static_assert(kStereoLights == GX::MaxLights);
@@ -68,14 +67,10 @@ struct FrameRecorder {
   size_t frameSlot = 0;
   uint32_t currentRenderPass = UINT32_MAX;
   uint32_t drawCallCount = 0;
-  // Draws recorded under each stereo route this frame (AURORA_STEREO_ROUTE_*), for the
-  // diagnostics line (log_stereo_frame_stats).
   std::array<uint32_t, 13> routeDrawCounts{};
   uint32_t mergedDrawCallCount = 0;
   uint32_t renderPassCount = 0;
   bool inOffscreen = false;
-  // EFB passes draw into the linear HDR scene (webgpu::g_sceneHdr) instead of g_frameBuffer; reset
-  // every frame. hdrSceneCleared: this frame's HDR scene was cleared, so a later enable loads it.
   bool hdrScene = false;
   bool hdrSceneCleared = false;
   std::optional<RenderPass> suspendedEfbPass;
@@ -87,13 +82,12 @@ struct FrameRecorder {
   ClipRect cachedScissor;
   bool suppressRenderWorker = false;
   uint8_t stereoRoute = AURORA_STEREO_ROUTE_WORLD;
+  uint8_t stereoEyeMask = 3;
   bool finalPassMonoUnneeded = false;
   stereo_replay::HeadLockedPlane headLockedPlane;
   StereoPlacement3D placement3D;
   StereoScreenTexMtx stereoScreenTexMtx;
-  uint8_t multiviewMode = 0; // gx::MultiviewMode of the last stage_stereo_uniforms
-  // DepthAfter::IfUnread's sealed pass and task, whose ops aren't handed to the render worker yet,
-  // and whether a draw in the pass after them may have tested against their depth.
+  uint8_t multiviewMode = 0;
   struct HeldDepth {
     uint32_t passOp;
     uint32_t taskOp;
@@ -102,9 +96,14 @@ struct FrameRecorder {
     bool read = false;
   };
   std::optional<HeldDepth> heldDepth;
-  // The nearest GX depth (0 near, 1 far) the EFB may hold: the least viewport near plane of this
-  // frame's depth-writing EFB draws, and its depth clears.
   float efbDepthNear = 0.f;
+  bool deferSceneEyeMips = false;
+  struct PendingEyeMips {
+    std::array<TextureHandle, AURORA_STEREO_EYE_COUNT> targets;
+    Range uniformRange;
+    tex_copy_conv::CopyDomain domain = tex_copy_conv::CopyDomain::Display;
+  };
+  PendingEyeMips pendingEyeMips;
 #ifdef AURORA_GFX_DEBUG_GROUPS
   std::vector<std::string> debugGroupStack;
 #endif
@@ -120,15 +119,11 @@ struct FrameRecorder {
 };
 
 FrameRecorder g_recorder;
-// MP_FRAME_STATS keeps the frame statistics on whatever the VR settings say,
-// for scripted runs without a headset.
 bool frame_stats_forced() noexcept { return std::getenv("MP_FRAME_STATS") != nullptr; }
 std::atomic_bool g_stereoDiagnostics{frame_stats_forced()};
-// What composing the eye uniform copies costs on the FIFO thread, between two
-// stereo statistics lines (log_stereo_frame_stats), while diagnostics are on.
 std::atomic<uint64_t> g_eyeUniformNs{0};
 std::atomic<uint32_t> g_eyeUniformDraws{0};
-} // namespace
+}
 
 namespace perf {
 std::atomic<uint64_t> g_fifoNs{0};
@@ -169,12 +164,11 @@ std::atomic<uint64_t> g_geometryResidentBytes{0};
 std::atomic<uint64_t> g_drainWaitNs{0};
 std::atomic<uint32_t> g_drainCalls{0};
 bool enabled() noexcept { return g_stereoDiagnostics.load(std::memory_order_relaxed); }
-} // namespace perf
+}
 
 namespace {
 
 void log_stereo_frame_stats(const FramePacket& frame) {
-  // Every 600th frame, immersive or not (a desktop run measures the same FIFO)
   static uint32_t sFrames = 0;
   if ((sFrames++ % 600) != 0) {
     return;
@@ -224,8 +218,6 @@ void log_stereo_frame_stats(const FramePacket& frame) {
            fifoKb, drainWaitMs, drainCalls, encodeMs, submitMs, uploads.lastVertSize / 1024,
            uploads.lastIndexSize / 1024, uploads.lastUniformSize / 1024, uploads.lastStorageSize / 1024,
            uploads.lastTextureUploadSize / 1024);
-  // The FIFO processor's buckets, in ticks calibrated over the window since the
-  // last line (the first line, with no window yet, shows zeros).
   static uint64_t sLastTick = perf::tick();
   static auto sLastSteady = std::chrono::steady_clock::now();
   const uint64_t nowTick = perf::tick();
@@ -302,7 +294,6 @@ std::string pass_label(std::string_view kind) {
   return std::string{kind};
 }
 
-// The active EFB colour target: the HDR scene while it is on, else the display EFB.
 const webgpu::TextureWithSampler& efb_color() noexcept {
   return g_recorder.hdrScene ? webgpu::g_sceneHdr : webgpu::g_frameBuffer;
 }
@@ -329,8 +320,6 @@ void set_efb_targets(RenderPass& pass) {
   }
   pass.depthStencilView = webgpu::g_depthBuffer.view;
   pass.depthStencilFormat = layout.depthStencilFormat;
-  // EFB copies read the active target; an RGBA16F one is converted per copy (resolve_pass_into's
-  // ResolveHdr, tex_copy_conv::CopyDomain).
   pass.copySourceTexture = webgpu::g_graphicsConfig.msaaSamples > 1 ? resolved.texture : color.texture;
   pass.copySourceView = webgpu::g_graphicsConfig.msaaSamples > 1 ? resolved.view : color.view;
   pass.copySourceDepthView = webgpu::g_depthBuffer.view;
@@ -367,14 +356,10 @@ struct OffscreenCacheEntry {
 };
 absl::flat_hash_map<OffscreenCacheKey, OffscreenCacheEntry> g_offscreenCache;
 
-// Pooled destinations for the public resolve_pass API. Entries are recycled
-// per frame slot: a slot is only re-acquired after the render worker has
-// submitted its previous frame, and queue serialization orders the new frame's
-// copies after the old frame's reads.
 struct PassSnapshotEntry {
-  webgpu::TextureWithSampler color; // the pass's colour attachment format (RGBA16F in an HDR scene pass)
-  uint32_t colorSourceSamples = 0;  // the pass's MSAA count when color was made (the copy reads it resolved)
-  webgpu::TextureWithSampler depth; // R32Float raw depth
+  webgpu::TextureWithSampler color;
+  uint32_t colorSourceSamples = 0;
+  webgpu::TextureWithSampler depth;
 };
 struct PassSnapshotPool {
   std::vector<PassSnapshotEntry> entries;
@@ -382,8 +367,6 @@ struct PassSnapshotPool {
 };
 std::array<PassSnapshotPool, FrameSlotCount> g_passSnapshotPools;
 
-// format and sourceSamples: the snapshotted pass's colour attachment, which the raw copy reads
-// (resolved), so the snapshot has its format.
 PassSnapshotEntry& acquire_pass_snapshot(uint32_t width, uint32_t height, wgpu::TextureFormat format,
                                          uint32_t sourceSamples, bool wantColor, bool wantDepth) {
   auto& pool = g_passSnapshotPools[g_recorder.frameSlot];
@@ -493,7 +476,6 @@ void seal_pass(FramePacket& frame, uint32_t passIndex) {
   pass.sealed = true;
 }
 
-// The frame's buffers wrap mapped staging memory of a fixed size; growing one past it aborts.
 static bool fits(const ByteBuffer& target, size_t length, size_t alignment) {
   const size_t begin = alignment != 0 ? AURORA_ALIGN(target.size(), alignment) : target.size();
   if (target.can_append(begin - target.size() + length))
@@ -524,18 +506,11 @@ Range map(ByteBuffer& target, size_t length, size_t alignment) {
   return {static_cast<uint32_t>(begin), static_cast<uint32_t>(length)};
 }
 
-// The device buffer's per-frame part grows, once and with a wait for the render worker, when
-// this frame needs more of it than it has.
 static void reserve_device_bytes(StagingKind kind, uint64_t end) {
   if (end > frame_buffer_sizes().device(kind))
     UNLIKELY { grow_frame_buffer(kind, end, current_frame_packet().encoder); }
 }
 
-// Space for length bytes at the next alignment in a frame buffer: in its staging buffer while
-// that has room, else (the first time is logged) in the spill, as far as the device buffer
-// can hold (its limit). The offset is where the data lands in the device buffer, after its
-// resident region. `window` is extra room the device buffer must have after it (a uniform's
-// bound window), not written. Null, and no space taken, when the frame outgrows the limit.
 static uint8_t* reserve_frame_bytes(ByteBuffer& target, SpillBuffer& spill, StagingKind kind, size_t length,
                                     size_t alignment, size_t window, const char* what, uint32_t& offset) {
   const auto& sizes = frame_buffer_sizes();
@@ -580,8 +555,6 @@ static uint8_t* reserve_frame_bytes(ByteBuffer& target, SpillBuffer& spill, Stag
 static Range push(ByteBuffer& target, SpillBuffer& spill, StagingKind kind, const uint8_t* data, size_t length,
                   size_t alignment, size_t window, const char* what) {
   uint32_t offset = 0;
-  // An unaligned push is meant to continue the previous one (merged draws), so one that crosses the
-  // end of the staging buffer is split across it and the spill instead of moving to the spill.
   const size_t cap = target.capacity();
   const size_t used = target.size() + spill.length;
   if (alignment == 0 && window == 0 && spill.length == 0 && used < cap && used + length > cap &&
@@ -610,7 +583,6 @@ static Range push(ByteBuffer& target, SpillBuffer& spill, StagingKind kind, cons
   return {offset, static_cast<uint32_t>(length)};
 }
 
-// For our public API, warn instead of fatal-ing when called outside an active recording frame.
 bool check_recording(const char* name) {
   if (!g_recorder.active())
     UNLIKELY {
@@ -641,8 +613,6 @@ void push_command(CommandType type, const Command::Data& data) {
   });
 }
 
-// Inline payload helpers: draw_payload.hpp (shared with the stereo eye encoder).
-
 void push_draw_command(DrawCommand data) {
   ++g_recorder.routeDrawCounts[std::min<size_t>(g_recorder.stereoRoute, g_recorder.routeDrawCounts.size() - 1)];
   push_command(CommandType::Draw, Command::Data{.draw = data});
@@ -651,16 +621,12 @@ void push_draw_command(DrawCommand data) {
 
 float gx_depth(float depth) { return gx::UseReversedZ ? 1.f - depth : depth; }
 
-// Every EFB draw says whether it may test against depth (reads) and write it (writes), for
-// DepthAfter::IfUnread. Its fragments' depths lie within the viewport's depth range.
 void note_draw_depth(bool reads, bool writes) {
   if (g_recorder.inOffscreen) {
     return;
   }
   const auto& vp = g_recorder.cachedViewport;
   if (g_recorder.heldDepth) {
-    // A test that only meets depths nearer than the EFB's nearest passes or fails the same against
-    // a cleared depth buffer, whatever the compare function.
     if (reads && std::max(vp.znear, vp.zfar) >= g_recorder.efbDepthNear) {
       g_recorder.heldDepth->read = true;
     }
@@ -740,7 +706,6 @@ void resume_efb_pass_loading(const RenderPass& prevPass) {
       .clearDepth = false,
       .hasDepth = prevPass.hasDepth,
       .hasStencil = prevPass.hasStencil,
-      // Still the EFB: the stereo replay carries on into the eyes after a copy.
       .efb = prevPass.efb,
   };
   for (uint32_t i = 0; i < newPass.colorAttachmentCount; ++i) {
@@ -760,7 +725,6 @@ void suspend_efb() {
   AURORA_ASSERT(!g_recorder.inOffscreen, "suspend_efb called while offscreen rendering is active");
   AURORA_ASSERT(!g_recorder.suspendedEfbPass, "suspend_efb called with an EFB pass already suspended");
   if (g_recorder.heldDepth) {
-    // The held pass's continuation may be moved out of the list below.
     release_held_depth(true);
   }
 
@@ -852,7 +816,6 @@ void log_pass(const FramePacket& frame, const RenderPass& p);
 
 void enqueue_op(FramePacket& frame, uint32_t opIndex) {
   if (g_recorder.heldDepth) {
-    // Whatever comes next may load the depth, so the held ops go first, keeping it.
     release_held_depth(true);
   }
   if (opIndex >= frame.ops.size()) {
@@ -874,8 +837,6 @@ void enqueue_op(FramePacket& frame, uint32_t opIndex) {
   });
 }
 
-// Gives an EFB pass of an immersive frame its eye passes: encoding.cpp
-// re-encodes the pass into each eye target right after the mono pass.
 void stereo_seal_pass(FramePacket& frame, uint32_t passIndex) {
   if (passIndex >= frame.renderPasses.size()) {
     return;
@@ -890,8 +851,6 @@ void stereo_seal_pass(FramePacket& frame, uint32_t passIndex) {
     if (!target.valid()) {
       return;
     }
-    // A foveated frame's eye pass renders through the foveated view of the
-    // same image (stereo_foveation.hpp); the copies keep the eye's own view.
     const bool foveatedEye = !state.multiview && state.foveated && state.foveatedEyeColorViews[eye];
     pass.stereo.eyes[eye] = StereoEyePass{
         .colorView = foveatedEye ? state.foveatedEyeColorViews[eye] : target.color.view,
@@ -902,7 +861,6 @@ void stereo_seal_pass(FramePacket& frame, uint32_t passIndex) {
     };
   }
   if (state.multiview) {
-    // Both eyes in one pass over the targets' two layers (stereo_multiview.hpp).
     const auto& multiview = stereo_multiview_target();
     if (!multiview.colorView || !multiview.depthView) {
       return;
@@ -919,9 +877,6 @@ void stereo_seal_pass(FramePacket& frame, uint32_t passIndex) {
   state.replayed = true;
 }
 
-// Lets the GPU skip writing out attachments that nothing reads again, which saves a tile-based
-// (mobile) GPU a full-resolution store. colorDead and depthDead say no later pass loads the
-// contents (the next one clears them, or none follows). Call before the pass is enqueued.
 bool pass_copies_depth(const RenderPass& pass) {
   return pass.snapshotDepthDst || (pass.resolveTarget && gx::is_depth_format(pass.resolveFormat)) ||
          (pass.captureDepthSnapshot && depth_peek::enabled());
@@ -929,7 +884,6 @@ bool pass_copies_depth(const RenderPass& pass) {
 
 void discard_dead_stores(RenderPass& pass, bool colorDead, bool depthDead) {
   auto& color = pass.colorAttachments[SceneColorAttachmentIndex];
-  // Without a resolve target the attachment itself is what copies and presentation read.
   if (colorDead && pass.colorAttachmentCount > 0 && color.resolveView) {
     color.storeOp = wgpu::StoreOp::Discard;
   }
@@ -939,7 +893,6 @@ void discard_dead_stores(RenderPass& pass, bool colorDead, bool depthDead) {
 }
 
 void log_pass(const FramePacket& frame, const RenderPass& p) {
-  // MP_PASS_LOG=N logs every pass of one frame in N, to find what breaks the frame up.
   static const int every = [] {
     const char* env = std::getenv("MP_PASS_LOG");
     return env != nullptr ? std::atoi(env) : 0;
@@ -961,7 +914,6 @@ void log_pass(const FramePacket& frame, const RenderPass& p) {
            static_cast<bool>(p.snapshotColorDst), static_cast<bool>(p.snapshotDepthDst), p.discardable);
 }
 
-// Without dispatch the op is only recorded; enqueue_op hands it to the render worker later.
 uint32_t enqueue_pass(FramePacket& frame, uint32_t passIndex, bool dispatch) {
   stereo_seal_pass(frame, passIndex);
   if (!frame.renderPasses[passIndex].discardable) {
@@ -976,7 +928,6 @@ uint32_t enqueue_pass(FramePacket& frame, uint32_t passIndex, bool dispatch) {
   return opIndex;
 }
 
-// keep: the pass after the held ones loads their depth; else it clears it and their store is dropped.
 void release_held_depth(bool keep) {
   const auto held = *g_recorder.heldDepth;
   g_recorder.heldDepth.reset();
@@ -989,7 +940,7 @@ void release_held_depth(bool keep) {
   enqueue_op(frame, held.passOp);
   enqueue_op(frame, held.taskOp);
 }
-} // namespace
+}
 
 namespace detail {
 
@@ -1004,10 +955,12 @@ void begin_recording(FramePacket& packet, size_t frameSlot) {
   g_recorder.renderPassCount = 0;
   g_recorder.suspendedEfbPass.reset();
   g_recorder.stereoRoute = AURORA_STEREO_ROUTE_WORLD;
+  g_recorder.stereoEyeMask = 3;
   g_recorder.stereoScreenTexMtx = {};
   g_recorder.placement3D = {};
   g_recorder.hdrScene = false;
   g_recorder.hdrSceneCleared = false;
+  g_recorder.pendingEyeMips = {};
 
   current_render_passes().emplace_back();
   auto& pass = current_render_passes()[0];
@@ -1032,6 +985,7 @@ RecordedFrame end_recording() {
   if (g_recorder.heldDepth) {
     release_held_depth(true);
   }
+  g_recorder.pendingEyeMips = {};
   auto& frame = g_recorder.frame();
   frame.stats.drawCallCount = g_recorder.drawCallCount;
   frame.stats.mergedDrawCallCount = g_recorder.mergedDrawCallCount;
@@ -1058,7 +1012,6 @@ RecordedFrame end_recording() {
     request_staging_growth(StagingKind::Storage, storageSize);
   }
   {
-    // AURORA_FRAME_PEAKS=1 logs each new high-water mark of a frame's buffer use.
     static const bool enabled = std::getenv("AURORA_FRAME_PEAKS") != nullptr;
     static uint64_t peakVert, peakUniform, peakIndex, peakStorage;
     if (enabled && (vertSize > peakVert || uniformSize > peakUniform || indexSize > peakIndex ||
@@ -1123,7 +1076,7 @@ void seed_offscreen_cache(uint32_t width, uint32_t height, wgpu::TextureFormat c
                                     });
 }
 
-} // namespace testing
+}
 
 void increment_merged_draw_count(uint32_t count) noexcept {
   if (g_recorder.active()) {
@@ -1131,7 +1084,7 @@ void increment_merged_draw_count(uint32_t count) noexcept {
   }
 }
 
-} // namespace detail
+}
 
 void queue_texture_upload(TextureUpload upload) {
   if (g_recorder.currentRenderPass != UINT32_MAX) {
@@ -1187,7 +1140,6 @@ bool queue_resident_upload(ResidentBuffer kind, uint32_t offset, const uint8_t* 
   if (!check_recording("queue_resident_upload")) {
     return false;
   }
-  // A buffer copy moves whole words.
   const uint64_t copySize = AURORA_ALIGN(uint64_t(size), 4);
   const wgpu::BufferDescriptor descriptor{
       .label = "Resident Upload Buffer",
@@ -1206,7 +1158,6 @@ bool queue_resident_upload(ResidentBuffer kind, uint32_t offset, const uint8_t* 
     AURORA_ASSERT(!current_render_passes()[g_recorder.currentRenderPass].sealed,
                   "Attempted to append buffer upload to sealed render pass {}", g_recorder.currentRenderPass);
   }
-  // Copied with the staging data before the pass being recorded is encoded.
   current_frame_packet().bufferUploads.emplace_back(BufferUpload{
       .src = std::move(buffer),
       .dst = kind,
@@ -1302,10 +1253,6 @@ gx::DrawData* get_last_draw_command() {
 }
 
 Vec2<uint32_t> get_render_target_size() noexcept {
-  // The GX FIFO worker can process a viewport command after the frame's
-  // recording session has ended (e.g. during a world transition that waits on
-  // the FIFO). frame() would then dereference a null packet; fall back to the
-  // window size instead.
   if (g_recorder.active() && g_recorder.currentRenderPass < current_render_passes().size()) {
     const auto& size =
         current_render_passes()[g_recorder.currentRenderPass].colorAttachments[SceneColorAttachmentIndex].size;
@@ -1328,8 +1275,6 @@ void set_scissor(const ClipRect& cmd) noexcept {
     g_recorder.cachedScissor = cmd;
   }
 }
-
-// --- stereo replay ---
 
 void set_frame_stereo(const StereoFrameState& state) noexcept {
   stereo_shadow::begin_frame(state.immersive, state.multiview);
@@ -1357,6 +1302,19 @@ void set_stereo_diagnostics(bool enabled) noexcept {
 }
 
 uint8_t stereo_draw_route() noexcept { return g_recorder.stereoRoute; }
+
+void set_stereo_eye_mask(uint8_t mask) noexcept { g_recorder.stereoEyeMask = static_cast<uint8_t>(mask & 3u); }
+
+uint8_t stereo_eye_mask() noexcept { return g_recorder.stereoEyeMask; }
+
+static Mat4x4<float> stereo_eye_outside_clip() noexcept {
+  Mat4x4<float> m{};
+  m.m0 = {0.0f, 0.0f, 0.0f, 0.0f};
+  m.m1 = {0.0f, 0.0f, 0.0f, 0.0f};
+  m.m2 = {0.0f, 0.0f, 0.0f, 2.0f};
+  m.m3 = {0.0f, 0.0f, 0.0f, 1.0f};
+  return m;
+}
 
 void set_stereo_head_locked_plane(float tanHalfWidth, float tanHalfHeight, float distance) noexcept {
   g_recorder.headLockedPlane = {tanHalfWidth, tanHalfHeight, distance};
@@ -1406,21 +1364,54 @@ std::array<uint32_t, 2> stage_stereo_uniforms(const uint8_t* mono, Range monoRan
   const auto& monoSize = pass.colorAttachments[SceneColorAttachmentIndex].size;
   Mat4x4<float> monoProjection;
   std::memcpy(&monoProjection, mono + layout.projectionOffset, sizeof(monoProjection));
-  // gx/shader.cpp MultiviewClip (and EyeClipImmediate for a frame replayed per eye):
-  // the draw keeps its mono uniform, followed by each eye's clip matrix and the eyes'
-  // render size (the eye target's, as compose_stereo_uniform makes it, or for 2D
-  // content the mono one).
   const auto stage_eye_clips = [&](const std::array<Mat4x4<float>, AURORA_STEREO_EYE_COUNT>& clips,
                                    bool eyeRenderSize) {
     struct EyeClipBlock {
       std::array<Mat4x4<float>, AURORA_STEREO_EYE_COUNT> clip;
       std::array<float, 4> render;
+      std::array<std::array<float, 4>, AURORA_STEREO_EYE_COUNT> origin;
     };
-    static_assert(sizeof(EyeClipBlock) == 144);
+    static_assert(sizeof(EyeClipBlock) == 176);
+    const auto eye_origin = [](const Mat4x4<float>& m) -> std::array<float, 4> {
+      const std::array<float, 3> a0{m.m0.x(), m.m0.y(), m.m0.z()};
+      const std::array<float, 3> a1{m.m1.x(), m.m1.y(), m.m1.z()};
+      const std::array<float, 3> a3{m.m3.x(), m.m3.y(), m.m3.z()};
+      const auto cross = [](const std::array<float, 3>& u, const std::array<float, 3>& v) {
+        return std::array<float, 3>{u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]};
+      };
+      const auto c13 = cross(a1, a3);
+      const auto c30 = cross(a3, a0);
+      const auto c01 = cross(a0, a1);
+      const float det = a0[0] * c13[0] + a0[1] * c13[1] + a0[2] * c13[2];
+      if (!(std::fabs(det) > 1e-12f)) {
+        return {0.0f, 0.0f, 0.0f, 0.0f};
+      }
+      const float b0 = -m.m0.w();
+      const float b1 = -m.m1.w();
+      const float b3 = -m.m3.w();
+      std::array<float, 4> out{};
+      for (int i = 0; i < 3; ++i) {
+        out[i] = (b0 * c13[i] + b1 * c30[i] + b3 * c01[i]) / det;
+      }
+      return std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2])
+                 ? out
+                 : std::array<float, 4>{0.0f, 0.0f, 0.0f, 0.0f};
+    };
+    thread_local std::array<Mat4x4<float>, AURORA_STEREO_EYE_COUNT> lastClip{};
+    thread_local std::array<std::array<float, 4>, AURORA_STEREO_EYE_COUNT> lastOrigin{};
+    thread_local std::array<bool, AURORA_STEREO_EYE_COUNT> lastValid{};
+    const auto origin_of = [&](uint32_t eye) {
+      if (!lastValid[eye] || std::memcmp(&lastClip[eye], &clips[eye], sizeof(clips[eye])) != 0) {
+        lastClip[eye] = clips[eye];
+        lastOrigin[eye] = eye_origin(clips[eye]);
+        lastValid[eye] = true;
+      }
+      return lastOrigin[eye];
+    };
     float renderSize[2];
     std::memcpy(renderSize, mono, sizeof(renderSize));
     if (eyeRenderSize) {
-      const auto& params = state.eyes[0]; // both eyes share a size under multiview
+      const auto& params = state.eyes[0];
       renderSize[0] *=
           monoSize.width != 0 ? static_cast<float>(params.width) / static_cast<float>(monoSize.width) : 1.0f;
       renderSize[1] *=
@@ -1429,11 +1420,10 @@ std::array<uint32_t, 2> stage_stereo_uniforms(const uint8_t* mono, Range monoRan
     const EyeClipBlock block{
         .clip = clips,
         .render = {renderSize[0], renderSize[1], 0.0f, 0.0f},
+        .origin = {origin_of(0), origin_of(1)},
     };
     const size_t used = logical_size(frame.uniforms, frame.spillUniforms);
     const size_t next = AURORA_ALIGN(used, alignment);
-    // A clip block must immediately follow its mono uniform, including when the
-    // new staging allocator moves a push into the spill buffer.
     if (next != monoRange.offset + AURORA_ALIGN(monoRange.size, alignment) ||
         (frame.spillUniforms.length == 0 && next + sizeof(block) > frame.uniforms.capacity())) {
       ByteBuffer combined;
@@ -1451,7 +1441,6 @@ std::array<uint32_t, 2> stage_stereo_uniforms(const uint8_t* mono, Range monoRan
                             reinterpret_cast<const uint8_t*>(&block), sizeof(block), alignment,
                             2 * gx::MaxUniformSize, "stereo uniform");
     if (overflowed(range)) { return exhausted(); }
-    // The shader finds the block at the mono uniform's aligned end.
     if (range.offset != monoRange.offset + AURORA_ALIGN(monoRange.size, alignment)) {
       static bool sReported = false;
       if (!sReported) {
@@ -1464,8 +1453,6 @@ std::array<uint32_t, 2> stage_stereo_uniforms(const uint8_t* mono, Range monoRan
     g_recorder.multiviewMode = gx::MultiviewClip;
     return std::array<uint32_t, 2>{monoRange.offset, monoRange.offset};
   };
-  // The virtual screen (AURORA_STEREO_ROUTE_SCREEN_2D) takes the recorded
-  // picture's aspect, and the draw's viewport keeps its place in that picture.
   stereo_replay::HudScreen screen{};
   stereo_replay::HudNdcRemap screenNdc{};
   const bool screenRoute = route == AURORA_STEREO_ROUTE_SCREEN_2D || route == AURORA_STEREO_ROUTE_FLOATING_HUD ||
@@ -1483,14 +1470,10 @@ std::array<uint32_t, 2> stage_stereo_uniforms(const uint8_t* mono, Range monoRan
                                                   0.0f, width, height);
   }
   const bool onScreen = screen.valid();
-  // 2D content and full-screen effects: the same uniform in both eyes.
   const std::array<uint32_t, 2> same{monoRange.offset, monoRange.offset};
   if (route == AURORA_STEREO_ROUTE_FULLSCREEN || (screenRoute && !onScreen)) {
     return state.multiview ? stage_eye_clips({monoProjection, monoProjection}, false) : same;
   }
-  // An orthographic draw is 2D content, identical in both eyes, unless its
-  // route lays it on the head-locked plane (stereo_replay.hpp HeadLockedPlane)
-  // or on the virtual screen.
   const bool perspective = stereo_uniform_is_perspective(mono, layout);
   const bool onPlane =
       !perspective && route == AURORA_STEREO_ROUTE_HEAD_LOCKED_2D && g_recorder.headLockedPlane.valid();
@@ -1502,8 +1485,6 @@ std::array<uint32_t, 2> stage_stereo_uniforms(const uint8_t* mono, Range monoRan
                                                         state.headLockedScaleZ)
               : stereo_replay::HudScreen{};
   const bool headLocked = route == AURORA_STEREO_ROUTE_HEAD_LOCKED || route == AURORA_STEREO_ROUTE_HEAD_LOCKED_2D;
-  // A 3D draw in the held anchor's (or floating pose's) space: its camera space scaled and moved there
-  // first (AuroraSetStereoPlacement3D), then seen through that pose.
   const bool placed3D = route == AURORA_STEREO_ROUTE_ANCHORED_3D || route == AURORA_STEREO_ROUTE_FLOATING_3D;
   const StereoPlacement3D placement = g_recorder.placement3D;
   const auto placedView = [&](const StereoEyeParams& params) {
@@ -1514,8 +1495,6 @@ std::array<uint32_t, 2> stage_stereo_uniforms(const uint8_t* mono, Range monoRan
     offset.m1 = {0.0f, 1.0f, 0.0f, placement.y};
     offset.m2 = {0.0f, 0.0f, 1.0f, placement.z};
     if (placement.follow != 0.0f) {
-      // Part of the way into the head's own space (the head-locked HUD's),
-      // moved and turned about the point.
       const std::array<float, 3> pivot{placement.headX, placement.headY, placement.headZ};
       offset = stereo_replay::compose_affine(
           stereo_replay::follow_head(poseView, params.headLockedViewFromCenter, pivot, placement.follow), offset);
@@ -1524,8 +1503,6 @@ std::array<uint32_t, 2> stage_stereo_uniforms(const uint8_t* mono, Range monoRan
   };
   const float positionScaleXY = headLocked ? state.headLockedScaleXY : placed3D ? placement.scale : 1.0f;
   const float positionScaleZ = headLocked ? state.headLockedScaleZ : placed3D ? placement.scale : 1.0f;
-  // A screen-projecting texture matrix (AuroraSetStereoScreenTexMtx) differs per eye:
-  // under multiview such a draw takes the full eye copies (MultiviewFull).
   const auto screenTexMtx = g_recorder.stereoScreenTexMtx;
   const bool perEyeTexMtx = !onPlane && !onScreen && screenTexMtx.texSlot != 0xFF;
   if (!perEyeTexMtx) {
@@ -1550,6 +1527,9 @@ std::array<uint32_t, 2> stage_stereo_uniforms(const uint8_t* mono, Range monoRan
         clips[eye] = compose_eye_clip(stereo_replay::compose_projection(params.projection, monoProjection),
                                       viewFromCenter, positionScaleXY, positionScaleZ);
       }
+      if ((g_recorder.stereoEyeMask & (1u << eye)) == 0) {
+        clips[eye] = stereo_eye_outside_clip();
+      }
     }
     return stage_eye_clips(clips, true);
   }
@@ -1558,7 +1538,6 @@ std::array<uint32_t, 2> stage_stereo_uniforms(const uint8_t* mono, Range monoRan
   if (logical_size(frame.uniforms, frame.spillUniforms) + needed > frame_buffer_sizes().maxUniform) {
     return exhausted();
   }
-  // Diagnostics: what the eye copies cost (log_stereo_frame_stats).
   struct EyeUniformTimer {
     const bool on = g_stereoDiagnostics.load(std::memory_order_relaxed);
     const std::chrono::steady_clock::time_point start =
@@ -1571,8 +1550,6 @@ std::array<uint32_t, 2> stage_stereo_uniforms(const uint8_t* mono, Range monoRan
       }
     }
   } eyeUniformTimer;
-  // A screen-projecting texture matrix is derived from position matrix pnSlot, so
-  // that slot must be composed whichever one the vertices use.
   StereoUniformLayout eyeLayout = layout;
   if (screenTexMtx.texSlot != 0xFF) {
     eyeLayout.fixedPositionSlot = -1;
@@ -1609,9 +1586,6 @@ std::array<uint32_t, 2> stage_stereo_uniforms(const uint8_t* mono, Range monoRan
                                     .renderScaleY = renderScaleY,
                                 });
     } else {
-      // A sky draw (AURORA_STEREO_ROUTE_SKY) takes the eye's rotation only; a visor draw
-      // (AURORA_STEREO_ROUTE_VISOR) the eye's scaled offset from the head centre; an
-      // anchored 3D draw (AURORA_STEREO_ROUTE_ANCHORED_3D) the eye's view from the held anchor.
       const Mat3x4<float> placedViewFromCenter = placed3D ? placedView(params) : params.viewFromCenter;
       const Mat3x4<float>* viewFromCenter = headLocked                            ? &params.headLockedViewFromCenter
                                             : route == AURORA_STEREO_ROUTE_VISOR ? &params.visorViewFromCenter
@@ -1627,11 +1601,13 @@ std::array<uint32_t, 2> stage_stereo_uniforms(const uint8_t* mono, Range monoRan
               .renderScaleX = renderScaleX,
               .renderScaleY = renderScaleY,
           });
-      // A screen-projecting texture matrix (AuroraSetStereoScreenTexMtx) is
-      // derived again from the eye's composed projection and position matrix.
       if (screenTexMtx.texSlot != 0xFF) {
         compose_stereo_screen_tex_mtx(scratch.data(), eyeLayout, screenTexMtx.texSlot, screenTexMtx.pnSlot);
       }
+    }
+    if ((g_recorder.stereoEyeMask & (1u << eye)) == 0) {
+      const Mat4x4<float> outside = stereo_eye_outside_clip();
+      std::memcpy(scratch.data() + layout.projectionOffset, &outside, sizeof(outside));
     }
     const auto range = push(frame.uniforms, frame.spillUniforms, StagingKind::Uniform,
                             scratch.data(), layout.size, alignment, 2 * gx::MaxUniformSize, "stereo uniform");
@@ -1645,6 +1621,72 @@ std::array<uint32_t, 2> stage_stereo_uniforms(const uint8_t* mono, Range monoRan
 }
 
 uint8_t stereo_multiview_mode() noexcept { return g_recorder.multiviewMode; }
+
+StereoCustomEyes stereo_custom_eyes(bool perspective,
+                                    std::array<StereoCustomEye, AURORA_STEREO_EYE_COUNT>& eyes) noexcept {
+  if (!g_recorder.active()) {
+    return StereoCustomEyes::Skip;
+  }
+  const auto& state = g_recorder.frame().stereo;
+  if (!state.immersive || state.uniformsExhausted || g_recorder.inOffscreen ||
+      g_recorder.currentRenderPass == UINT32_MAX) {
+    return StereoCustomEyes::Skip;
+  }
+  const uint8_t route = g_recorder.stereoRoute;
+  if (route == AURORA_STEREO_ROUTE_SKIP) {
+    return StereoCustomEyes::Skip;
+  }
+  for (uint32_t i = 0; i < AURORA_STEREO_EYE_COUNT; ++i) {
+    eyes[i].width = state.eyes[i].width;
+    eyes[i].height = state.eyes[i].height;
+  }
+  const bool screenRoute = route == AURORA_STEREO_ROUTE_SCREEN_2D || route == AURORA_STEREO_ROUTE_FLOATING_HUD ||
+                           route == AURORA_STEREO_ROUTE_ANCHORED_SCREEN;
+  const bool onScreen = screenRoute && state.screen2DHalfWidth > 0.0f && state.screen2DDistance > 0.0f;
+  if (route == AURORA_STEREO_ROUTE_FULLSCREEN || (screenRoute && !onScreen)) {
+    return StereoCustomEyes::Same;
+  }
+  if (onScreen) {
+    return StereoCustomEyes::Skip;
+  }
+  if (!perspective) {
+    return route == AURORA_STEREO_ROUTE_HEAD_LOCKED_2D && g_recorder.headLockedPlane.valid() ? StereoCustomEyes::Skip
+                                                                                             : StereoCustomEyes::Same;
+  }
+  const bool headLocked = route == AURORA_STEREO_ROUTE_HEAD_LOCKED || route == AURORA_STEREO_ROUTE_HEAD_LOCKED_2D;
+  const bool placed3D = route == AURORA_STEREO_ROUTE_ANCHORED_3D || route == AURORA_STEREO_ROUTE_FLOATING_3D;
+  const StereoPlacement3D placement = g_recorder.placement3D;
+  for (uint32_t i = 0; i < AURORA_STEREO_EYE_COUNT; ++i) {
+    const auto& params = state.eyes[i];
+    auto& eye = eyes[i];
+    eye.projection = params.projection;
+    eye.positionScaleXY = headLocked ? state.headLockedScaleXY : placed3D ? placement.scale : 1.0f;
+    eye.positionScaleZ = headLocked ? state.headLockedScaleZ : placed3D ? placement.scale : 1.0f;
+    if (headLocked) {
+      eye.viewFromCenter = params.headLockedViewFromCenter;
+    } else if (route == AURORA_STEREO_ROUTE_VISOR) {
+      eye.viewFromCenter = params.visorViewFromCenter;
+    } else if (route == AURORA_STEREO_ROUTE_SKY) {
+      eye.viewFromCenter = params.skyViewFromCenter;
+    } else if (placed3D) {
+      const Mat3x4<float>& poseView = route == AURORA_STEREO_ROUTE_FLOATING_3D ? params.floatingHudViewFromCenter
+                                                                               : params.anchoredScreenViewFromCenter;
+      Mat3x4<float> offset{};
+      offset.m0 = {1.0f, 0.0f, 0.0f, placement.x};
+      offset.m1 = {0.0f, 1.0f, 0.0f, placement.y};
+      offset.m2 = {0.0f, 0.0f, 1.0f, placement.z};
+      if (placement.follow != 0.0f) {
+        const std::array<float, 3> pivot{placement.headX, placement.headY, placement.headZ};
+        offset = stereo_replay::compose_affine(
+            stereo_replay::follow_head(poseView, params.headLockedViewFromCenter, pivot, placement.follow), offset);
+      }
+      eye.viewFromCenter = stereo_replay::compose_affine(poseView, offset);
+    } else {
+      eye.viewFromCenter = params.viewFromCenter;
+    }
+  }
+  return StereoCustomEyes::PerEye;
+}
 
 template <>
 void push_draw_command(clear::DrawData data) {
@@ -1669,8 +1711,6 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
                        Vec4<float> clearColorValue, float clearDepthValue, GXTexFmt resolveFormat,
                        int probeFace, bool resolveMips, const ResolveHdr* hdr, bool opaqueAlpha) {
   if (scene_hdr_pass_active()) {
-    // The scene holds exposed linear light: a display copy post-tones it, a linear copy keeps it,
-    // and the clear colour (display-referred) goes in as the light that post-tones back to it.
     const hdr::Tone tone = hdr != nullptr ? hdr->tone : hdr::Tone{};
     auto& pass = current_render_passes()[g_recorder.currentRenderPass];
     if (hdr != nullptr && hdr->linear) {
@@ -1682,7 +1722,6 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
     clearColorValue = {hdr::exposed(clearColorValue.x(), tone), hdr::exposed(clearColorValue.y(), tone),
                        hdr::exposed(clearColorValue.z(), tone), clearColorValue.w()};
   }
-  // Resolve current render pass
   auto& prevPass = current_render_passes()[g_recorder.currentRenderPass];
   prevPass.resolveTarget = std::move(texture);
   prevPass.resolveRect = rect;
@@ -1691,7 +1730,6 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
   if (resolveMips) {
     prevPass.resolveMipsUniformRange = push_uniform(tex_copy_conv::Uniforms{});
   }
-  // tex_copy_conv's uniforms: the crop region in UV space, and whether the source has alpha
   const auto srcW = static_cast<float>(prevPass.colorAttachments[SceneColorAttachmentIndex].size.width);
   const auto srcH = static_cast<float>(prevPass.colorAttachments[SceneColorAttachmentIndex].size.height);
   const tex_copy_conv::Uniforms uniforms{
@@ -1704,8 +1742,6 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
     prevPass.probeFace = probeFace;
     prevPass.probeUniformRange = push_uniform(tex_copy_conv::Uniforms{});
   }
-  // GXCopyTex clears only the rectangle it copies: the whole target clears through the
-  // continuation's load ops, a part of it with a clear draw scissored to it.
   const auto targetWidth = static_cast<int32_t>(prevPass.colorAttachments[SceneColorAttachmentIndex].size.width);
   const auto targetHeight = static_cast<int32_t>(prevPass.colorAttachments[SceneColorAttachmentIndex].size.height);
   const auto left = std::clamp<int32_t>(rect.x, 0, targetWidth);
@@ -1714,26 +1750,13 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
   const auto bottom = std::clamp<int32_t>(rect.y + rect.height, top, targetHeight);
   const ClipRect clearRect{.x = left, .y = top, .width = right - left, .height = bottom - top};
   const bool fullTarget = left == 0 && top == 0 && right == targetWidth && bottom == targetHeight;
-  // Stereo replay: a copy from an EFB pass that replays per eye is also taken
-  // from each eye, into the copy's stand-ins (stereo_shadow.hpp), so effects
-  // that sample it (the thermal and X-ray visors) see each eye's own view. Set
-  // before the pass is enqueued: the frame worker may encode it at once.
-  // A copy made under AURORA_STEREO_ROUTE_SKIP is not a view (a shadow rendered
-  // from a light): it is taken from the mono EFB only and the eyes sample it.
-  // When it also clears the whole EFB, the next pass's eye passes clear the
-  // eyes too, so nothing could see this pass in them: it is not replayed.
   const bool monoCopy = g_recorder.stereoRoute == AURORA_STEREO_ROUTE_SKIP && probeFace < 0;
   if (monoCopy && fullTarget && clearColor && clearAlpha && (clearDepth || !prevPass.hasDepth) && !prevPass.hasStencil) {
     prevPass.stereo.monoOnly = true;
   }
   stereo_seal_pass(current_frame_packet(), g_recorder.currentRenderPass);
   if (probeFace < 0) {
-    // VR MERGE NOTE: keep depth copies eligible alongside colour copies.
-    // Upstream can change an effect's GXCopyTex format without touching this
-    // code: retail lava/fog changed A8 -> Z16 in 0.32 and silently became mono
-    // when depth was excluded here. See RetailFogDepthCopiesHaveSeparateEyeTargets.
     if (prevPass.stereo.enabled && !monoCopy) {
-      // Each eye's copy at that eye's resolution (stereo_shadow.hpp).
       const auto& efbSize = prevPass.colorAttachments[SceneColorAttachmentIndex].size;
       std::array<stereo_shadow::EyeSize, AURORA_STEREO_EYE_COUNT> eyeTargets{};
       for (uint32_t eye = 0; eye < AURORA_STEREO_EYE_COUNT; ++eye) {
@@ -1741,10 +1764,11 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
       }
       prevPass.stereo.copyTargets = stereo_shadow::copy_targets(
           prevPass.resolveTarget, {efbSize.width, efbSize.height}, eyeTargets);
-      // A copy made under AURORA_STEREO_ROUTE_HEAD_LOCKED_2D is taken from
-      // each eye through the head-locked plane, so it holds what that eye sees
-      // behind the copied rectangle: the scan visor's window magnifies what
-      // is straight ahead of the head (stereo_replay.hpp HeadLockedPlane).
+      if (g_recorder.deferSceneEyeMips && resolveMips) {
+        prevPass.deferEyeMips = true;
+        g_recorder.pendingEyeMips = {prevPass.stereo.copyTargets, prevPass.resolveMipsUniformRange,
+                                     prevPass.resolveDomain};
+      }
       if (g_recorder.stereoRoute == AURORA_STEREO_ROUTE_HEAD_LOCKED_2D && g_recorder.headLockedPlane.valid()) {
         const auto& stereo = current_frame_packet().stereo;
         const auto plane = stereo_replay::head_locked_plane_screen(g_recorder.headLockedPlane,
@@ -1766,14 +1790,12 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
       stereo_shadow::invalidate(prevPass.resolveTarget.get());
     }
   }
-  // The continuation's load op clears whatever the copy clears.
   discard_dead_stores(prevPass, clearColor && clearAlpha && fullTarget, clearDepth && fullTarget);
   enqueue_pass(current_frame_packet(), g_recorder.currentRenderPass);
   if (clearDepth && !g_recorder.inOffscreen) {
     g_recorder.efbDepthNear = std::min(g_recorder.efbDepthNear, gx_depth(clearDepthValue));
   }
 
-  // Populate new render pass from previous
   const auto msaaSamples = prevPass.msaaSamples;
   RenderPass newPass{
       .label = pass_label(g_recorder.inOffscreen ? "Offscreen" : "EFB"),
@@ -1789,7 +1811,6 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
       .clearDepth = clearDepth && fullTarget,
       .hasDepth = prevPass.hasDepth,
       .hasStencil = prevPass.hasStencil,
-      // Still the EFB after a copy: the stereo replay carries on into the eyes.
       .efb = prevPass.efb,
   };
   const bool fullColorClear = clearColor && clearAlpha && fullTarget;
@@ -1797,7 +1818,6 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
     auto& color = newPass.colorAttachments[i];
     color.loadOp = wgpu::LoadOp::Undefined;
     color.clear = false;
-    // prevPass may have just discarded its store; this pass decides its own.
     color.storeOp = wgpu::StoreOp::Store;
   }
   if (fullColorClear) {
@@ -1813,7 +1833,6 @@ void resolve_pass_into(TextureHandle texture, ClipRect rect, bool clearColor, bo
   const bool drawClearAlpha = clearAlpha && !fullColorClear;
   const bool drawClearDepth = clearDepth && !fullTarget;
   if (clearRect.width > 0 && clearRect.height > 0 && (drawClearColor || drawClearAlpha || drawClearDepth)) {
-    // Part of the target, or only its colour or alpha: a clear draw
     const auto targetLayout = current_render_passes()[g_recorder.currentRenderPass].target_layout();
     const auto clearConfig = clear::make_pipeline_config(targetLayout, drawClearColor, drawClearAlpha, drawClearDepth);
     push_draw_command(clear::DrawData{
@@ -1840,9 +1859,6 @@ void queue_palette_conv(tex_palette_conv::ConvRequest req) {
   auto& renderPass = current_render_passes()[g_recorder.currentRenderPass];
   AURORA_ASSERT(!renderPass.sealed, "Attempted to append palette conversion to sealed render pass {}",
                 g_recorder.currentRenderPass);
-  // Stereo replay: a palette read of a copy with eye stand-ins runs per eye too
-  // (DolphinXR's layered palette conversion), so the visor's coloured image
-  // stays per eye.
   std::array<tex_palette_conv::ConvRequest, 2> eyeConvs;
   if (!g_recorder.inOffscreen && stereo_shadow::palette_conv(req, eyeConvs)) {
     for (uint32_t eye = 0; eye < AURORA_STEREO_EYE_COUNT; ++eye) {
@@ -1867,7 +1883,6 @@ RenderTargetLayout get_render_target_layout() noexcept {
 bool scene_hdr_active() noexcept { return g_recorder.hdrScene; }
 
 bool scene_hdr_pass_active() noexcept {
-  // hdrScene stays set through offscreen and begin_color_pass passes: only the HDR target's own pass counts.
   if (!g_recorder.hdrScene || !g_recorder.active() || g_recorder.inOffscreen ||
       g_recorder.currentRenderPass == UINT32_MAX || !webgpu::g_sceneHdr.view) {
     return false;
@@ -1876,28 +1891,32 @@ bool scene_hdr_pass_active() noexcept {
   return pass.colorAttachments[SceneColorAttachmentIndex].view.Get() == webgpu::g_sceneHdr.view.Get();
 }
 
+bool display_efb_pass_active() noexcept {
+  if (!g_recorder.active() || g_recorder.inOffscreen || g_recorder.currentRenderPass == UINT32_MAX ||
+      !webgpu::g_frameBuffer.view) {
+    return false;
+  }
+  const auto& pass = current_render_passes()[g_recorder.currentRenderPass];
+  return pass.colorAttachments[SceneColorAttachmentIndex].view.Get() == webgpu::g_frameBuffer.view.Get();
+}
+
 bool set_scene_hdr(bool on, bool pause) {
   if (g_recorder.hdrScene == on && !pause) {
     return true;
   }
-  // Only between EFB draws: not outside a frame, offscreen, or in a begin_color_pass pass.
   if (!g_recorder.active() || g_recorder.inOffscreen || g_recorder.currentRenderPass == UINT32_MAX) {
     return false;
   }
-  // The current pass must be the EFB itself: a null EFB view, or a pass on another target, is refused.
   auto& prevPass = current_render_passes()[g_recorder.currentRenderPass];
   if (!efb_color().view || !webgpu::g_depthBuffer.view ||
       prevPass.colorAttachments[SceneColorAttachmentIndex].view.Get() != efb_color().view.Get() ||
       prevPass.depthStencilView.Get() != webgpu::g_depthBuffer.view.Get()) {
     return false;
   }
-  // An HDR scene must be convertible before its first draw. Check the same FIFO-owned post budget
-  // used by bloom::record so an unsupported third segment is refused here, and draws without the post.
   if (on && !bloom::scene_post_available()) {
     return false;
   }
   if (on && !webgpu::ensure_scene_hdr_target()) {
-    // No retail fallback: the frame draws without the Remastered post, each PBR draw toned on its own.
     static bool warned = false;
     if (!warned) {
       warned = true;
@@ -1906,8 +1925,6 @@ bool set_scene_hdr(bool on, bool pause) {
     return false;
   }
 
-  // Seal the current EFB pass and continue on the other target, loading depth (shared) and, unless
-  // this frame's HDR scene is new, colour.
   prevPass.discardable = !prevPass.has_consumer() && !prevPass.has_content();
   enqueue_pass(current_frame_packet(), g_recorder.currentRenderPass);
   resume_efb_pass_loading(prevPass);
@@ -1915,7 +1932,6 @@ bool set_scene_hdr(bool on, bool pause) {
   auto& pass = current_render_passes()[g_recorder.currentRenderPass];
   set_efb_targets(pass);
   if (pause) {
-    // RenderPauseScreenElements clears depth (flags 2), not the reused colour.
     auto& color = pass.colorAttachments[SceneColorAttachmentIndex];
     color.clear = false;
     color.loadOp = wgpu::LoadOp::Load;
@@ -1938,11 +1954,6 @@ void clear_caches() noexcept {
   clear_bind_group_cache();
 }
 
-// What an EFB-scale change invalidates: the offscreen targets are kept per size, so the
-// old size's are only dead weight. Bind groups are cached by what they reference, so stale
-// ones are never hit; rebuilding all of them made the frame after a dynamic resolution step
-// slower still, so instead the ones the next frames do not use are dropped two frames on
-// (detail::expire_unused_bind_groups_soon), freeing the old size's targets.
 void clear_offscreen_cache() noexcept { g_offscreenCache.clear(); }
 
 bool recording_active() noexcept { return g_recorder.active(); }
@@ -2040,9 +2051,32 @@ bool resolve_scene_copy(TextureHandle color, const ResolveHdr* hdr, wgpu::Textur
     depth = entry.depth.view;
   }
   const bool mips = color->mipCount > 1;
+  g_recorder.pendingEyeMips = {};
+  g_recorder.deferSceneEyeMips = true;
   resolve_pass_into(std::move(color), ClipRect{0, 0, int32_t(width), int32_t(height)}, false, false, false, {}, 0.f,
                     GX_TF_RGBA8, -1, mips, hdr);
+  g_recorder.deferSceneEyeMips = false;
   return true;
+}
+
+void defer_thermal_mono(uint32_t slot) noexcept {
+  if (!g_recorder.active() || g_recorder.currentRenderPass == UINT32_MAX) {
+    return;
+  }
+  current_render_passes()[g_recorder.currentRenderPass].thermalMonoSlot = slot;
+}
+
+void request_scene_eye_mips(const std::array<bool, 2>& eyes) noexcept {
+  if (!g_recorder.active() || g_recorder.currentRenderPass == UINT32_MAX || g_recorder.inOffscreen) {
+    return;
+  }
+  auto& pending = g_recorder.pendingEyeMips;
+  auto& pass = current_render_passes()[g_recorder.currentRenderPass];
+  for (uint32_t eye = 0; eye < AURORA_STEREO_EYE_COUNT; ++eye) {
+    if (eyes[eye] && pending.targets[eye]) {
+      pass.eyeMipFills.push_back({std::move(pending.targets[eye]), pending.uniformRange, pending.domain});
+    }
+  }
 }
 
 bool resolve_display_linear_copy(TextureHandle color) {
@@ -2079,7 +2113,6 @@ bool resolve_pass(const ResolveDesc& desc, ResolvedTargets& out) {
 
   const uint32_t width = prevPass.colorAttachments[SceneColorAttachmentIndex].size.width;
   const uint32_t height = prevPass.colorAttachments[SceneColorAttachmentIndex].size.height;
-  // Requesting no snapshots is a plain pass break (or offscreen close, discarding its output).
   if (desc.color || wantDepth) {
     auto& entry = acquire_pass_snapshot(width, height, prevPass.colorAttachments[SceneColorAttachmentIndex].format,
                                         prevPass.msaaSamples, desc.color, wantDepth);
@@ -2097,14 +2130,10 @@ bool resolve_pass(const ResolveDesc& desc, ResolvedTargets& out) {
   out.height = height;
 
   if (g_recorder.inOffscreen) {
-    // Seal the offscreen pass and resume the EFB.
     end_offscreen();
     return true;
   }
 
-  // Seal the current EFB pass and continue on a new one that loads the existing contents.
-  // EFB writes persist into the loading continuation, so content keeps the pass alive even
-  // without a consumer.
   prevPass.discardable = !prevPass.has_consumer() && !prevPass.has_content();
   enqueue_pass(current_frame_packet(), g_recorder.currentRenderPass);
   resume_efb_pass_loading(prevPass);
@@ -2144,9 +2173,6 @@ bool record_encoder_task_between(EncoderTaskId type, const void* payload, size_t
     return false;
   }
 
-  // Seal the current EFB pass, record the task between it and a continuation
-  // pass that loads the existing contents. EFB writes persist into the continuation, so
-  // content keeps the sealed pass alive even without a consumer.
   auto& frame = current_frame_packet();
   auto& prevPass = current_render_passes()[g_recorder.currentRenderPass];
   prevPass.discardable = !prevPass.has_consumer() && !prevPass.has_content();
@@ -2179,7 +2205,7 @@ bool record_encoder_task_between(EncoderTaskId type, const void* payload, size_t
   }
   return true;
 }
-} // namespace
+}
 
 bool record_encoder_task(EncoderTaskId type, const void* payload, size_t payloadSize) {
   return record_encoder_task_between(type, payload, payloadSize, DepthAfter::Load);
@@ -2201,11 +2227,7 @@ bool record_encoder_task_overwriting(EncoderTaskId type, const void* payload, si
   }
   auto& pass = current_render_passes()[g_recorder.currentRenderPass];
   if (leaveSceneHdr) {
-    // The continuation was made on the sealed pass's (HDR) targets: retarget it to the display EFB. Its
-    // colour is cleared below, so nothing of the display EFB is loaded; depth is shared.
     g_recorder.hdrScene = false;
-    // A scene post ends one independent HDR scene. The next segment (e.g. scan zoom's main-world
-    // pass) starts from black rather than loading the already-composited, previous scene.
     g_recorder.hdrSceneCleared = false;
     set_efb_targets(pass);
   }
@@ -2234,7 +2256,6 @@ void push_draw_command(rmlui::DrawData data) {
 }
 #endif
 
-// A GX draw's pipeline: blocking when the caller must not lose its draw (gx::blocking_pipelines).
 static PipelineRef gx_pipeline_ref(const gx::PipelineConfig& config, bool blocking) {
   const auto ref = find_pipeline(
       ShaderType::GX, config,
@@ -2266,7 +2287,6 @@ PipelineRef pipeline_ref(const rmlui::PipelineConfig& config) {
 
 void finish() {
   ZoneScoped;
-  // One frame's worth: set again before every finish() (aurora.cpp end_frame).
   const bool finalPassMonoUnneeded = std::exchange(g_recorder.finalPassMonoUnneeded, false);
   if (!g_recorder.active()) {
     return;
@@ -2280,16 +2300,12 @@ void finish() {
       memset(pad, 0, 2 * gx::MaxUniformSize);
     }
     auto& pass = frame.renderPasses[g_recorder.currentRenderPass];
-    // Only when a peek waits for it: the snapshot needs the depth stored, which a tile-based GPU
-    // would otherwise skip. A request that comes later is served by the next frame.
     pass.captureDepthSnapshot = depth_peek::snapshot_wanted();
     if (g_recorder.heldDepth) {
       release_held_depth(g_recorder.heldDepth->read || g_recorder.heldDepth->nextPass != g_recorder.currentRenderPass ||
                          pass_copies_depth(pass));
     }
-    // The next frame starts by clearing the EFB.
     discard_dead_stores(pass, true, true);
-    // Honoured only if sealing gives the pass its eye passes (encoding.cpp).
     pass.stereo.skipMono = finalPassMonoUnneeded;
     enqueue_pass(frame, g_recorder.currentRenderPass);
     if (g_stereoDiagnostics.load(std::memory_order_relaxed)) {
@@ -2323,8 +2339,6 @@ void queue_geometry_upload(uint32_t offset, const uint8_t* data, uint32_t size) 
   if (!check_recording("queue_geometry_upload") || size == 0) {
     return;
   }
-  // Through this frame's vertex staging: the frame worker copies it on to the
-  // geometry buffer before the frame's next op (encoding.cpp).
   auto& frame = current_frame_packet();
   const Range range = push(frame.verts, frame.spillVerts, StagingKind::Vertex, data, size, 4, 0, "geometry");
   if (overflowed(range)) return;
@@ -2341,7 +2355,6 @@ Range push_uniform(const uint8_t* data, size_t length) {
   }
   auto& frame = current_frame_packet();
   const auto alignment = resources().limits.minUniformBufferOffsetAlignment;
-  // A uniform is bound as a MaxUniformSize window, which must stay inside the buffer.
   return push(frame.uniforms, frame.spillUniforms, StagingKind::Uniform, data, length, alignment,
               2 * gx::MaxUniformSize, "uniform");
 }
@@ -2385,7 +2398,6 @@ Range push_storage(const uint8_t* data, size_t length) {
 }
 
 Range push_texture_data(const uint8_t* data, u32 bytesPerRow, u32 rowsPerImage) {
-  // For CopyBufferToTexture, we need an alignment of 256 per row (see Dawn kTextureBytesPerRowAlignment)
   const auto copyBytesPerRow = AURORA_ALIGN(bytesPerRow, 256);
   const auto range = map(current_frame_packet().textureUpload, copyBytesPerRow * rowsPerImage, 0);
   if (overflowed(range)) {
@@ -2418,7 +2430,7 @@ void push_debug_group(std::string label) {
   g_recorder.debugGroupStack.push_back(std::move(label));
 #endif
 }
-} // namespace aurora::gfx
+}
 
 void push_debug_group(const char* label) {
 #ifdef AURORA_GFX_DEBUG_GROUPS

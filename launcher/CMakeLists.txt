@@ -8,8 +8,7 @@ find_package(Qt6 6.5 REQUIRED COMPONENTS Widgets)
 
 set(PRIMEDGUN_LAUNCHER_UI_SOURCES
     ui/about_tab.cpp
-    ui/update_release.cpp
-    ui/update_dialog.cpp
+    ui/vr_body_tab.cpp
     ui/aurora_host.cpp
     ui/calibration_tab.cpp
     ui/cannon_tab.cpp
@@ -19,6 +18,7 @@ set(PRIMEDGUN_LAUNCHER_UI_SOURCES
     ui/layout_tab.cpp
     ui/port_config_tab.cpp
     ui/tab_context.cpp
+    ui/tutorial_tab.cpp
     ui/widgets.cpp
     # The memory-card transfer uses the game's own Dolphin card import.
     ${PROJECT_SOURCE_DIR}/platform/port_gci.cpp
@@ -33,7 +33,7 @@ qt_add_resources(PrimedGun "primedgun_assets"
         assets/default_arm.png
         assets/samus.png
         assets/samus_arm.png)
-qt_add_resources(PrimedGun "primedgun_updater" PREFIX "/" FILES update-windows.ps1)
+# No updater (Primoid VR): update_dialog/update_release and update-windows.ps1 are left out.
 if(WIN32)
     target_sources(PrimedGun PRIVATE PrimedGun.rc PrimedGun.manifest)
 endif()

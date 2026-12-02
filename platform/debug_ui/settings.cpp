@@ -1,7 +1,3 @@
-// F1 overlay: The settings file: one table of keys (kSettingKeys) that reads and writes
-// port_settings.ini, saving it, and the settings self-test. State and helpers shared with the other
-// parts are in debug_ui_internal.h.
-
 #include "debug_ui_internal.h"
 
 #include "port_env.h"
@@ -40,34 +36,20 @@
 
 namespace {
 
-// One key of port_settings.ini: how its value is read and how it is written.
-// The table is the file's order. ApplySetting reads through it, SettingsText
-// writes through it, and SettingsSelfTest checks that each key's write reads
-// back as the same value.
 struct SettingKey {
-  // nullptr: a block of keys another module writes (PortInput), read by it too.
   const char* key;
   void (*read)(const std::string& value);
-  // The value only, after "key="; nullptr for an old name that is only read.
   void (*write)(std::ostream& out);
-  // Write no line while the value is empty.
   bool omitEmpty;
-  // Two different values as written, which the self-test applies in turn and
-  // expects back; nullptr when the written form is not the one read (a path
-  // that is normalised, a value with its own text format).
   const char* sampleA;
   const char* sampleB;
 };
 
 void WriteBool(std::ostream& out, bool value) { out << (value ? 1 : 0); }
 
-// dynamic_res, the old key, was saved as 1 with auto render scale too, where it did
-// nothing; with auto it now runs. Read apart, and settled in ApplySettingsText once the
-// whole text (and its render_scale) is in: only on a fixed scale does it stay on.
-int sLegacyDynamicRes = -1; // -1: not in the text
-bool sDynamicResRead = false; // dynamic_resolution, the new key, was
+int sLegacyDynamicRes = -1;
+bool sDynamicResRead = false;
 
-// hud_opacity_*: a percent, or "visor" to follow the game's Visor Opacity.
 void ReadHudOpacity(PortDebug::HudOpacityPart part, const std::string& value) {
   if (value == "visor") {
     sHudOpacity[part] = PortDebug::kHudOpacityVisor;
@@ -87,7 +69,6 @@ void WriteHudOpacity(std::ostream& out, PortDebug::HudOpacityPart part) {
   }
 }
 
-// suit_colour_<suit>: PortSuitColours::PicksKey, a slot each ("FFD000,-").
 template < int Suit >
 void ReadSuitColours(const std::string& value) {
   PortSuitColours::SetPicksKey(Suit, value);
@@ -98,7 +79,6 @@ void WriteSuitColours(std::ostream& out) {
   out << PortSuitColours::PicksKey(Suit);
 }
 
-// beam_colour_<beam>: "RRGGBB", or empty for the beam's own.
 template < int Beam >
 void ReadBeamColour(const std::string& value) {
   PortBeamColours::SetColour(Beam, PortSuitColours::ParseColour(value));
@@ -109,7 +89,6 @@ void WriteBeamColour(std::ostream& out) {
   out << PortSuitColours::FormatColour(PortBeamColours::Colour(Beam));
 }
 
-// A key that is one bool: read with ParseBool, written as 1 or 0, sampled with both.
 template < bool* Flag >
 constexpr SettingKey BoolKey(const char* key) {
   return {key, [](const std::string& value) { *Flag = ParseBool(value); },
@@ -166,7 +145,6 @@ const SettingKey kSettingKeys[] = {
        }
      },
      [](std::ostream& out) { out << sScanSpeed; }, false, "100", "500"},
-    // The F1 Game > Audio rows' part above 100 percent; EnsureInitialized hands it to the mixers.
     {"music_boost",
      [](const std::string& value) {
        const int b = std::atoi(value.c_str());
@@ -262,7 +240,6 @@ const SettingKey kSettingKeys[] = {
      [](std::ostream& out) { WriteHudOpacity(out, PortDebug::kHudOpacityEnergy); }, false, "visor", "40"},
     {"crosshair_color",
      [](const std::string& value) {
-       // RRGGBB, or empty for the game's own colour.
        unsigned rgb = 0;
        sCrosshairCustomColor = value.size() == 6 && std::sscanf(value.c_str(), "%6x", &rgb) == 1;
        if (sCrosshairCustomColor) {
@@ -290,8 +267,6 @@ const SettingKey kSettingKeys[] = {
      [](const std::string& value) { PortThirdPerson::SetDistance(std::strtof(value.c_str(), nullptr)); },
      [](std::ostream& out) { out << PortThirdPerson::GetParams().distance; }, false, "2.5", "4"},
     {"third_person_shoulder",
-     // Every save writes every key, so files written before 69b52d4a3 hold the old defaults
-     // (shoulder 0.6, height 0.1), which put the crosshair on her pad: those move to the new ones.
      [](const std::string& value) {
        const float shoulder = std::strtof(value.c_str(), nullptr);
        PortThirdPerson::SetShoulder(shoulder == 0.6f ? PortThirdPerson::Params{}.shoulder : shoulder);
@@ -309,7 +284,6 @@ const SettingKey kSettingKeys[] = {
     BoolKey< &sRevealMap >("reveal_map"),
     {"map_pickups",
      [](const std::string& value) {
-       // Old hand-edited on/true/yes meant the all-pickups dots.
        const int mode = ParseBool(value) ? PortDebug::kMapPickups_All : std::atoi(value.c_str());
        sMapPickups = mode >= PortDebug::kMapPickups_Off && mode <= PortDebug::kMapPickups_Rooms
                          ? mode
@@ -350,7 +324,6 @@ const SettingKey kSettingKeys[] = {
      },
      [](std::ostream& out) { out << sWalkSpeed; }, false, "50", "200"},
     BoolKey< &sRevision100Compatibility >("revision_100_compatibility"),
-    // Normalised on the way in (NormalizeEmulatorFolder), so not sampled.
     {"emulator_folder", [](const std::string& value) { PortGci::SetEmulatorFolder(value); },
      [](std::ostream& out) { out << PortGci::EmulatorFolder(); }, false, nullptr, nullptr},
     {"share_emulator_card", [](const std::string& value) { PortGci::SetShareEmulatorCard(ParseBool(value)); },
@@ -376,7 +349,6 @@ const SettingKey kSettingKeys[] = {
      },
      [](std::ostream& out) { out << sBootLogos; }, false, "0", "2"},
     BoolKey< &sSaveStateHotkeys >("savestate_hotkeys"),
-    // Ask-and-wait defaults on, including profiles from the old opt-in behavior.
     BoolKey< &sQuickResume >("quick_resume_prompt_enabled"),
     BoolKey< &sSaveStateRoomState >("savestate_room_state"),
     {"fov",
@@ -418,8 +390,6 @@ const SettingKey kSettingKeys[] = {
      [](std::ostream& out) { WriteBool(out, sOpenGles); }, false, "1", "0"},
     {"graphics_backend",
      [](const std::string& value) {
-       // An unknown value keeps what is already there (the default, Auto, at
-       // startup), so a hand-edited or older file never breaks the start.
        PortDebug::EGraphicsBackend parsed = sGraphicsBackend;
        if (PortDebug::ParseGraphicsBackend(value, parsed)) {
          sGraphicsBackend = parsed;
@@ -496,7 +466,6 @@ const SettingKey kSettingKeys[] = {
      },
      [](std::ostream& out) { out << sLiveSplitAddress; }, false, "127.0.0.1:16834", "localhost:1"},
     BoolKey< &sLiveSplitSplitUpgrades >("livesplit_split_upgrades"),
-    // Not "discord": 0.16.0 saved discord=0 for everyone while it was opt-in.
     BoolKey< &sDiscord >("discord_presence"),
     BoolKey< &sUpdateCheck >("update_check"),
     BoolKey< &sModsEnabled >("mods"),
@@ -511,6 +480,14 @@ const SettingKey kSettingKeys[] = {
      [](std::ostream& out) { WriteBool(out, PortEchoesSuits::FirstPersonCannonShown()); }, false, "0", "1"},
     {"echoes_dark_samus", [](const std::string& value) { PortEchoesSuits::SetPlayAsDarkSamus(ParseBool(value)); },
      [](std::ostream& out) { WriteBool(out, PortEchoesSuits::PlayAsDarkSamus()); }, false, "0", "1"},
+    {"dread_suit_override",
+     [](const std::string& value) {
+       PortDreadSamus::SuitOverride o = PortDreadSamus::SuitOverride::Auto;
+       PortDreadSamus::ParseSuitOverride(value.c_str(), o);
+       PortDreadSamus::SetSuitOverride(o);
+     },
+     [](std::ostream& out) { out << PortDreadSamus::SuitOverrideName(PortDreadSamus::GetSuitOverride()); }, false,
+     "power", "auto"},
     BoolKey< &sVsyncEnabled >("vsync"),
     BoolKey< &sFullscreen >("fullscreen"),
     BoolKey< &sOverlayWindowed >("overlay_windowed"),
@@ -591,7 +568,6 @@ const SettingKey kSettingKeys[] = {
      },
      [](std::ostream& out) { WriteBool(out, sSmoothFrames); }, false, "1", "0"},
     BoolKey< &sRoomGeoResident >("room_geo_gpu"),
-    // The old key, saved as 0 by everyone while it was off by default: only an explicit 1 counts.
     {"room_geo_resident", [](const std::string& value) { sRoomGeoResident = sRoomGeoResident || ParseBool(value); },
      nullptr, false, nullptr, nullptr},
     {"room_geo_min_px",
@@ -603,11 +579,8 @@ const SettingKey kSettingKeys[] = {
     {nullptr, nullptr, [](std::ostream& out) { PortInput::WriteControlSettings(out); }, false, nullptr, nullptr},
     BoolKey< &sInvulnerable >("invulnerable"),
     BoolKey< &sPhazonBeamCheat >("cheat_phazon_beam"),
-    // Not "log_file": builds from before the log was on by default wrote
-    // log_file=0 into every settings file, which kept it off after an update.
     BoolKey< &sLogFile >("logging"),
     {nullptr, nullptr, [](std::ostream& out) { PortInput::WriteGameplaySettings(out); }, false, nullptr, nullptr},
-    // Its own JSON text (PortRandoGen::SettingsText), so not sampled here.
     {"rando_settings",
      [](const std::string& value) {
        PortRandoGen::Settings parsed;
@@ -640,7 +613,6 @@ const SettingKey kSettingKeys[] = {
      [](std::ostream& out) { out << (GXPortGetPerformance() != 0 ? 1 : 0); }, true, "1", "0"},
 };
 
-// False for a key nothing reads.
 bool ApplyStoredSetting(const std::string& key, const std::string& value) {
   if (PortVr::ApplyVrSetting(key, value)) { return true; }
   if (PortInput::ApplySetting(key, value)) {
@@ -655,8 +627,6 @@ bool ApplyStoredSetting(const std::string& key, const std::string& value) {
   return false;
 }
 
-// Applies the key=value lines of a settings file. Only whole-line comments:
-// values are written raw, and a path may contain '#'.
 void ApplySettingsText(std::istream& text) {
   sLegacyDynamicRes = -1;
   sDynamicResRead = false;
@@ -681,7 +651,6 @@ void ApplySettingsText(std::istream& text) {
   }
 }
 
-// key=value lines of a settings text, comments skipped.
 std::map< std::string, std::string > SettingsValues(const std::string& text) {
   std::map< std::string, std::string > values;
   std::istringstream lines(text);
@@ -695,7 +664,7 @@ std::map< std::string, std::string > SettingsValues(const std::string& text) {
   return values;
 }
 
-} // namespace
+}
 
 namespace DebugUi {
 
@@ -713,7 +682,6 @@ std::map<std::string, std::string> SettingValues(std::istream& in) {
   return values;
 }
 
-// The settings file's text, as written by SaveSettings and copied into the log.
 std::string SettingsText() {
   std::ostringstream file;
   file << "# Metroid Prime native port settings. Written by the F1 debug overlay.\n";
@@ -744,8 +712,6 @@ void LoadSettings() {
     return;
   }
   PortLog::Write("metroid_prime_port: loaded settings from %s\n", path.c_str());
-  // Preserve file order for legacy aliases and input migrations; track the final
-  // value of each key separately for the launcher's live-change comparison.
   const std::string text((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
   std::istringstream apply(text);
   ApplySettingsText(apply);
@@ -757,7 +723,6 @@ void LoadSettings() {
   sSettingsFileTime = std::filesystem::file_time_type::min();
 }
 
-// Paths in the log keep only their file name: the folders say nothing about a bug.
 std::string LoggedSettingValue(const std::string& key, const std::string& value) {
   if (key == "disc_path" || key == "remastered_nsp" || key == "remastered_keys") {
     const size_t slash = value.find_last_of("/\\");
@@ -766,7 +731,6 @@ std::string LoggedSettingValue(const std::string& key, const std::string& value)
   return value;
 }
 
-// The settings last copied into the log; SaveSettings logs what changed since.
 std::map< std::string, std::string > sLoggedSettings;
 bool sSettingsLogged = false;
 
@@ -790,7 +754,6 @@ void LogSettingChanges(const std::string& text) {
   sLoggedSettings = std::move(values);
 }
 
-// Settings an MP_* variable changed this run: key -> (file value, override value).
 std::map< std::string, std::pair< std::string, std::string > > sEnvOverrides;
 
 void NoteEnvOverrides(const std::string& fileText) {
@@ -803,9 +766,6 @@ void NoteEnvOverrides(const std::string& fileText) {
   }
 }
 
-// The text to store: a setting still at its MP_* override keeps the file's
-// value, so a per-run variable (MP_ORIGINAL=1 in a launcher) never becomes a
-// saved setting when something else is saved. One changed since is stored.
 std::string StoredSettingsText() {
   std::string text = SettingsText();
   if (sEnvOverrides.empty()) {
@@ -836,8 +796,6 @@ void SaveSettings() {
   LogSettingChanges(SettingsText());
   const std::string text = StoredSettingsText();
   const std::string path = SettingsFilePath();
-  // Port: the text is written to a temporary file that replaces the old one, so an
-  // app killed mid-write (Android) keeps the previous settings.
   const std::filesystem::path target = PortPaths::detail::FromUtf8(path);
   std::filesystem::path temporary = target;
   temporary += ".tmp";
@@ -849,14 +807,11 @@ void SaveSettings() {
       opened = true;
       out << text;
       out.flush();
-      // A failed close (a full disk can show up only there) must not replace the
-      // old file with a short one (upstream e52fd42b checks both too).
       out.close();
       written = !out.fail();
     }
   }
   if (opened && !written) {
-    // Nor may the in-place write below, which would truncate the old file.
     std::error_code ignored;
     std::filesystem::remove(temporary, ignored);
     PortLog::Write("metroid_prime_port: could not write settings to %s (write failed)\n", path.c_str());
@@ -867,7 +822,6 @@ void SaveSettings() {
     std::filesystem::rename(temporary, target, renameError);
   }
   if (!written || renameError) {
-    // A folder that refuses the temporary file or the rename: write in place.
     std::error_code ignored;
     std::filesystem::remove(temporary, ignored);
     std::ofstream out(target, std::ios::trunc);
@@ -892,19 +846,16 @@ void SaveSettings() {
   std::istringstream saved(text);
   std::lock_guard< std::mutex > lock(sSettingsFileMutex);
   sSettingsFileValues = SettingValues(saved);
-  // Not the time of this write: another program may write right after it, so
-  // the next poll reads the file and compares.
   sSettingsFileTime = std::filesystem::file_time_type::min();
 }
 
-} // namespace DebugUi
+}
 
 namespace PortDebug {
 
 int SettingsSelfTest() {
   int failures = 0;
   int sampled = 0;
-  // Each sampled key, through the file reader: both values must come back as written.
   for (const SettingKey& entry : kSettingKeys) {
     if (entry.key == nullptr || entry.write == nullptr || entry.sampleA == nullptr) {
       continue;
@@ -923,8 +874,6 @@ int SettingsSelfTest() {
       }
     }
   }
-  // Exercise the fork's settings through the same reader/writer as the new table.
-  // Otherwise a refactor can round-trip every desktop key while silently dropping VR.
   for (const char* key : {"vr_use_right_hand", "vr_room_scale", "vr_game_menu_screen_enabled"}) {
     for (const char* sample : {"0", "1"}) {
       std::istringstream line(std::string(key) + "=" + sample + "\n");
@@ -937,8 +886,6 @@ int SettingsSelfTest() {
       }
     }
   }
-  // Every line written is a key something reads, and reading the whole file
-  // back writes it unchanged.
   const std::string first = SettingsText();
   for (const auto& [key, value] : SettingsValues(first)) {
     if (!ApplySetting(key, value)) {
@@ -950,7 +897,6 @@ int SettingsSelfTest() {
   ApplySettingsText(again);
   const std::string second = SettingsText();
   if (second != first) {
-    // Both whole files: past PortLog's 2048-byte line, so straight to stderr.
     std::fprintf(stderr, "settings self-test: the file changes when read back\n%s\n---\n%s\n", first.c_str(),
                  second.c_str());
     ++failures;
@@ -960,4 +906,4 @@ int SettingsSelfTest() {
   return failures == 0 ? 0 : 1;
 }
 
-} // namespace PortDebug
+}

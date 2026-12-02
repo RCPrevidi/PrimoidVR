@@ -6,16 +6,15 @@
 
 class CDvdRequest {
 public:
-  virtual ~CDvdRequest() = 0;           // 8
-  virtual void WaitUntilComplete() = 0; // c
-  virtual bool IsComplete() = 0;        // 10
-  virtual void PostCancelRequest() = 0; // 14
-  virtual int GetMediaType() const = 0; // 18
+  virtual ~CDvdRequest() = 0;
+  virtual void WaitUntilComplete() = 0;
+  virtual bool IsComplete() = 0;
+  virtual void PostCancelRequest() = 0;
+  virtual int GetMediaType() const = 0;
 #ifdef TARGET_PC
-  // Port: bytes the read delivered, or -1 for a request that cannot come up short.
   virtual int PortTransferred() { return -1; }
-  // Port: the read ended cancelled, so its buffer holds nothing.
   virtual bool PortCancelled() { return false; }
+  virtual void PortPrioritize() {}
 #endif
 };
 
@@ -32,6 +31,7 @@ public:
 #ifdef TARGET_PC
   int PortTransferred();
   bool PortCancelled();
+  void PortPrioritize();
 #endif
 
   DVDFileInfo* FileInfo() { return &mFileInfo; }
@@ -52,4 +52,4 @@ private:
   uint x4_dmaReq;
 };
 
-#endif // _CDVDREQUEST
+#endif

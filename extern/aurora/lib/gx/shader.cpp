@@ -41,9 +41,6 @@ using namespace std::string_view_literals;
 namespace {
 constexpr Module Log{"aurora::gfx::gx"};
 
-// Position of a mandatory anchor in the generated WGSL. A missing one means the text it patches changed under
-// us; abort naming it rather than let replace/insert(npos) throw inside the noexcept source builder.
-// last = search from the end (rfind).
 size_t find_anchor(const std::string& source, std::string_view what, bool last = false) {
   const size_t at = last ? source.rfind(what) : source.find(what);
   if (at == std::string::npos) {
@@ -52,30 +49,17 @@ size_t find_anchor(const std::string& source, std::string_view what, bool last =
   return at;
 }
 
-// The inventory visor kinds (36: Remastered's coloured coverage glass 4c37625c, 37: the visor backlight 17dd0a37).
-// The scalar expressions the shader emits, over the lets it declares: inv_ba = BCLR.a, inv_da = DIFC.a, inv_c = COVG,
-// inv_b = BCLR.rgb x DIFC.rgb (per channel), inv_a = the opacity. Exported (inventory_visor_expr) so the tests run
-// the very text the shader contains.
 constexpr std::string_view InvAlphaExpr = "clamp(inv_ba * inv_ba * inv_da, 0.0, 1.0)";
-// MFC0 on (O2, One / InvSrc1Color): the scene keeps 1 - C + C b (1 - A).
 constexpr std::string_view InvWeightExpr = "vec3f(1.0 - inv_c) + inv_c * inv_b * (1.0 - inv_a)";
 
-// Adreno 730 (Vulkan, driver V@0615.98) drops every GX draw whose fragment shader reads a
-// varying when load_word branches on arrayLength, so the world renders black (issue #7).
-// An Adreno 710 shows the same black world on some drivers. A clamp works there; it only
-// differs from the branch on out-of-range reads, so Auto takes it for every Adreno 7xx.
-// The bug needs the game's draw state (a standalone self-test of the same shader passes),
-// so there is no probe for it.
 bool clamp_storage_loads() noexcept {
   static const bool clamp = [] {
-    // MP_STORAGE_CLAMP=1/0 forces it on/off; unset = Vulkan on an Adreno 7xx.
     if (const char* force = std::getenv("MP_STORAGE_CLAMP"); force != nullptr && *force != '\0') {
       return *force == '1';
     }
     if (webgpu::g_backendType != wgpu::BackendType::Vulkan) {
       return false;
     }
-    // Device names look like "Adreno (TM) 730": the model is the first number after "Adreno".
     const std::string_view device{webgpu::g_adapterInfo.device};
     const size_t adreno = device.find("Adreno");
     if (adreno == std::string_view::npos) {
@@ -106,7 +90,6 @@ std::string_view chan_comp(GXTevColorChan chan) noexcept {
 bool is_alpha_bump_channel(GXChannelID id) noexcept { return id == GX_ALPHA_BUMP || id == GX_ALPHA_BUMPN; }
 
 std::string tev_mask_expr(const std::string& value, u32 mask) {
-  // t_IndTexCoord is already expanded into the 0..255 indirect sample domain.
   return fmt::format("(f32(u32({}) & 0x{:X}u) / 255.0)", value, mask);
 }
 
@@ -193,7 +176,6 @@ std::string color_arg_reg(GXTevColorArg arg, size_t stageIdx, const ShaderConfig
     return fmt::format("vec3f(sampled{}.{})", stageIdx, chan_comp(swap.alpha));
   }
   case GX_CC_RASC: {
-    // CHECK(stage.channelId != GX_COLOR_NULL, "unmapped color channel for stage {}", stageIdx);
     if (stage.channelId == GX_COLOR_ZERO || stage.channelId == GX_COLOR_NULL) {
       return "vec3f(0.0)";
     }
@@ -209,7 +191,6 @@ std::string color_arg_reg(GXTevColorArg arg, size_t stageIdx, const ShaderConfig
     return fmt::format("rast{}.{}{}{}", idx, chan_comp(swap.red), chan_comp(swap.green), chan_comp(swap.blue));
   }
   case GX_CC_RASA: {
-    // CHECK(stage.channelId != GX_COLOR_NULL, "unmapped color channel for stage {}", stageIdx);
     if (stage.channelId == GX_COLOR_ZERO || stage.channelId == GX_COLOR_NULL) {
       return "vec3f(0.0)";
     }
@@ -315,7 +296,6 @@ std::string alpha_arg_reg(GXTevAlphaArg arg, size_t stageIdx, const ShaderConfig
     return fmt::format("sampled{}.{}", stageIdx, chan_comp(swap.alpha));
   }
   case GX_CA_RASA: {
-    // CHECK(stage.channelId != GX_COLOR_NULL, "unmapped color channel for stage {}", stageIdx);
     if (stage.channelId == GX_COLOR_ZERO || stage.channelId == GX_COLOR_NULL) {
       return "0.0";
     }
@@ -570,7 +550,6 @@ AlphaCompareExpr alpha_compare_xnor(const AlphaCompareExpr& lhs, const AlphaComp
   return {fmt::format("({} == {})", lhs.expr, rhs.expr), -1};
 }
 
-// ref is the pipeline's (pipeline_alpha_ref): AlphaRefUniform reads it from alpha_ref.x (comp0) or .y.
 AlphaCompareExpr alpha_compare(GXCompare comp, u32 ref, char slot) {
   const auto iref = ref == AlphaRefUniform ? fmt::format("ubuf.alpha_ref.{}", slot) : fmt::format("{}u", ref);
   switch (comp) {
@@ -606,7 +585,6 @@ AlphaCompareExpr alpha_compare(GXCompare comp, u32 ref, char slot) {
   }
 }
 
-// When the alpha compare drops a pixel, in terms of alphaCompare (the alpha as 0-255).
 AlphaCompareExpr alpha_compare_discard(const ShaderConfig& config) {
   const auto comp0 = alpha_compare(config.alphaCompare.comp0, config.alphaCompare.ref0, 'x');
   const auto comp1 = alpha_compare(config.alphaCompare.comp1, config.alphaCompare.ref1, 'y');
@@ -650,21 +628,12 @@ std::string vtx_attr(const ShaderConfig& config, GXAttr attr) {
       return fmt::format("{}u", config.currentPnMtx);
     }
     if (attr == GX_VA_NRM) {
-      // Default normal
       return "vec3f(1.0, 0.0, 0.0)"s;
     }
     if (attr == GX_VA_CLR0 || attr == GX_VA_CLR1) {
-      // A channel reading a colour the vertices don't carry gets opaque white, as Dolphin's
-      // missing colour value does (0xFFFFFFFF). The game sets only GX_COLOR1's control for its
-      // modulation channel (CGX::FlushState), so GX_ALPHA1 keeps GXInit's GX_SRC_VTX source, and
-      // a zero there made every modulated particle (boost ball glow, coloured inner glows)
-      // invisible.
       return "vec4f(1.0, 1.0, 1.0, 1.0)"s;
     }
     if (attr >= GX_VA_TEX0 && attr <= GX_VA_TEX7) {
-      // A texgen reading a UV set the vertices don't carry (seen with a mod model): draw
-      // it with zero UVs rather than abort the game. Shaders are cached, so this logs once
-      // per shader.
       Log.warn("unmapped vtx attr {} (texcoord {}), using zero UVs", underlying(attr), attr - GX_VA_TEX0);
       return "vec2f(0.0, 0.0)"s;
     }
@@ -704,9 +673,6 @@ constexpr std::array<std::string_view, GX_CA_ZERO + 1> TevAlphaArgNames{
 
 auto fetch_fixed16_attr(std::string_view fetchFn, const AttrConfig& mapping, std::string_view buf,
                         std::string_view offs, bool le) -> std::string {
-  // Some Adreno drivers appear sensitive to generated shaders that route 2- and
-  // 3-component fixed-16 vertex attributes through reusable vector fetch helpers.
-  // Emitting scalar component fetches at the call site avoids observed artifacts.
   if (mapping.cnt == 2) {
     const auto comp0 = fmt::format("{}_1(&{}, {} + 0u, {}u, {})", fetchFn, buf, offs, mapping.frac, le);
     const auto comp1 = fmt::format("{}_1(&{}, {} + 2u, {}u, {})", fetchFn, buf, offs, mapping.frac, le);
@@ -765,7 +731,6 @@ struct AttrAddress {
   bool le;
 };
 
-// Immediates cannot contain arrays, so array_start is packed as three vec4u.
 std::string imm_array_start(GXAttr attr) noexcept {
   const u32 idx = attr - GX_VA_POS;
   return fmt::format("imm.array_start{}.{}", idx / 4, "xyzw"[idx % 4]);
@@ -784,8 +749,6 @@ auto attr_address(const AttrConfig& mapping, GXAttr attr, std::string_view vidx,
                         imm_array_start(attr), vidx, vtxStride, dlOffset, mapping.stride, within),
             "abuf"sv, mapping.le};
   }
-  // Direct data is big-endian as the game wrote it, or an array element the FIFO
-  // processor inlined (GXState::deindexVertices) in that array's order
   return {fmt::format("imm.vtx_start + {} * {}u + {}u", vidx, vtxStride, dlOffset + within), "vbuf"sv, mapping.le};
 }
 
@@ -846,7 +809,6 @@ auto attr_load(const ShaderConfig& config, GXAttr attr, std::string_view vidx) -
     return posLoad;
   }
   case GX_VA_NRM:
-    // NBT: normal only here; binormal/tangent loaded via attr_load_nbt_slice
     if (mapping.cnt > 3) {
       auto nrmMapping = mapping;
       nrmMapping.cnt = 3;
@@ -879,7 +841,7 @@ enum class NbtSlice : u8 {
   N,
   B,
   T,
-  B1, // GX_NRM_NBT5 only: the second tangent frame
+  B1,
   T1,
 };
 
@@ -1002,9 +964,6 @@ auto lighting_func(const ShaderConfig& config, const ColorChannelConfig& cc, u8 
                      alpha ? "a"sv : ""sv);
 }
 
-// The state of one pbr_func run: the prologue's locals and the strings the sections below build on.
-// pbr_func runs the sections in order; each appends to layer, kinds, liquid and normal exactly as the
-// single function it was split from did.
 struct PbrGen {
   PbrGen(const ShaderConfig& config, const ShaderInfo& info, std::string& vtxOutAttrs, std::string& vtxXfrAttrs,
          size_t& vtxOutIdx, std::string_view vidx)
@@ -1041,7 +1000,7 @@ struct PbrGen {
   std::string base, orm;
   std::string alphaTint, diffTint, vtint;
   std::string normalXy;
-  std::string normalXy2; // a layered shader's second normal map
+  std::string normalXy2;
   std::string layer;
   std::string kinds;
   std::string liquid;
@@ -1092,9 +1051,6 @@ bool PbrGen::setup() {
     return false;
   }
   lit = info.lightingEnabled && cc.lightingEnabled;
-  // The game's projected shadow (CCubeMaterial's model shadow) takes the first stage:
-  // channel 1, lit by the shadow-casting light alone, times the shadow map. That light
-  // is then summed with channel 0's lights, scaled by the map's sample.
   shadowed = config.tevStageCount > 2 && config.tevStages[0].channelId == GX_COLOR1A1 &&
                         config.tevStages[0].texMapId != GX_TEXMAP_NULL &&
                         config.tevStages[0].texCoordId != GX_TEXCOORD_NULL &&
@@ -1110,8 +1066,6 @@ bool PbrGen::setup() {
   if (mapStage[0] == -1) {
     return false;
   }
-  // GXSetPBRCostTest: 1 flat, 2 no lights, 3 no ambient volume, 4 no reflection cube, 5 no
-  // normal maps, 6 no metal/roughness and emissive maps, 7 flat with every map read.
   costTest = config.pbr - 1;
   if (costTest == 5) {
     mapStage[2] = -1;
@@ -1119,16 +1073,11 @@ bool PbrGen::setup() {
     mapStage[1] = -1;
     mapStage[3] = -1;
   }
-  // Kind 47 (Remastered's frozen-enemy icy material) samples its maps at coordinates of its own
-  // (see icy below), so its normal map does not go through the generic tangent-space path.
   icy = config.pbrKind == PbrKind::Icy && mapStage[1] != -1 && mapStage[2] != -1 && config.lineMode == 0;
   icyNormalStage = icy ? mapStage[2] : -1;
   if (icy) {
     mapStage[2] = -1;
   }
-  // Glass (kind 8) also samples map 7, a copy of what is behind it on screen. The
-  // shadow's stage samples map 7 too, so a shadowed surface goes without.
-  // 3c66aaef (layered + MNMP) binds its macro normal as map 7, which is not a scene copy.
   layeredMacro = mapStage[4] != -1 && mapStage[7] != -1 && (config.pbrKind == PbrKind::Standard || config.pbrKind == PbrKind::DecalCut);
   screen = false;
   for (int i = 0; i < config.tevStageCount && !shadowed && !layeredMacro; ++i) {
@@ -1145,19 +1094,10 @@ void PbrGen::vertexOutputs() {
   vtxOutAttrs += fmt::format("\n    @location({}) pbr_nrm: vec3f,", vtxOutIdx++);
   vtxXfrAttrs += icy ? "\n    out.pbr_pos = icy_vpos;\n    out.pbr_nrm = icy_vnrm;"
                      : "\n    out.pbr_pos = mv_pos;\n    out.pbr_nrm = mv_nrm;";
-  // The backlight's height fade of a skinned draw, from the bind pose (see bind_pos_active):
-  // saturate(bind y * scale + offset), or -1 where the draw has none.
   vtxOutAttrs += fmt::format("\n    @location({}) pbr_bty: f32,", vtxOutIdx++);
   vtxXfrAttrs += "\n    out.pbr_bty = pbr_bind_y;";
-  // A model with vertex tangents (the NBT normal array: N, B, T) shades its normal maps with
-  // Remastered's frame: T and the handedness w (B = w * cross(N, T), so w is the sign of
-  // dot(cross(N, T), B)). Without them the frame comes from the screen derivatives below.
-  // GX_NRM_NBT5 adds a second frame (B1, T1) for the layered shaders A978D507 and D363D694,
-  // whose second normal map has a tangent stream of its own (TANGENT_1).
   tangents2 = config.attrs[GX_VA_NRM].attrType != GX_NONE && config.attrs[GX_VA_NRM].cnt == 15;
   tangents = tangents2 || (config.attrs[GX_VA_NRM].attrType != GX_NONE && config.attrs[GX_VA_NRM].cnt == 9);
-  // Remastered's vertex shaders (static and skinned) multiply the handedness by the sign of
-  // the model-view determinant, so a mirrored model keeps its bitangent (0 for a flat matrix).
   if (tangents) {
     vtxXfrAttrs += "\n    let pbr_mv = ubuf.postex_mtx[in_pnmtxidx];"
                    "\n    let pbr_mvsign = sign(dot(pbr_mv[0].xyz, cross(pbr_mv[1].xyz, pbr_mv[2].xyz)));";
@@ -1180,21 +1120,12 @@ void PbrGen::vertexOutputs() {
         "\n    out.pbr_tan = vec4f(pbr_vtv, pbr_mvsign * select(-1.0, 1.0, dot(cross(in_nrm, pbr_vt), pbr_vb) >= 0.0));",
         attr_load_nbt_slice(config, NbtSlice::B, vidx), attr_load_nbt_slice(config, NbtSlice::T, vidx));
   }
-  // A vertex colour is the surface's tint where the material says so (mode 4), whatever
-  // the channel does with it: the game points an unlit channel at its material register,
-  // which would lose it. A retail model's colours are not a tint.
-  // A special surface (the kind in pbr_layer.y, built into the shader as ShaderConfig::pbrKind
-  // so the other kinds' code drops out) reads the colour its own way, tint or not.
-  // The beam glow (kind 9) has no colourless variant in Remastered: a gun without colours
-  // (the inventory and cinematic ones) reads the missing attribute's default, (0,0,0,1)
-  // (inferred; kb topic/gun-beam-glow-no-vtxcolor.md).
   vclr = config.pbrKind == PbrKind::GunGlow ? "vec4f(0.0, 0.0, 0.0, 1.0)" : "vec4f(1.0)";
   if (config.pbrKind == PbrKind::RouteHologram) vclr = "vec4f(2.0, 2.0, 2.0, 1.0)";
   if (config.attrs[GX_VA_CLR0].attrType != GX_NONE) {
     vtxOutAttrs += fmt::format("\n    @location({}) pbr_vclr: vec4f,", vtxOutIdx++);
     vtxXfrAttrs += fmt::format("\n    out.pbr_vclr = {};", vtx_attr(config, GX_VA_CLR0));
     if (config.pbrKind == PbrKind::RouteHologram) {
-      // 5586D988 VS000: decode before interpolation, not in the fragment shader.
       vtxXfrAttrs += fmt::format("\n    out.pbr_vclr = vec4f(2.0 * pow(abs({0}.rgb), vec3f(2.2)), {0}.a);",
                                 vtx_attr(config, GX_VA_CLR0));
     }
@@ -1202,18 +1133,12 @@ void PbrGen::vertexOutputs() {
     tintAlpha = " * pbr_vc.a";
     vclr = "in.pbr_vclr";
     if (config.pbrKind == PbrKind::HoloGlassB) {
-      // E2644678's VS002 decodes the vertex colour per vertex (kb material/e2644678.md).
       vtxOutAttrs += fmt::format("\n    @location({}) pbr_v5e: vec4f,", vtxOutIdx++);
       vtxXfrAttrs += fmt::format("\n    out.pbr_v5e = vec4f(2.0 * pow(abs({0}.rgb), vec3f(2.2)), {0}.a);",
                                  vtx_attr(config, GX_VA_CLR0));
     }
   }
   if (config.pbrKind == PbrKind::ThermalHeatMask) {
-    // c928a6c5's vertex stage takes the heat per vertex (kb material/c928a6c5.md): with r the
-    // colour's red, c0 = CCH0 and c1 = CCH1 (shield rows 0-1),
-    //   o = (h + s (1 - h)) c0.y, h = r c0.x, s = clamp(c0.z c1.y, 0, 1) r,
-    // quadratic in r once the gun's heat (c1.y) is up, so it is interpolated, not r. A model
-    // without colours reads the missing attribute's default red, 0 (as kind 9's).
     vtxOutAttrs += fmt::format("\n    @location({}) pbr_vthm: f32,", vtxOutIdx++);
     vtxXfrAttrs += fmt::format(
         "\n    let pbr_thr = {};"
@@ -1223,13 +1148,9 @@ void PbrGen::vertexOutputs() {
         config.attrs[GX_VA_CLR0].attrType != GX_NONE ? vtx_attr(config, GX_VA_CLR0) + ".r" : std::string("0.0"));
   }
   if (config.pbrKind == PbrKind::HoloGlassB) {
-    // And takes the depth factor per vertex: the near plane over the view depth, capped by
-    // vp_c1[0].x (shield row 4 y and z).
     vtxOutAttrs += fmt::format("\n    @location({}) pbr_vxe: f32,", vtxOutIdx++);
     vtxXfrAttrs += "\n    out.pbr_vxe = min(abs(ubuf.pbr_shield[4].y / min(mv_pos.z, -1e-3)), ubuf.pbr_shield[4].z);";
   }
-  // The baked lightmap's UVs (GXSetPBRLightmapAttr), which populate_pipeline_config sets only when the vertices
-  // carry them.
   const auto lightmapAttr = static_cast<GXAttr>(config.pbrLightmapAttr);
   lightmapUsed = lightmapAttr != GX_VA_NULL && config.attrs[lightmapAttr].attrType != GX_NONE;
   if (lightmapUsed) {
@@ -1237,12 +1158,7 @@ void PbrGen::vertexOutputs() {
     vtxXfrAttrs += fmt::format("\n    out.pbr_lmuv = {};", vtx_attr(config, lightmapAttr));
   }
 
-  // A second layer (maps 4-6: base, MR, normal) over the first. The vertex alpha says
-  // where, and the two base maps' alphas are heights that decide which layer shows
-  // through first across the edge: this is Remastered's blend.
   layered = mapStage[4] != -1;
-  // The fragment's screen position, for everything below that reads the screen copy (map 7): the
-  // layered block's glass/holo/field/shield branches, kind 34, and kinds 23/30. Declared once here.
   if (screen && (layered || config.pbrKind == PbrKind::DualGlass || config.pbrKind == PbrKind::InventoryGlass ||
                  ((config.pbrKind == PbrKind::RefractGlass || config.pbrKind == PbrKind::RefractGlassB) && mapStage[2] != -1))) {
     vtxOutAttrs += fmt::format("\n    @location({}) pbr_scr: vec4f,", vtxOutIdx++);
@@ -1253,10 +1169,6 @@ void PbrGen::vertexOutputs() {
 void PbrGen::baseMaps() {
   base = sampled(0, "");
   orm = sampled(1, "vec4f(1.0, 0.6, 0.0, 1.0)");
-  // Kind 10, lit glass drawn premultiplied (One, InvSrcAlpha): the opacity scales only the
-  // diffuse light, so the reflection and the glow are not dimmed with it.
-  // Kinds 36/37 (inventory visor): BCLR x DIFC is the albedo and BCLR.a^2 x DIFC.a the opacity, explicit (no TEV
-  // alpha, no vertex alpha, no generic fade). Kind 36 premultiplies the diffuse by it, like kind 34.
   inventory = (config.pbrKind == PbrKind::InventoryGlass || config.pbrKind == PbrKind::InventoryAdd) && mapStage[0] != -1 && !layered;
   alphaTint = inventory ? std::string() : tintAlpha;
   diffTint =
@@ -1264,10 +1176,6 @@ void PbrGen::baseMaps() {
       : (config.pbrKind == PbrKind::PremulGlass || config.pbrKind == PbrKind::DualGlass)
           ? fmt::format("{} * ({}{})", tint, layered ? "1.0" : "prev.a", tintAlpha)
           : tint;
-  // Remastered's diffuse vertex colour (MFVC) is decoded in its vertex shader as
-  // 2 |c|^2.2 (alpha raw), so a white vertex doubles the diffuse: 882014ee, f22feb5b,
-  // the layered 7248969b/a978d507, 11b30369 and every kShaderTints shader. Only the premultiplied
-  // glass 941068bf/bcc73459 keep the colour raw (mode bit 524288).
   vtint =
       "select(vec4f(2.0 * pow(abs(pbr_vraw.rgb), vec3f(2.2)), pbr_vraw.a), pbr_vraw, pbr_rawv)";
   normalXy = mapStage[2] == -1 ? std::string() : fmt::format("sampled{}.rg", mapStage[2]);
@@ -1332,10 +1240,6 @@ void PbrGen::layerPrologue() {
           pbr_vc = vec4f(2.0 * pow(abs(pbr_vraw.rgb), vec3f(2.2)) * ubuf.pbr_backlight.rgb, pbr_vraw.a);
       }})""",
                                   vclr, vtint);
-  // A cut-out pixel (grass, leaves) that the alpha compare drops is dropped here instead of
-  // after the shading. The compare sees prev.a times the vertex alpha unless a height blend,
-  // ColorUnlit or a glow mode changes it (pbr_alpha below), and a layered surface's alpha is
-  // its own.
   if (config.alphaCompare && mapStage[4] == -1) {
     const auto discard = alpha_compare_discard(config);
     if (discard.constant == -1) {
@@ -1347,13 +1251,8 @@ void PbrGen::layerPrologue() {
                            tintAlpha, discard.expr);
     }
   }
-  // Only a cutout's config (pbrCut) has the cut tests: elsewhere pbr_cut is false and the discard
-  // would only force late depth. Without the marker the config has no cut caster either.
   const bool cutTests = config.pbrCut && mapStage[4] == -1;
   if (cutTests && config.pbrKind == PbrKind::DecalCut) {
-    // The decal cutouts (kind 24: e538b757, 42fe2ed0): t = clamp((A - 0.5 + c) / 2c), cut where t²(3 - 2t) < 0.25,
-    // with c = CCH0.x = 0.5 on all of them, so t = A. A is the alpha map's red (42fe2ed0's TCH0, map 3), else
-    // the base alpha squared; no vertex alpha.
     layer += fmt::format(R"""(
       let pbr_dca = clamp({}, 0.0, 1.0);
       if (pbr_cut && pbr_dca * pbr_dca * (3.0 - 2.0 * pbr_dca) < 0.25) {{
@@ -1362,11 +1261,6 @@ void PbrGen::layerPrologue() {
       //@CUT_END)""",
                          mapStage[3] != -1 ? fmt::format("sampled{}.r", mapStage[3]) : "prev.a * prev.a"s);
   } else if (cutTests) {
-    // Remastered's cutout (mode 512): the filtered base alpha squared against 0.25. The
-    // DepthOnly caster (93e0c484, 0b2e072b) multiplies by c3[0].w = DIFC.w = 1 and has no
-    // vertex colour, so the caster test (up to the marker) has no vertex alpha. The colour
-    // pass also multiplies by the raw vertex alpha on tinted shaders (pbr_vc.a is 1
-    // otherwise); that second test discards a superset since vc.a <= 1.
     layer += R"""(
       if (pbr_cut && prev.a * prev.a < 0.25) {
           discard;
@@ -1381,8 +1275,6 @@ void PbrGen::layerPrologue() {
 
 std::optional<std::string> PbrGen::flatShader() {
   if (costTest == 1 || costTest == 7) {
-    // The base map, shaded by the facing only, and nothing else. Test 7 keeps the other
-    // maps' reads alive with a weight too small to see.
     std::string maps;
     for (int map = 1; costTest == 7 && map < 7; ++map) {
       if (mapStage[map] != -1) {
@@ -1403,11 +1295,6 @@ std::optional<std::string> PbrGen::flatShader() {
 void PbrGen::tangentFrame() {
   const bool framed = mapStage[2] != -1 || layered;
   if (framed) {
-    // Cotangent frame (Schüler): pbr_t and pbr_b are the directions U and V grow in. WebGPU's
-    // framebuffer Y runs down, so the Y derivatives are negated to get GL's (view space Y up)
-    // orientation. The frame is built on the stored normal: seen from behind, the screen's
-    // handedness flips with the winding, so the turned-round normal of a back copy gives the
-    // front's own T and B (a LITS back, which shades with the turned-back normal, keeps them).
     layer += fmt::format(R"""(
       let pbr_dp1 = dpdx(in.pbr_pos);
       let pbr_dp2 = -dpdy(in.pbr_pos);
@@ -1420,9 +1307,6 @@ void PbrGen::tangentFrame() {
       let pbr_tlen = max(dot(pbr_t0, pbr_t0), dot(pbr_b0, pbr_b0));)""",
                          underlying(config.tevStages[mapStage[mapStage[2] != -1 ? 2 : 0]].texCoordId));
     if (tangents) {
-      // Remastered's vertex frame: T normalised (not made orthogonal to N), B = cross(N, T) * w,
-      // given the derivative frame's length (every consumer scales by 1 / sqrt(pbr_tlen)) and
-      // its orientation: B against V (n = t * x - b * y).
       layer += R"""(
       let pbr_tu = normalize(in.pbr_tan.xyz);
       let pbr_tsc = sqrt(pbr_tlen);
@@ -1445,11 +1329,6 @@ void PbrGen::tangentFrame() {
 void PbrGen::icySurface() {
   kinds = "\n      var pbr_kglow = vec3f(0.0);\n      var pbr_kns = 1.0;\n      var pbr_knoise = 0.0;";
   if (icy) {
-    // Kind 47, RenderIcy's fragment stage (Remastered shader 004_0), worked in Remastered's world
-    // space R = (-x, z, y) of the game's: pbr_shield[4..6] turn view space into the game's world.
-    // The normal map (NMAP) and METL are read at 8x the model's coordinates; TCH0 at 0.2x, pushed
-    // along the view by METL's AO times CCH0.w (pbr_shield[2]). CCH1 (pbr_shield[3]) tints it.
-    // The tilted normal is not renormalised, as in the binary.
     const auto mapOf = [&](int stage) { return underlying(config.tevStages[stage].texMapId); };
     kinds += fmt::format(R"""(
       let icy_s4 = ubuf.pbr_shield[4].xyz;
@@ -1484,8 +1363,6 @@ void PbrGen::icySurface() {
 
 void PbrGen::layeredKinds1() {
   if (layered) {
-    // Kind 1 lays the second layer on what faces up: the weight is the first layer's own
-    // normal along world up, lifted by the vertex alpha.
     std::string first = "\n              var pbr_n1 = pbr_ng;";
     if (mapStage[2] != -1) {
       first += fmt::format(R"""(
@@ -1498,10 +1375,6 @@ void PbrGen::layeredKinds1() {
                            mapStage[2]);
     }
     const auto& inner = config.tevStages[mapStage[4]];
-    // Kind 4 sees map 4 inside the surface: where the view ray is once it has gone the
-    // base map's alpha deep, in one unclamped step. Remastered's basis is T and
-    // normalize(cross(N, T)) without the handedness (V runs against it, hence the minus).
-    // The sample is taken whatever the kind, as one in a branch has no derivatives.
     parallaxBasis =
         tangents ? "vec2f(dot(pbr_tu, in.pbr_pos), -dot(normalize(cross(pbr_ngs, pbr_tu)), in.pbr_pos))"
                  : "vec2f(dot(pbr_t * inverseSqrt(max(dot(pbr_t, pbr_t), 1e-30)), in.pbr_pos),\n"
@@ -1512,7 +1385,6 @@ void PbrGen::layeredKinds1() {
           "pbr_poff = {1} * ({0}.a * ubuf.pbr_param.w / dot(pbr_ng, in.pbr_pos));", base, parallaxBasis);
       if (!tangents) parallaxOffset = "if (pbr_tlen > 1e-24) {\n          " + parallaxOffset + "\n      }";
     }
-    // Kind 1 (and 26) weighs the second layer by the first layer's normal along up.
     std::string upBlend;
     if (config.pbrKind == PbrKind::UpLayer || config.pbrKind == PbrKind::ProjectedBlend) {
       upBlend = fmt::format(R"""(
@@ -1543,8 +1415,6 @@ void PbrGen::layeredKinds1() {
       let pbr_lalpha = pbr_lma * pbr_lma;)""",
                          base, parallaxBasis, mapStage[4], upBlend, underlying(inner.texMapId), underlying(inner.texCoordId),
                          parallaxOffset);
-    // Kind 20 (E9DF2188): map 3 is a detail map (the kind has no glow). The albedo is the blend times the
-    // vertex colour (2 |c|^2.2, applied below) times 2 times the detail as stored.
     if (config.pbrKind == PbrKind::VertexBlend && mapStage[3] != -1) {
       kinds += fmt::format(R"""(
       pbr_base = pbr_base * max(sampled{}.rgb, vec3f(0.0)) * 2.0;)""",
@@ -1555,14 +1425,6 @@ void PbrGen::layeredKinds1() {
 
 void PbrGen::layeredKinds2() {
   if (layered) {
-    // Kind 21, Remastered's Phazon3 (CC96C27D, the Phazon Mines' stone), permutation 034_0. Constants are
-    // GXSetPBRShield's rows: CCH0..CCH3 in rows 0-3 and DIFC in row 7; pbr_param.x is the time. Map 0 is BCLR
-    // (its alpha a weight), map 1 METL, map 2 NMAP, map 4 TCH0 (a colour ramp) and map 5 TCH1 (a mask read at
-    // the base UV times CCH0.w). The ramp's column is a rim term of the normal map's z (1 - nz^(1/2.2))^2.2
-    // plus an overlay of BCLR.r and BCLR.a^2.2, its row the pulse sin(t CCH2.x + mask CCH2.y) / 2 + 1/2. Where
-    // the vertex alpha (2 va + a^2.2 - 1, squared) says, the albedo is that colour; the vertex blue (with the
-    // AO cavity) masks the CCH3 glow. The vertex colour is raw. The glow is added at the inverse of the exposure
-    // (see liquid below).
     if (config.pbrKind == PbrKind::Phazon && mapStage[2] != -1 && mapStage[4] != -1 && mapStage[5] != -1) {
       kinds += fmt::format(R"""(
       let pbr_zc0 = ubuf.pbr_shield[0];
@@ -1589,12 +1451,6 @@ void PbrGen::layeredKinds2() {
                            underlying(config.tevStages[mapStage[0]].texCoordId), base,
                            underlying(config.tevStages[mapStage[4]].texMapId), sampled(1, "vec4f(1.0, 0.6, 0.0, 1.0)"));
     }
-    // Kind 22, Remastered's 9e52aa74 (the Phazon Mines' stone and the crater's flesh), permutation 034_0. The
-    // maps and constants are kind 21's, with these differences: the mask (map 5) is read at the base UV; the
-    // pulse is sin(mask + t) and the mask also joins the vertex alpha (2 va + mask - 1, not squared) for the
-    // ramp's weight; the ramp's column is offset and scaled by CCH0.z/.w; a second ramp read at (a^2.2 + CCH2.z +
-    // CCH2.x) CCH2.y on row 0 gives the alpha that, with the vertex green, lights the CCH3 cavity glow (no
-    // phase); the ramp glow is 4 t va.r CCH0.x CCH0.y grad. There is no DIFC, and no exposure factor on the glow.
     if (config.pbrKind == PbrKind::PhazonB && mapStage[2] != -1 && mapStage[4] != -1 && mapStage[5] != -1) {
       kinds += fmt::format(R"""(
       let pbr_zc0 = ubuf.pbr_shield[0];
@@ -1619,15 +1475,6 @@ void PbrGen::layeredKinds2() {
                            underlying(config.tevStages[mapStage[0]].texCoordId), base,
                            underlying(config.tevStages[mapStage[4]].texMapId), sampled(1, "vec4f(1.0, 0.6, 0.0, 1.0)"));
     }
-    // Kind 32, Remastered's PhazonPool (07acff46, the blisters), permutation 018_0. Constants are GXSetPBRShield's
-    // rows: CCH0 (fresnel power, gain, noise scale along the view, emission gain), CCH1 (noise speed, depth along
-    // BCLR.a), ICMC in row 6 and DIFC in row 7; pbr_param.x is the sim clock. Map 4 is TCH0, a 64^3 noise volume the
-    // importer stacked into a 512x512 atlas (slice z at tile (z % 8, z / 8)), read here as a repeating trilinear
-    // 3D texture on its own texcoord set; map 5 is TCH1, the emission ramp. The noise is read at the UV offset
-    // along the view in the tangent frame (T, normalize(cross(N, T)), no handedness) by BCLR.a x CCH0.z over
-    // N.pos, and at z = fract(t CCH1.x + BCLR.a CCH1.y). It scales the normal map's tilt (max(1.25 n, 0.1)) and
-    // lowers the roughness; the ramp is read at (n + f, f) for the fresnel f = (N.V)^CCH0.x CCH0.y of the
-    // geometric normal, and its colour times CCH0.w is the glow (times the exposure, as every glow here).
     if (config.pbrKind == PbrKind::PhazonPool && mapStage[2] != -1 && mapStage[4] != -1 && mapStage[5] != -1) {
       kinds += fmt::format(R"""(
       let pbr_pc0 = ubuf.pbr_shield[0];
@@ -1673,10 +1520,6 @@ void PbrGen::layeredKinds2() {
 
 void PbrGen::layeredKinds3() {
   if (layered) {
-    // Kind 2: map 4 is a detail map that leaves the base alone where the sampler returns 0.5 (the texture's
-    // own format decides which byte that is). Kind 4: the
-    // inside shows where the surface is seen edge on (a fresnel that also takes it to the
-    // vertex colour) and where the base map's alpha says it is clear, and glows there.
     if (config.pbrKind == PbrKind::Detail) {
       kinds += fmt::format(R"""(
       pbr_base = pbr_base * max(sampled{1}.rgb, vec3f(0.0)) * 2.0;)""",
@@ -1694,10 +1537,6 @@ void PbrGen::layeredKinds3() {
           pbr_kglow = pbr_ki * (pbr_ka * ubuf.pbr_layer.z);
       }})""",
                          base, mapStage[4]);
-    // Kind 12, the Ice Beam cannon's frost shell, a dissolve: map 4 is noise that the
-    // charge (pbr_param.x, times pbr_param.y) eats into. What it leaves, unless the base
-    // map's alpha squared times pbr_param.z keeps it, is discarded, and the edge glows
-    // pbr_layer_height times pbr_layer.z.
     if (config.pbrKind == PbrKind::FrozenShell)
     kinds += fmt::format(R"""(
       {{
@@ -1709,13 +1548,6 @@ void PbrGen::layeredKinds3() {
           pbr_kglow = ubuf.pbr_layer_height.xyz * (pbr_dt * ubuf.pbr_layer.z);
       }})""",
                          base, mapStage[4]);
-    // Kind 35, Remastered's Phazon_Veins_Mat (d61ae63a, the Phazon Beam's veins), permutation 002_0. Constants are
-    // GXSetPBRShield's rows: CCH0 (glow gain, ramp gain, amount scale, vertex alpha weight), ICMC in row 6 and DIFC
-    // in row 7, whose w is the "DisintegrationAmount" variable. Map 5 is TCH2, a mask the amount eats into: m =
-    // clamp(mask + vtx.a CCH0.w - amount CCH0.z (CCH0.w + 2) + 1, 0, 1). What the base alpha squared plus m doesn't
-    // lift over 0.25 through the smoothstep of (1 - m) 9.99999809 is discarded. Map 4 is TCH1, the edge ramp, read at
-    // (1 - m, 0); its colour times m CCH0.y is the glow (times the exposure, as every glow here); ICMC is added with
-    // none. The albedo is the base map times DIFC.rgb.
     if (config.pbrKind == PbrKind::PhazonVeins && mapStage[4] != -1 && mapStage[5] != -1) {
       kinds += fmt::format(R"""(
       {{
@@ -1738,11 +1570,6 @@ void PbrGen::layeredKinds3() {
 void PbrGen::layeredKinds4() {
   if (layered) {
     const auto& inner = config.tevStages[mapStage[4]];
-    // Kind 13, a Metroid's dome (Remastered's c83e6fcd, a matcap shell): map 4 is the matcap,
-    // read where the normal map's tilt (pbr_param.z, CCH1.x, scaling the map's xy, which are
-    // rescaled by 255/128 as in the shader) turns the view-space normal, at 0.5 + 0.5 xy with
-    // no flip. Its colour times pbr_layer.z (CCH0.z) times pbr_emissive (DIFC) is the albedo,
-    // and the lighting is the standard PBR one on map 1 (a METL map: AO, roughness, metal).
     if (config.pbrKind == PbrKind::MatcapShell && mapStage[2] != -1) {
       kinds += fmt::format(R"""(
       {{
@@ -1761,12 +1588,6 @@ void PbrGen::layeredKinds4() {
       }})""",
                            mapStage[2], underlying(inner.texMapId));
     }
-    // Kind 7, falling water: map 4's three channels are sheets that scroll at speeds of
-    // their own (pbr_layer_height the first two, pbr_layer.x and pbr_param.y the third,
-    // pbr_param.x the time). The vertex colour says how much of each there is, and their
-    // sum picks the colour and opacity from map 0, a ramp whose row is the vertex alpha
-    // (pbr_param.z and w and pbr_layer.z are the sum's softness and the ramp's offsets,
-    // pbr_emissive the colour). It is unlit.
     {
       const auto ramp = underlying(config.tevStages[mapStage[0]].texMapId);
       layer += fmt::format(R"""(
@@ -1795,15 +1616,6 @@ void PbrGen::layeredKinds4() {
       }})""",
                            underlying(inner.texMapId), underlying(inner.texCoordId), ramp);
     }
-    // Kind 9, a beam's glow on the arm cannon: map 4's three channels are noise that
-    // scrolls at speeds of their own (pbr_layer_height the first two, pbr_param.y and z the
-    // third, pbr_param.x the time). Their sum less twice the vertex colour's, offset by
-    // pbr_param.w, picks the glow from map 5, a ramp whose row is the vertex alpha; it is
-    // scaled by its own alpha and pbr_layer.z. The surface under it stays lit. Both maps are
-    // sRGB in Remastered, and so are the converted textures (written sRGB when their source
-    // format is), so the sampler linearises the noise as well as the ramp; the vertex colour is
-    // a plain UNORM attribute and stays as it is. The ramp's sampler repeats (TCH1 wrap 1 =
-    // NVN repeat), so u, which runs well past 0..1, wraps round it.
     if (config.pbrKind == PbrKind::GunGlow && mapStage[5] != -1) {
       kinds += fmt::format(R"""(
       {{
@@ -1827,21 +1639,16 @@ void PbrGen::layeredKinds4() {
     if (mapStage[5] != -1) {
       orm = fmt::format("mix({}, sampled{}, pbr_ls)", orm, mapStage[5]);
     }
-    // Glass keeps its roughness in map 4's blue: map 5 is its distortion noise.
     if (config.pbrKind == PbrKind::Glass) orm = fmt::format("vec4f(1.0, sampled{}.b, 0.0, 1.0)", mapStage[4]);
-    // Glass_DX11 reads its cube at level 1 of a smooth surface.
     if (config.pbrKind == PbrKind::HoloGlass) orm = "vec4f(1.0, 0.1, 0.0, 1.0)";
     if (mapStage[6] != -1 && mapStage[2] != -1) {
       normalXy2 = fmt::format("sampled{}.rg", mapStage[6]);
     }
-    // The vertex alpha is the layers' weight there and no opacity.
     tintAlpha.clear();
   }
 }
 
 void PbrGen::liquidSurface() {
-  // Kinds 5 and 6 are a liquid's surface. Their maps move, so they are sampled at
-  // coordinates of their own inside the branch, with the derivatives taken outside it.
   if (layered && mapStage[5] != -1 && mapStage[6] != -1) {
     const auto mapOf = [&](int map) { return underlying(config.tevStages[mapStage[map]].texMapId); };
     const auto uv = underlying(config.tevStages[mapStage[0]].texCoordId);
@@ -1849,12 +1656,6 @@ void PbrGen::liquidSurface() {
       let pbr_quv1 = dpdx(tex{0}_uv);
       let pbr_quv2 = dpdy(tex{0}_uv);)""",
                          uv);
-    // Kind 6, a lava pool: map 4 is a pattern carried along map 6's flow in two phases half
-    // a period apart, each fading out as it wraps, and map 5's noise offsets the phase so
-    // that the pool does not pulse as one. The pattern's two channels and the heat (the
-    // vertex alpha, the flow's speed and a slight shimmer) pick the colour from map 0, a ramp
-    // (Remastered's ps b9c24545 004_0). pbr_param is the phase, the flow's reach and the
-    // pattern's scale; pbr_layer_height the noise's scale, the heat's gain and the period.
     if (config.pbrKind == PbrKind::LavaPool)
     kinds += fmt::format(R"""(
       {{
@@ -1888,9 +1689,6 @@ void PbrGen::liquidSurface() {
           pbr_kglow = max(pbr_qramp, vec3f(0.0)) * ubuf.pbr_layer.z * select(1.0, ubuf.pbr_up.w, ubuf.pbr_up.w > 0.0);
       }})""",
                          mapOf(0), mapOf(4), mapOf(5), mapStage[6], uv);
-    // Kind 5, water: the normal is two copies of map 2 moving across each other
-    // (pbr_layer_height is their speeds, pbr_param.x the time, pbr_layer.z the strength).
-    // Lava has no normal map.
     if (config.pbrKind == 5 && mapStage[2] != -1) {
       liquid = fmt::format(R"""(
         if (pbr_tlen > 1e-24) {{
@@ -1909,10 +1707,6 @@ void PbrGen::liquidSurface() {
 }
 
 void PbrGen::skyFlow() {
-  // Kind 49, the sky's flow-map clouds (Remastered's cd033236): map 0 is read twice, pushed
-  // along a world direction (pbr_param.yzw, in view space, times the strength) by the mask in
-  // map 3's red, in two phases half a period apart (pbr_param.x the time over the period), and
-  // blended as each wraps. The push is the direction on the surface's B = cross(N, T) and T.
   if (config.pbrKind != PbrKind::SkyFlow || layered || mapStage[0] == -1 || mapStage[3] == -1) {
     return;
   }
@@ -1926,7 +1720,6 @@ void PbrGen::skyFlow() {
     layer += R"""(
       let pbr_sft = normalize(in.pbr_tan.xyz);)""";
   } else {
-    // The direction U grows in, from the derivatives as tangentFrame takes it.
     layer += R"""(
       let pbr_sfp2 = -dpdy(in.pbr_pos);
       let pbr_sft0 = cross(pbr_sfp2, pbr_ngs) * pbr_sfd1.x + cross(pbr_ngs, dpdx(in.pbr_pos)) * -pbr_sfd2.x;
@@ -1950,12 +1743,6 @@ void PbrGen::normalMaps() {
                             mapStage[4])
               : fmt::format("max({}.rgb, vec3f(0.0))", base);
   if (mapStage[2] != -1) {
-    // glTF normal maps are +Y up with V running down the image, so the bitangent is the
-    // negated dP/dV. Kind 4 scales the map's tilt. Remastered decodes x 255/128 - 1, so that
-    // byte 128 is flat.
-    // The layered shaders (7248969B, A978D507) decode each layer's normal in full and mix
-    // the vectors, which keeps more tilt at mid weights. Kind 1 (9EFE0D2E) and kind 20
-    // (E9DF2188) mix the maps' xy and rebuild z.
     std::string tn = "vec3f(pbr_ts, sqrt(max(0.0, 1.0 - dot(pbr_ts, pbr_ts))))";
     const bool mixXy = config.pbrKind == PbrKind::UpLayer || config.pbrKind >= 20;
     if (!normalXy2.empty()) {
@@ -1966,13 +1753,10 @@ void PbrGen::normalMaps() {
       }
       normal = fmt::format("\n      let pbr_ts2 = {} * 1.9921875 - 1.0;", normalXy2);
     }
-    // Kind 4 scales the tilt by pbr_param.z, kind 28 by CCH0.z, kind 32 by pbr_kns.
     std::string tiltScale;
     if (config.pbrKind == PbrKind::Parallax) tiltScale = " * ubuf.pbr_param.z";
     if (config.pbrKind == PbrKind::Ice) tiltScale = " * ubuf.pbr_shield[0].z";
     if (config.pbrKind == PbrKind::PhazonPool) tiltScale = " * pbr_kns";
-    // 07acff46 (kind 32) lights the mapped normal as it is, never normalised (kb material/07acff46.md);
-    // so does 2F3FB02B (kind 4, 034_0 temp_125..127).
     const char* mappedN =
         config.pbrKind == PbrKind::PhazonPool || config.pbrKind == PbrKind::Parallax ? "pbr_nu" : "normalize(pbr_nu)";
     normal += fmt::format(R"""(
@@ -1986,8 +1770,6 @@ void PbrGen::normalMaps() {
                           normalXy, tn,
                           normalXy2.empty() ? "" : "let pbr_tsm = mix(pbr_ts, pbr_ts2, pbr_ls);\n      ", tiltScale, mappedN);
     if (tangents2 && !normalXy2.empty() && !layeredMacro && !mixXy) {
-      // A978D507 / D363D694 (LayerBaseNormal_2TangentStream): each layer's normal is built in
-      // its own tangent frame (TANGENT_0 for map 1, TANGENT_1 for map 2) and the two are mixed.
       normal += R"""(
       if (pbr_tlen > 1e-24) {
         let pbr_s2 = inverseSqrt(pbr_tlen);
@@ -1998,8 +1780,6 @@ void PbrGen::normalMaps() {
         pbr_n = normalize(mix(pbr_nl1, pbr_nl2, pbr_ls));
       })""";
     }
-    // 231F8383 (kind 8) lerps the map's normal in by the vertex colour's blue:
-    // normalize(Ng + (N - Ng) x v4.z) (kb material/231f8383.md).
     if (config.pbrKind == PbrKind::Glass) {
       normal += R"""(
       {
@@ -2009,10 +1789,6 @@ void PbrGen::normalMaps() {
   }
   const int macroStage = layered ? (layeredMacro ? mapStage[7] : -1) : mapStage[6];
   if (macroStage != -1) {
-    // Remastered's macro normal (MNMP): the detail normal M (map 1, TANGENT_0's frame) goes into
-    // TANGENT_1's frame, the macro map's xy is added there and z is scaled by its z:
-    // x = m.x + T2.M, y = m.y + B2.M, z = N.M sqrt(1 - |m|^2), B2 = cross(N, T2) w (our
-    // bitangent is the negated one).
     normal += fmt::format(R"""(
       if (pbr_macro && pbr_tlen > 1e-24) {{
         let pbr_ks = inverseSqrt(pbr_tlen);
@@ -2030,11 +1806,7 @@ void PbrGen::normalMaps() {
   if (icy) {
     normal += "\n      pbr_n = icy_vn;";
   }
-  // And what is seen of it: its own colour in the room's light where it is looked into,
-  // the surroundings' reflection where it is seen at a grazing angle (Schlick, pbr_param.w
-  // at the normal), and more opaque the more it reflects. pbr_param.z is the opacity seen
-  // straight on, pbr_emissive the colour.
-  if (!liquid.empty()) { // only kind 5 sets it above
+  if (!liquid.empty()) {
     liquid = R"""(
       {
           let pbr_qf = ubuf.pbr_param.w + (1.0 - ubuf.pbr_param.w) * pow(1.0 - pbr_nv, 5.0);
@@ -2052,13 +1824,6 @@ void PbrGen::layeredGlass1() {
       liquid += R"""(
           pbr_alpha = pbr_kalpha;)""";
     }
-    // Kind 8, glass (Remastered's 231F8383): map 4 is a mask (red how clear, green the
-    // glow, alpha the opacity, each lifted by the vertex colour), and the room behind it
-    // (map 7) is seen through it, bent by map 5's noise (pbr_param.x) and tinted
-    // (pbr_emissive). pbr_param.z is how fast the clear part loses its opacity, y the
-    // reflection's weight, pbr_layer_height the glow's colour and in w the reflection's
-    // level. It is drawn with straight alpha (class 1), as Remastered's output rgb holds the
-    // scene term too, so what shows through is added after the tone curve and blended by alpha.
     const auto& inner4 = config.tevStages[mapStage[4]];
     if (screen && config.pbrKind != PbrKind::XrayGhost) {
       through = fmt::format(R"""(
@@ -2091,15 +1856,6 @@ void PbrGen::layeredGlass1() {
           pbr_glow = vec3f(0.0);{1}
       }})""",
                           mapStage[4], through);
-    // Kind 11, Remastered's Glass_DX11 (the Waste Disposal tank): the room behind it (map 7)
-    // bent by map 4's two channels, which scroll at pbr_param.y (x the time), by pbr_param.z
-    // over the distance, and tinted by pbr_emissive where the vertex alpha and pbr_param.w
-    // say. Over it the reflection (its fresnel scaled by the vertex alpha and
-    // pbr_layer_height.z), map 0 (weight x) and the linearised, doubled vertex colour
-    // (weight y), all times DIFC (pbr_shield row 7). Its MTRL is 2f95a061's override tail, MFC0 set in
-    // every colour perm (CPermutation bit 21), so the blend is One / InvSrc1Color with o1 = DIFC.a x
-    // (1 - CCH1 x (1 - vertex alpha)): what is behind keeps 1 - o1 of itself (kb material/03407341.md).
-    // Drawn opaque: the room (map 7 at the fragment, unbent) comes through pbr_pass.
     if (screen) {
       holo = fmt::format(R"""(
           let pbr_hs = fract(vec2f(0.25, 1.0) * (ubuf.pbr_param.y * ubuf.pbr_param.x)) * vec2f(1.0, -1.0);
@@ -2130,9 +1886,6 @@ void PbrGen::layeredGlass2() {
           pbr_glow = vec3f(0.0);{1}
       }})""",
                           base, holo);
-    // Kind 13's opacity is the vertex alpha times DIFC.a (pbr_layer_height.y), blended. Its
-    // rim, 1 - |n.z|^pbr_param.x - pbr_param.w (CCH0.x, CCH1.y), times the vertex colour and
-    // pbr_param.y (CCH0.y), is at inverse exposure (c4[0].z): pbr_ei (see the room-exposure scaling).
     if (config.pbrKind == PbrKind::MatcapShell)
     liquid += R"""(
       {
@@ -2140,24 +1893,19 @@ void PbrGen::layeredGlass2() {
           let pbr_mrim = clamp(1.0 - pow(abs(pbr_n.z), max(ubuf.pbr_param.x, 1e-3)) - ubuf.pbr_param.w, 0.0, 1.0);
           pbr_glow += pbr_mrim * pbr_vraw.rgb * ubuf.pbr_param.y * pbr_ei;
       })""";
-    // Kind 21's glow, at the inverse of the exposure: the pulsing CCH3 glow in the AO cavities (blue mask) and the
-    // ramp's colour where the vertex alpha says, scaled by the vertex red (pbr_ei).
     if (config.pbrKind == PbrKind::Phazon && mapStage[2] != -1 && mapStage[4] != -1 && mapStage[5] != -1) {
       liquid += R"""(
       pbr_glow += ((pbr_zph + 2.0) * ubuf.pbr_shield[3].rgb * (ubuf.pbr_shield[0].z * pbr_zs2) +
                    pbr_zgrad * (pbr_zt2 * pbr_vraw.r * ubuf.pbr_shield[0].x * ubuf.pbr_shield[0].y)) * pbr_ei;)""";
     }
-    // Kind 32's glow: the ramp colour times CCH0.w at inverse exposure (c4[0].z, pbr_ei), plus ICMC, bare (pbr_eb).
     if (config.pbrKind == PbrKind::PhazonPool && mapStage[2] != -1 && mapStage[4] != -1 && mapStage[5] != -1) {
       liquid += R"""(
       pbr_glow += pbr_pramp * pbr_pc0.w * pbr_ei + ubuf.pbr_shield[6].rgb * pbr_eb;)""";
     }
-    // Kind 35's ICMC, bare (pbr_eb).
     if (config.pbrKind == PbrKind::PhazonVeins && mapStage[4] != -1 && mapStage[5] != -1) {
       liquid += R"""(
       pbr_glow += ubuf.pbr_shield[6].rgb * pbr_eb;)""";
     }
-    // Kind 22's glow: Remastered adds it with no exposure factor, bare (pbr_eb).
     if (config.pbrKind == PbrKind::PhazonB && mapStage[2] != -1 && mapStage[4] != -1 && mapStage[5] != -1) {
       liquid += R"""(
       pbr_glow += (pbr_zcav * ubuf.pbr_shield[3].rgb +
@@ -2168,12 +1916,6 @@ void PbrGen::layeredGlass2() {
 
 void PbrGen::layeredGlass3() {
   if (layered) {
-    // Kind 14, Remastered's BoundaryShield_Ship1_DX11 (the Frigate's force fields), permutation
-    // 002_0. Its constants are GXSetPBRShield's rows: CCH0..CCH6, then DIFC. Map 0 is BCLR, map 4
-    // TCH0 (the field's pattern) and map 5 TCH1 (a noise), each at its own UV set. pbr_param.x is
-    // the time. Unlit and alpha-blended: the glow is written at the exposure's inverse (pbr_ei),
-    // and the screen behind (map 7), bent by the noise,
-    // comes through pbr_pass.
     if (config.pbrKind == PbrKind::BoundaryShield && screen && mapStage[5] != -1) {
       liquid += fmt::format(R"""(
       {{
@@ -2244,16 +1986,7 @@ void PbrGen::layeredGlass3() {
 
 void PbrGen::layeredGlass4() {
   if (layered) {
-    // Kind 29, Remastered's HoloGlass (3991DA00, the intro's hologram glass and the Mines' energy
-    // glass). Map 0 is BCLR (alpha = roughness, raw), map 4 TCH0 and map 6 TCH2 are indirect
-    // offsets, map 5 TCH1 a colour, each at its own UV set; map 7 is the screen copy (mipped as
-    // kind 23's). Constants are GXSetPBRShield's rows CCH0..CCH3 and DIFC (row 7); row 4 x is the
-    // object's phase and row 6 w says whether the material has a cube of its own. Unlit and alpha
-    // blended: the sum is all glow (no exposure factor: pbr_eb) times DIFC, and the room behind it,
-    // bent by TCH2, comes through pbr_pass.
     if (config.pbrKind == PbrKind::HoloGlassB && screen && mapStage[0] != -1 && mapStage[5] != -1 && mapStage[6] != -1) {
-      // The vertex colour and depth factor: E2644678 (shield row 5 y) takes VS002's, per vertex. Only
-      // a kind 29 pipeline has those outputs; any other never takes this branch.
       const bool holo = config.pbrKind == PbrKind::HoloGlassB;
       std::string holoVertex =
           "let pbr_v5f = vec4f(2.0 * pow(abs(pbr_vraw.rgb), vec3f(2.2)), pbr_vraw.a);\n"
@@ -2337,13 +2070,6 @@ void PbrGen::layeredGlass4() {
 
 void PbrGen::layeredGlass5() {
   if (layered) {
-    // Kind 43, Remastered's SimpleGlass (084A8DB5, kb material/084a8db5.md): kind 29 less TCH1, TCH2
-    // and DIFC. Map 0 is BCLR (alpha = roughness, raw), map 4 TCH0 an indirect offset bending both
-    // the scrolled BCLR and the screen copy (map 7, mipped as kind 29's; no depth scale here), whose
-    // blur follows the scrolled BCLR's alpha. Rows 0-3 are CCH0..CCH3, row 4 x the object's phase
-    // (inferred as kind 29's) and row 6 w whether the material has a cube of its own. Unlit and
-    // alpha blended by the vertex alpha: the sum is all glow (bare, pbr_eb), the bent room comes through pbr_pass.
-    // The vertex colour's 2 x linear decode is kind 29's, unverified for this shader.
     if (config.pbrKind == PbrKind::SimpleGlass && screen && mapStage[0] != -1 && mapStage[4] != -1) {
       liquid += fmt::format(R"""(
       {{
@@ -2398,11 +2124,6 @@ void PbrGen::layeredGlass5() {
                           underlying(config.tevStages[mapStage[4]].texCoordId),
                           underlying(config.tevStages[mapStage[0]].texMapId));
     }
-    // Kind 48, Remastered's Crystal (54B4021F, kb material/54b4021f.md), FS 002_0/003_0 (no fog perm). Map 0 is
-    // BCLR (raw; its alpha weighs the blur and the parallax), map 2 NMAP, map 4 TCH0 and map 5 TCH1 (raw), map 7
-    // the screen copy (mipped). Rows 0-4 are CCH0..CCH4. Every map reads the one UV (map 0's). N and T are the
-    // view-space normal and tangent; the bent normal n is not normalised. Unlit, alpha CCH3.w: the sum is all
-    // glow (bare, pbr_eb), the bent room comes through pbr_pass.
     if (config.pbrKind == PbrKind::Crystal && screen && mapStage[0] != -1 && mapStage[2] != -1 && mapStage[4] != -1 &&
         mapStage[5] != -1) {
       liquid += fmt::format(R"""(
@@ -2456,13 +2177,6 @@ void PbrGen::layeredGlass5() {
                           underlying(config.tevStages[mapStage[4]].texMapId),
                           underlying(config.tevStages[mapStage[5]].texMapId));
     }
-    // Kind 15, Remastered's PickUp (3E95A9FE, the item pickups' rings and beams), permutation 000_0.
-    // Its constants are GXSetPBRShield's rows: CCH0..CCH3, rows 4 and 5 (world x and y as a dot
-    // of the view-space position with xyz, plus w; the game fills them) and DIFC in row 7. Map 0
-    // is BCLR, a three-channel mask, map 2 the normal map and map 4 TCH0, a gradient read at the
-    // world position and scrolled along V by CCH0.z a second. Unlit and alpha blended: all of it
-    // is glow, at the screen level of the glow x DIFC plus the gradient's own term (Cg), which
-    // is exposure x Cg. The vertex shader's travelling sine bump is not drawn.
     if (config.pbrKind == PbrKind::Pickup && mapStage[2] != -1 && mapStage[4] != -1) {
       liquid += fmt::format(R"""(
       {{
@@ -2502,14 +2216,6 @@ void PbrGen::layeredGlass5() {
 }
 
 void PbrGen::surfaceKinds1() {
-  // Kind 23, Remastered's Distortion2 (24670BF0, the ice walls and flesh glass), permutations 018 and
-  // 002 (lightmapped). Map 0 is BCLR, map 2 NMAP, map 7 the screen copy with its mips. CCH0
-  // is in pbr_param: x the normal map's distortion, y the geometry normal's, z the fresnel
-  // power, w its scale. r = BCLR.a^2 is the roughness and the blur of the copy and the cube. The
-  // surface is the room behind it, bent by the maps, times BCLR x the vertex colour (v3, alpha raw),
-  // plus the room cube's reflection (F0 0.04, no metal, no AO, no direct light). On a lightmap the
-  // diffuse part is the baked level L0 x BLCM for what the vertex alpha leaves of the glass.
-  // Opaque (alpha 1); the room comes through pbr_pass, after the tone curve.
   if ((config.pbrKind == PbrKind::RefractGlass || config.pbrKind == PbrKind::RefractGlassB) && screen && mapStage[2] != -1) {
     liquid += fmt::format(R"""(
       {{
@@ -2567,10 +2273,6 @@ void PbrGen::surfaceKinds1() {
                             : "",
                         config.pbrKind == PbrKind::RefractGlassB ? "vec3f(1.0)" : "pbr_xbase");
   }
-  // Kinds 16 and 17, Remastered's unlit holograms 86CD1703 and 6344950D (permutation 002_0,
-  // additive): rgb = DIFT x DIFC + ICNC + ICMC (+ the material's own REFL cube at the reflection
-  // vector for 17), alpha = DIFT.a^2 x DIFC.a. No exposure factor in either: bare (pbr_eb). Constants: row 6 = ICNC + ICMC (rgb) and, for 17, the
-  // cube's gain in w (0 when the material's cube is the black default); row 7 = DIFC.
   if (mapStage[0] != -1) {
     if (config.pbrKind == PbrKind::Holo || config.pbrKind == PbrKind::HoloRefl)
       liquid += fmt::format(R"""(
@@ -2591,13 +2293,6 @@ void PbrGen::surfaceKinds1() {
                               "            pbr_yc += select(srgb_dec(pbr_yq), pbr_yq * pbr_hdr, pbr_hdr > 0.0) * pbr_yi.w;\n"
                               "        }"
                             : "");
-    // Kind 18, Remastered's Hologram (4CA0017C, permutation 000_0): BCLR scrolled up through
-    // world space with a sawtooth warp, a flicker, and a fresnel-like fade by the normal.
-    // Constants: rows 0-3 CCH0..CCH3, rows 4 and 5 world x and y (filled by the game, as the
-    // pickup's), row 6 ICMC, row 7 DIFC. The vertex colour is linearised 2 pow(|c|, 2.2): red
-    // scales the glow, green is a mask. Only the glow term is at inverse exposure (c3[0].z, pbr_ei);
-    // the rest is bare (pbr_eb). Kind 18 retains its legacy fade=1. Kind 45 is 5586D988 FS000 (identical fragment),
-    // with VS000 collapse, per-vertex colour decode and CCH3.x*DIFC.a fade.
     if (config.pbrKind == PbrKind::Hologram || config.pbrKind == PbrKind::RouteHologram)
       liquid += fmt::format(R"""(
     {{
@@ -2639,8 +2334,6 @@ void PbrGen::surfaceKinds1() {
 }
 
 void PbrGen::surfaceKinds2() {
-  // EnergyField 9C867F3C, both shipped fragment permutations. Its VS passes raw
-  // colour/alpha and UV0; rows 4/5 reconstruct Remastered world X/Y.
   if (config.pbrKind == PbrKind::EnergyField && mapStage[0] != -1 && mapStage[4] != -1) {
     liquid += fmt::format(R"""(
     {{
@@ -2673,10 +2366,6 @@ void PbrGen::surfaceKinds2() {
         underlying(config.tevStages[mapStage[4]].texMapId),
         underlying(config.tevStages[mapStage[4]].texCoordId));
   }
-  // ChozoLore 9d53cf06 FS002/003 (identical): TCH0 (map 4, texA) scrolled by CCH0.xy at CCH0.z bends
-  // BCLR (tex8) by CCH0.w x c1[0].x (0.2), which scrolls by (CCH1.w, CCH2.w) at CCH1.x. Unlit and
-  // premultiplied: rgb = BCLR x CCH1.y x (1 + clamp(w) x CCH1.z) x DIFC x alpha, alpha = BCLR.a x
-  // the vertex alpha x DIFC.a. The glow has no exposure factor of its own: bare (pbr_eb).
   if (config.pbrKind == PbrKind::ChozoLore && mapStage[0] != -1 && mapStage[4] != -1) {
     liquid += fmt::format(R"""(
     {{
@@ -2699,11 +2388,6 @@ void PbrGen::surfaceKinds2() {
         underlying(config.tevStages[mapStage[0]].texMapId),
         underlying(config.tevStages[mapStage[4]].texMapId));
   }
-  // Kind 19, Remastered's lit sphere-map shader 98F0556D (permutation 002_0): L is the ambient
-  // plus the lights' N.L; rgb = REFV x REFS(0.5 + 0.5 n.xy) x luminance(L) + DIFT x DIFC x L / pi
-  // + ICNC + ICMC (the base map's albedo is DIFT; row 7 = DIFC; no 1/pi, as for the other lit kinds). Map 4 is REFS, map 5 REFV.
-  // Row 6 = ICNC + ICMC (at the room's exposure), w = the retail konst alpha of a particle model (1 otherwise).
-  // Alpha = DIFT.a^2 x DIFC.a x that; it only counts where the converter gave the material retail's blend (4,5).
   if (config.pbrKind == PbrKind::GunFx && mapStage[4] != -1 && mapStage[5] != -1) {
     liquid += fmt::format(R"""(
     {{
@@ -2717,10 +2401,6 @@ void PbrGen::surfaceKinds2() {
     }})""",
                         underlying(config.tevStages[mapStage[4]].texMapId), mapStage[5], base);
   }
-  // Kind 25, Remastered's dda64c97 (the Eyon's eyeball_gloss, permutation 042_0): kind 19's matcap, but read at
-  // the normal map's N' (pbr_n), and bfb300b6's lighting kept: rgb = REFV x REFS(0.5 + 0.5 N'.xy) x luminance(L)
-  // + ICNC + ICMC + AO x BCLR x (1 - metal) x DIFC x L / pi (c1[0].w) + the lights' GGX specular (unmasked, no reflection of the
-  // surroundings). L = ambient + the lights' N.L (not times AO). Alpha = BCLR.a^2 x DIFC.a, as kind 19.
   if (config.pbrKind == PbrKind::EyeGloss && mapStage[4] != -1 && mapStage[5] != -1) {
     liquid += fmt::format(R"""(
     {{
@@ -2735,13 +2415,6 @@ void PbrGen::surfaceKinds2() {
     }})""",
                         underlying(config.tevStages[mapStage[4]].texMapId), mapStage[5], base);
   }
-  // Kind 38, Remastered's unlit Surface with a reflection cube, 5854e91b, and bda080c0, the same with a normal map
-  // (permutation 002_0; kb material/5854e91b.md, bda080c0.md): no light,
-  //   rgb = A x BCLR x (1 - M) x DIFC + F0 x cube + ICNC + ICMC   F0 = M x (BCLR - 0.04) + 0.04
-  // METL = (A, rough, M) in the MR map's r, g, b; the cube (the material's REFL, else the room's) at the horizon-lifted
-  // reflection, probe-rotated, at LOD rough x 7 (pbr_cubel), with no BRDF table, fresnel or AO. Row 7 = DIFC, row 6 =
-  // ICNC + ICMC. Alpha = BCLR.a^2 x DIFC.a. No exposure factor of its own (kb: bare): the converter sets mode bit
-  // 131072, so backlight.rgb holds the exposure the static one (tone row 0 w) leaves, and both give the frame's.
   if (config.pbrKind == PbrKind::UnlitCube) {
     liquid += fmt::format(R"""(
     {{
@@ -2756,11 +2429,6 @@ void PbrGen::surfaceKinds2() {
     }})""",
                           base);
   }
-  // Kind 39, Remastered's af330de4 (the zoomer's blinn1/blinn90, permutation 003, assumed the vertex-colour one;
-  // kb material/af330de4.md): kind 16 with the vertex colour, no light and no exposure,
-  //   rgb = DIFT x DIFC x vcol + ICNC + ICMC   alpha = DIFT.a^2 x vcol.a x DIFC.a
-  // Row 6 = ICNC + ICMC, row 7 = DIFC. The kb does not say how the vertex colour is decoded: this takes pbr_vraw, the
-  // port's usual MFVC decode (2 |c|^2.2, alpha raw) - inferred, not read from the shader.
   if (config.pbrKind == PbrKind::UnlitVertex) {
     liquid += fmt::format(R"""(
     {{
@@ -2777,9 +2445,6 @@ void PbrGen::surfaceKinds2() {
 }
 
 void PbrGen::surfaceKinds3() {
-  // Kind 42, Remastered's 1fbafbca (the Varia spider ball's glass, permutation 002 assumed; kb material/1fbafbca.md):
-  // kind 25's lighting and matcap plus ICAN (map 3) x ICNC (row 5); row 6 = ICMC (w the retail konst alpha), row 7 = DIFC.
-  // No exposure in the shader; c4[5]'s light scale (unverified) taken as 1, as kind 25's.
   if (config.pbrKind == PbrKind::BallGlass && mapStage[4] != -1 && mapStage[5] != -1) {
     liquid += fmt::format(R"""(
     {{
@@ -2795,10 +2460,6 @@ void PbrGen::surfaceKinds3() {
                           underlying(config.tevStages[mapStage[4]].texMapId), mapStage[5], base,
                           mapStage[3] == -1 ? "vec4f(0.0)"s : sampled(3, "vec4f(0.0)"));
   }
-  // Kind 40, Remastered's 664ee5ca (the zoomer's blinn2, permutation 002 assumed; kb material/664ee5ca.md): kind 19's
-  // matcap with no light and no exposure,
-  //   rgb = DIFT x DIFC + REFS(0.5 + 0.5 n.xy) x REFV + ICNC + ICMC   alpha = DIFT.a^2 x DIFC.a
-  // Map 4 is REFS, map 5 REFV (the assignment inferred from the matcap coordinate, kb). Row 6 = ICNC + ICMC, row 7 = DIFC.
   if (config.pbrKind == PbrKind::UnlitMatcap && mapStage[4] != -1 && mapStage[5] != -1) {
     liquid += fmt::format(R"""(
     {{
@@ -2811,12 +2472,6 @@ void PbrGen::surfaceKinds3() {
     }})""",
                           underlying(config.tevStages[mapStage[4]].texMapId), mapStage[5], base);
   }
-  // Kind 41, Remastered's 67053ffe (the gun fx CCFE3C49's CAdd layer, permutation 002 assumed; kb material/67053ffe.md):
-  // no light and no exposure,
-  //   rgb = METL.x x BCLR x (1 - METL.z) x DIFC + ICAN x ICNC + ICMC   alpha = BCLR.a^2 x DIFC.a
-  // METL.x and .z are the MR map's r and b (pbr_ao, pbr_metal). Row 5 = ICMC, row 6 = ICNC, row 7 = DIFC. ICAN is map 3
-  // on its reference's texcoord (the kb's uv set 1 for it is a guess). Row 6.w = 1 is bc1509e8 (kb material/bc1509e8.md):
-  //   rgb = ... + ICAN x ICNC x BCLR.a + ICMC   alpha = DIFC.a
   if (config.pbrKind == PbrKind::UnlitAdd) {
     liquid += fmt::format(R"""(
     {{
@@ -2830,14 +2485,6 @@ void PbrGen::surfaceKinds3() {
     }})""",
                           base, mapStage[3] == -1 ? "vec4f(0.0)"s : sampled(3, "vec4f(0.0)"));
   }
-  // Kind 28, Remastered's 088e025e (Model_IceSpreader, permutation 002_0). Shield rows: 0 = CCH0 (z normal strength,
-  // w frost parallax), 1 = CCH1 (x frost gain, y rim gain, z rim power), 2 = CCH2 rgb (cube tint) and CCH5.x in w
-  // (cube gain), 3 = CCH3 rgb (rim colour). Map 3 is the frost TCH0. L is the baked probe's mean (BLPD) times BLCM:
-  //   rgb = AO x BCLR x (1 - metal) x L / pi
-  //       + occ x cube x CCH5.x x CCH2 x (F0 x ab.x + ab.y)   occ = AO x mix(min, 1, sat(max(mean) x luma(BLCM) x 1/max))
-  //       + TCH0(uv + BCLR.a x CCH0.w x (T.V, B.V) / (N0.V)) x BCLR.a^2 x vertex alpha x CCH1.x
-  //       + (1 - sat(N'.V))^CCH1.z x CCH1.y x CCH3 x (1 / exposure)   (pbr_ei; the frost term is bare, pbr_eb)
-  // with B = normalize(cross(N0, T)) and no handedness, as the parallax is written there. Alpha = BCLR.a (not squared).
   if (config.pbrKind == PbrKind::Ice && mapStage[2] != -1 && mapStage[3] != -1) {
     const auto& frost = config.tevStages[mapStage[3]];
     liquid += fmt::format(R"""(
@@ -2868,15 +2515,6 @@ void PbrGen::surfaceKinds3() {
                         underlying(frost.texMapId), base,
                         tangents ? "normalize(in.pbr_tan.xyz)"s : "normalize(pbr_t0)"s, underlying(frost.texCoordId));
   }
-  // Kind 31, Remastered's fb2bc671 (static) and df3e3423 (skinned, ICAN emissive), the ChozoGhost's X-ray material (every
-  // fragment permutation shares this core; their ambient is zeroed by c1[0].z). With fade = mix(CCH0.z, CCH0.w, sat((-z -
-  // CCH1.x) / (CCH1.y - CCH1.x))) by view depth and fr = 1 - max(0, N'.z)^CCH0.x (N' the normal map's, in view space):
-  // alpha = (CCH1.z != 0 ? fade x fr : fade) x ICNC.a. rim = fr + BCLR.a; fb2bc671: rim unless CCH1.w != 0 (then 0);
-  // df3e3423: CCH1.w != 0 ? rim x ICAN x CCH0.y : ICAN x CCH0.y + rim. rgb = max(0, (that + ICMC) x ICNC) x inverse exposure (pbr_ei)
-  // + the lights' GGX specular (roughness 0.1, F = 1, no diffuse: pbr_lspec / pi). shield rows: 0 CCH0, 1 CCH1, 2 ICNC, 3 ICMC
-  // (w = 1 for df3e3423).
-  // Kind 33, 65e90e82: the same with DIFC for ICNC (row 2), ICAN always, TCH0 (map 1) in rgb - 2 x TCH0 and, with CCH1.z != 0,
-  // alpha = fade x fr + mean(TCH0) (then x DIFC.a); fade alone otherwise.
   if (config.pbrKind == PbrKind::XrayGhost || config.pbrKind == PbrKind::XrayMap) {
     const bool map65 = config.pbrKind == PbrKind::XrayMap;
     liquid += fmt::format(R"""(
@@ -2912,10 +2550,7 @@ void PbrGen::lighting() {
   } else {
     attn = "\n          let attn = 1.0;";
   }
-  // The retail ambient register, for a lit draw in a retail room (below).
   amb = lit && cc.ambSrc == GX_SRC_REG ? "ubuf.cc0_amb.rgb"s : "vec3f(0.0)"s;
-  // Kind 27, Remastered's 17e458cd (a decal with an alpha map): g = clamp(2 va (1 + TCH0.x) - 1), c = CCH0.x
-  // (pbr_layer.x), t = clamp((g - 0.5 + c) / 2c), alpha = t²(3 - 2t). BCLR.a is not used; no discard.
   if (config.pbrKind == PbrKind::DecalAlpha && mapStage[3] != -1) {
     decalAlpha = fmt::format(R"""(
       {{
@@ -2935,10 +2570,6 @@ void PbrGen::lighting() {
                          base, config.pbrKind == PbrKind::InventoryGlass ? "\n      let inv_c = ubuf.pbr_model_coverage.x;" : "", InvAlphaExpr);
   }
   if (icy) {
-    // Kind 47's glow: a rim, NdotV^CCH0.x x CCH0.y, darkening a 0.3 base lifted by a tenth of the
-    // albedo, at the inverse of the exposure (pbr_ei) times the actor's ice darkening (row 7.y:
-    // RenderIcy 0xfc4794 sets the inverse tonemap exposure to cmd+0x34 times it, which 700e8e71's
-    // fragment 004_0 reads as c4[0].z on the glow alone); CCH1.w is the opacity.
     liquid += R"""(
       pbr_glow = (pow(icy_nv, max(ubuf.pbr_shield[2].x, 0.001)) * ubuf.pbr_shield[2].y * -0.3 + icy_alb * 0.1 + 0.3) * pbr_ei * ubuf.pbr_shield[7].y;
       pbr_alpha = ubuf.pbr_shield[3].w;)""";
@@ -2958,9 +2589,6 @@ void PbrGen::lighting() {
                      (config.pbrKind == PbrKind::MatcapShell ? " *\n          clamp(pbr_vraw.a * ubuf.pbr_layer_height.y, 0.0, 1.0)"s : ""s);
   envScale = config.pbrKind == PbrKind::MatcapShell ? "ubuf.pbr_layer_height.z"s : "1.0"s;
   glowVa = config.pbrKind == PbrKind::Lava ? " * pbr_vraw.a"s : ""s;
-  // Kind 12's rim, at inverse exposure like its edge: F0 x AO x (1 - n'.v) to the power
-  // pbr_layer_height.w (n' the normal nudged by (0.1, -0.1, 0) in view space), times
-  // pbr_param.w, on faces turned to world up.
   frozenRim = config.pbrKind == PbrKind::FrozenShell ? R"""(
       // Kind 12's rim.
       {
@@ -2972,7 +2600,6 @@ void PbrGen::lighting() {
                                                                       : ""s;
   toneGlow =
       config.pbrKind == PbrKind::PhazonB ? ""s : "\n          pbr_glow *= ubuf.pbr_tone[0].w;"s;
-  // In pieces: MSVC rejects one string literal over 16 KB (adjacent ones join).
 }
 
 void PbrGen::buildSource() {
@@ -3432,9 +3059,6 @@ R"""(      // Encoded as Remastered's sRGB swapchain does it: the exact piecewis
       }}
     }})""",
                      base, orm,
-                     // A sky's ICAN is its base map (the converter writes a black emissive map where
-                     // it copies the base), and its glow ICAN x ICNC is most of what it shows. The
-                     // map's last mip, its mean, tells that black map from one with dark texels.
                      mapStage[3] == -1 || config.pbrKind == PbrKind::VertexBlend || config.pbrKind == PbrKind::DecalCut || config.pbrKind == PbrKind::DecalAlpha ||
                              config.pbrKind == PbrKind::SkyFlow
                          ? "vec4f(0.0)"s
@@ -3475,13 +3099,6 @@ void PbrGen::patchSource() {
       })""");
   }
   if (config.pbrKind == PbrKind::Standard || config.pbrKind == PbrKind::Lava) {
-    // A model tint (GXSetPBRModelModulation outside the pause visor): Remastered feeds the model colour to the
-    // material as DIFC (id 0x20) or ICMC (id 0x24) (kb topic/model-flags-fade-tint.md, "Per-shader use"). Only the
-    // kinds that read them through the generic albedo take it: kind 0 (bfb300b6 and its 0a52b67f/ae819893/60989bc1
-    // variants) and kind 3 (lava, 023388cd). DIFC rgb multiplies the diffuse (not F0 in bfb300b6; ae819893 also puts
-    // it in F0, unwired). The material's own DIFC is 1 on almost all materials, so multiplying equals the
-    // kb's "replace" (unverified otherwise). The ICMC is added linearly after the exposure scaling, like kinds 36/37.
-    // Glass (8) and the other kinds read neither.
     const std::string_view diff = "let pbr_diff = pbr_base * (1.0 - pbr_metal)";
     const size_t dat = find_anchor(source, diff);
     source.replace(dat, diff.size(), "let pbr_diff = pbr_base * ubuf.pbr_model_diffuse.rgb * (1.0 - pbr_metal)");
@@ -3489,15 +3106,10 @@ void PbrGen::patchSource() {
     source.insert(out, "      pbr_glow += ubuf.pbr_model_incan.rgb;\n");
   }
   if (inventory) {
-    // The incandescence ICMC (rgb only; its alpha is not DMGI) is added linearly after the exposure scaling.
-    // DMGI is CCH2.y = 1 on all three inventory materials and is not carried: the bounded default 1.
     const size_t out = find_anchor(source, "      let pbr_out = max(pbr_lo + pbr_glow, vec3f(0.0));");
     source.insert(out, R"""(      pbr_glow += ubuf.pbr_model_incan.rgb;
 )""");
     if (config.pbrKind == PbrKind::InventoryGlass) {
-      // Kind 36's output is (lit + ICMC) * C (4c37625c), and the tone then acts on the scene it lands in: the
-      // coverage scales the light before the curve, as the HDR scene has it. A toe has no offset (tone(0) = 0),
-      // so C = 0 still leaves the scene unchanged.
       const std::string_view what = "      let pbr_out = max(pbr_lo + pbr_glow, vec3f(0.0));";
       const size_t at = find_anchor(source, what);
       source.replace(at, what.size(), "      let pbr_out = max(pbr_lo + pbr_glow, vec3f(0.0)) * inv_c;");
@@ -3515,14 +3127,12 @@ void PbrGen::patchSource() {
       }})""",
                                     InvWeightExpr));
     }
-    // DIFC alpha is explicit: no generic model fade.
     const size_t fade = find_anchor(source, "      // A model fading (w of the light scale)");
     const size_t fadeEnd = find_anchor(source, "      // Encoded as Remastered's sRGB swapchain");
     assert(fade < fadeEnd);
     source.erase(fade, fadeEnd - fade);
   }
   if (!lit || costTest == 2) {
-    // The uniform block has no lights then.
     const size_t begin = find_anchor(source, "// pbr-lights-begin");
     const size_t end = find_anchor(source, "// pbr-lights-end");
     source.erase(begin, end - begin);
@@ -3531,9 +3141,6 @@ void PbrGen::patchSource() {
     const size_t at = find_anchor(source, what);
     source.replace(at, what.size(), with);
   };
-  // A baked lightmap (GX_AURORA_SET_PBR_LIGHTMAP) replaces the diffuse ambient: its level L0 in layer 0 and the
-  // direction's x, y, z in layers 1-3, each relative to L0, along the three axes in pbr_lmap_axes. The volume's
-  // reflection stays, dimmed where the lightmap is dark. Cost test 3 (no ambient volume) goes without it too.
   cut("// pbr-lightmap", lightmapUsed && costTest != 3 ? R"""(if (ubuf.pbr_lmap_rect.w != 0.0) {
           let pbr_luv = ubuf.pbr_lmap_rect.xy + in.pbr_lmuv * ubuf.pbr_lmap_rect.z;
           let pbr_l0 = textureSampleLevel(pbr_lmap, pbr_cube_samp, pbr_luv, 0, 0.0).rgb;
@@ -3568,14 +3175,11 @@ void PbrGen::patchSource() {
   } else if (costTest == 4) {
     cut("textureSampleLevel(pbr_cube, pbr_cube_samp, pbr_pd, saturate(pbr_orm.g) * pbr_lod).rgb", "vec3f(0.2)");
   } else if (costTest == 16) {
-    // The volume's math on fixed texels: what its five reads cost.
     for (const char* t : {"pbr_vol_mean", "pbr_vol_lobe", "pbr_vol_r", "pbr_vol_g", "pbr_vol_b"}) {
       cut(fmt::format("textureSampleLevel({}, pbr_cube_samp, pbr_vuv, 0.0)", t), "(vec4f(0.3, 0.2, 0.6, 0.5) + pbr_vuv.xyzx * 0.01)");
     }
   }
   if (config.colorMatrix) {
-    // GXSetColorMatrix's glow-only mode (w of row 0): the matrix on the glow term alone, every addition to it
-    // made; the lit surface keeps its colour. The full mode is applied to the shaded colour later.
     const size_t at = find_anchor(source, "      let pbr_out = max(pbr_lo + pbr_glow, vec3f(0.0))");
     source.insert(at, R"""(      if (ubuf.color_matrix[0].w > 0.5) {
           pbr_glow = vec3f(dot(ubuf.color_matrix[0].xyz, pbr_glow), dot(ubuf.color_matrix[1].xyz, pbr_glow),
@@ -3585,9 +3189,6 @@ void PbrGen::patchSource() {
   }
 }
 
-// ShaderConfig::pbrPlain and pbrNoDebug (pbr_static_flags): the runtime tests they stand for become
-// constants, so the compiler drops the branches. On an iGPU that is about 1 ms of the main pass
-// (build/s-pbrspec-20261031). Compound tests go first, before their parts.
 void PbrGen::foldStatic() {
   std::vector<std::pair<std::string_view, std::string_view>> folds;
   if (config.pbrPlain) {
@@ -3617,28 +3218,6 @@ void PbrGen::foldStatic() {
 
 void PbrGen::patchSceneHdr() {
   if (config.sceneHdr) {
-    // Into the HDR scene: the exposed light (exposure applied once, above) plus the pass-through,
-    // without the tone curve, the clip or the sRGB encode; the single post-tone after the scene
-    // does those. The debug views are display colours, so they go back through the curve.
-    // Screen reads (map 7, kinds 8/11/14/23/29/30/34/36): in the HDR scene CCubeModel's copy is
-    // GXPortCopyScene's linear RGBA16F one, so they read the scene raw (no sRGB decode, no second
-    // exposure). Base and cube maps keep their decodes.
-    // pbr_pass, classified from the fragment shaders (kb topic/hdr-pbr-pass.md): every screen-copy
-    // term is linear HDR light, added to the lit sum before the tonemap with no exposure factor (the
-    // copy is the HDR frame, sampled raw; 231f8383 002, 03407341 009, 6c1a4768 002, 24670bf0
-    // 018/002, cc8afd0f 002, 3991da00/2f95a061 002, 788360de/4c37625c's GPU blend). The scene holds
-    // exposed light and so does its copy, so the sum is the source's times the one exposure. What
-    // differs per kind is the fog of the sorted fog perms (VS froxel T, S):
-    //   8 (231f8383 006): (lit + bent) T + A S.   29 (3991da00 006): DIFC.a ((..+bent) DIFC T + a S).
-    //   11 (03407341 009), 29 dual (2f95a061 006): DIFC.a ((..+bent CCH3.z CCH1) DIFC T + S k),
-    //      k = 1 - CCH1 (1 - vertex alpha), plus the frame x (1 - DIFC.a k) by the blend (One /
-    //      InvSrc1Color, o1 = DIFC.a k): unbent, unfogged.
-    //   23/30 (24670bf0/cc8afd0f 003): lit T + S (1 - w) + w frame, w = BCLR x v3 x v3.a (23) or v3.a
-    //      (30): the transmitted frame unfogged.   14 (6c1a4768, 6f53c775): no fog perm, no fog.
-    // pbr_keep is what a blend keeps of the frame (unfogged); pbr_vfw/pbr_vfk a kind's in-scatter
-    // weight, pbr_vfon off where the shader has no fog perm.
-    // Kind 36: the coverage C scales the light before the tone in both passes (source (lit + ICMC) * C),
-    // so pbr_lin already carries it.
     const auto put = [&](std::string_view what, std::string_view with) {
       const size_t at = source.find(what);
       if (at == std::string::npos) {
@@ -3666,7 +3245,6 @@ void PbrGen::patchSceneHdr() {
     rawScreen("srgb_dec(pbr_hg)", "pbr_hg");
     rawScreen("srgb_dec(pbr_sfb)", "pbr_sfb");
     rawScreen("srgb_dec(textureSampleLevel(tex7, tex7_samp,", "(textureSampleLevel(tex7, tex7_samp,");
-    // Per kind (only the kinds this shader has): the fog weights and the blend's kept frame above.
     const auto kind = [&](std::string_view what, std::string_view with) {
       const size_t at = source.find(what);
       if (at != std::string::npos) {
@@ -3684,14 +3262,11 @@ void PbrGen::patchSceneHdr() {
          "          pbr_keep = pbr_sdst * (vec3f(1.0) - pbr_vfw);");
     kind("pbr_pass = pbr_sfb * pbr_c4.x * pbr_vraw.rgb;",
          "pbr_pass = pbr_sfb * pbr_c4.x * pbr_vraw.rgb;\n          pbr_vfon = false;");
-    // Neither EnergyField permutation consumes the froxel fog terms.
     kind("pbr_alpha = max(efmask, ef1.z);",
          "pbr_alpha = max(efmask, ef1.z);\n          pbr_vfon = false;");
-    // 9d53cf06 FS002/003 read no froxel fog.
     kind("pbr_glow = lrs.rgb * lr1.y * (1.0 + lrg) * lrd.rgb * pbr_alpha;",
          "pbr_glow = lrs.rgb * lr1.y * (1.0 + lrg) * lrd.rgb * pbr_alpha;\n          pbr_vfon = false;");
     if (config.pbrKind == PbrKind::RouteHologram) {
-      // 5586D988 FS000..003 have no froxel inputs or fog sample.
       kind("pbr_glow = pbr_yri + pbr_yx * pbr_yg * (1.0 + pbr_yrm * pbr_yc3.y) + ubuf.pbr_shield[6].rgb;",
            "pbr_glow = pbr_yri + pbr_yx * pbr_yg * (1.0 + pbr_yrm * pbr_yc3.y) + ubuf.pbr_shield[6].rgb;\n          pbr_vfon = false;");
     }
@@ -3703,7 +3278,6 @@ void PbrGen::patchSceneHdr() {
          "pbr_pass = pbr_sscene * pbr_h3.z * pbr_h1.rgb * pbr_df.rgb * pbr_df.a;\n"
          "              pbr_vfw = pbr_df.a * (vec3f(1.0) - pbr_h1.rgb * (1.0 - pbr_v5.a));\n"
          "              pbr_keep = pbr_sdst * (vec3f(1.0) - pbr_vfw);");
-    // 54b4021f FS002/003 read no froxel fog.
     kind("pbr_pass = pbr_crs * (pbr_cr2.x * pbr_cr4.rgb);",
          "pbr_pass = pbr_crs * (pbr_cr2.x * pbr_cr4.rgb);\n          pbr_vfon = false;");
     kind("pbr_pass = pbr_gscene * pbr_h3.z;",
@@ -3715,11 +3289,6 @@ void PbrGen::patchSceneHdr() {
          "          pbr_keep = pbr_xw * pbr_xscene;\n"
          "          pbr_vfw = vec3f(1.0) - pbr_xw;\n          pbr_vfk = true;");
     if (config.pbrThermal && !layered && config.pbrKind == PbrKind::ThermalHeatMask) {
-      // c928a6c5 MDL_ThermalHeatMask (kb material/c928a6c5.md), the arm cannon's thermal model:
-      // its own heat, not Model_ThermalOverride. c0 = CCH0, c1 = CCH1 (pbr_shield rows 0-1), the
-      // mask TCH0 in map 1, the vertex stage's heat o (pbr_vthm), c1.y the gun's heat (HTRN). Then
-      //   t = clamp(clamp(mask.r (1 + c1.y), 0, 1) c0.w + o, 0, 1), rgb = t (1 - c1.x) + c1.x,
-      // alpha mask.a, times the inverse exposure, which the HDR scene's exposure cancels.
       put("prev = vec4f(pbr_lin + pbr_pass + pbr_keep, pbr_alpha);",
           fmt::format("prev = vec4f(pbr_lin + pbr_pass + pbr_keep, pbr_alpha);\n"
                       "      let thm_c0 = ubuf.pbr_shield[0];\n"
@@ -3729,19 +3298,6 @@ void PbrGen::patchSceneHdr() {
                       "      prev = vec4f(vec3f(thm_t * (1.0 - thm_c1.x) + thm_c1.x), thm_mask.a);",
                       sampled(1, "vec4f(0.0)")));
     } else if (config.pbrThermal && !layered) {
-      // The thermal visor's hot pass (GXSetPBRThermal): Remastered draws a mesh whose shader has no
-      // thermal technique with 02c254b6 Model_ThermalOverride (kb topic/thermal-model-render.md),
-      // which binds the mesh's own BCLR (no DIFC) and rebuilds the normal from its normal map:
-      //   g = (clamp(luma(BCLR), 0, 1) * 3.75 + 0.25) * |N.V| * c.x + c.y, unlit, unfogged.
-      // Its normal is its own, not the lit one: the map's xy decode at a quarter of the tilt
-      // (x * 0.498046875 - 0.25, 048_0 temp_52/53), N = T x + (Ng cross T) w y + Ng z is not
-      // normalised (pbr_t / pbr_b scaled back to unit T and (Ng cross T) w; a mesh the port gave no
-      // tangent stream takes the derivative frame, as its lit normal does), and without a map N is
-      // the vertex normal. The full tilt put dark specks on
-      // every silhouette, where |N.V| is small.
-      // Alpha: 1 on the opaque and alpha-test perms (the cut above has discarded), else base.a^2 *
-      // vertex alpha. c is (0.4 a, 0.4 b + 0.6) times the inverse exposure, which the HDR scene's
-      // exposure cancels, so it comes without it.
       std::string thmN = "      let thm_n = pbr_ngs;\n";
       if (!normalXy.empty()) {
         thmN = fmt::format("      let thm_ts = {} * 0.498046875 - 0.25;\n"
@@ -3763,23 +3319,6 @@ void PbrGen::patchSceneHdr() {
   }
 }
 
-// GX_AURORA_SET_PBR: replaces the TEV colour result with a metal/roughness evaluation of
-// texture maps 0-3 (base colour, glTF occlusion/roughness/metal in R/G/B, two-channel
-// tangent-space normal, emissive) lit by channel 0's GX lights and ambient. TEV alpha is
-// kept. The lobe is Metroid Prime Remastered's, as its model shader evaluates it: GGX with
-// alpha = roughness^2 floored at roughness 0.02, visibility 1/4((N.L(1-k)+k)(N.V(1-k)+k))
-// with k = alpha/2, Schlick Fresnel on the specular only, and occlusion on the direct
-// diffuse as well as the ambient. Each map is read from the TEV stage that samples it, so the material's fallback
-// TEV must reference all four; a missing map gets a neutral default. The tangent frame
-// comes from screen-space derivatives, so no tangent attribute is needed. Maths is done
-// on linearised colours and converted back, since the rest of the pipeline is gamma.
-// Channel 1's lights (bar the model shadow's, below) and a vertex-sourced ambient are not
-// used (vertex ambient falls back to a constant). With channel 0 unlit there are no lights
-// to sum and the channel's material colour, which is all an unlit surface shows, is the ambient; the game draws a model that
-// way when no light reaches it, and a room lit by an ambient volume always. A material
-// without channel 0 keeps its TEV result. A vertex colour, where the vertex format has
-// one, multiplies the diffuse albedo (not the specular) as a linear value, and its alpha
-// the output's: that is what Remastered's shader does with it.
 auto pbr_func(const ShaderConfig& config, const ShaderInfo& info, std::string& vtxOutAttrs,
               std::string& vtxXfrAttrs, size_t& vtxOutIdx, std::string_view vidx) -> std::string {
   PbrGen g(config, info, vtxOutAttrs, vtxXfrAttrs, vtxOutIdx, vidx);
@@ -3818,28 +3357,9 @@ auto pbr_func(const ShaderConfig& config, const ShaderInfo& info, std::string& v
 }
 
 absl::flat_hash_set<gfx::ShaderRef> s_seenShaders;
-} // namespace
+}
 
 namespace {
-// Stereo replay under Vulkan multiview (gfx/stereo_multiview.hpp): the shader runs
-// for both views of a two-layer eye pass. Its GX textures are 2D arrays sampled at
-// layer min(view, layers - 1), so an EFB copy taken per eye shows each eye its own
-// layer and every other texture its one layer. Its uniform, bound at the draw's
-// stereo offset (`uniformSize` is the GX uniform's size and so the stride of what
-// stage_stereo_uniforms pushes after it):
-//  - MultiviewClip: the mono uniform, then each eye's clip matrix and the eyes'
-//    render size. Everything but the clip position is computed once, in the game
-//    camera's view space (lighting comes out the same there: the eye poses are
-//    rigid), so only the position depends on the view and Adreno shares the rest
-//    between the views.
-//  - MultiviewFull: a pair of full eye uniforms, element `view & eye mask` (eye
-//    mask 0 when both eyes share one), for a draw whose texture matrix differs per
-//    eye. A uniform indexed by the view is slower on Adreno (it stays out of the
-//    constant registers, and the views share no work), so it is the exception.
-//  - EyeClipImmediate: MultiviewClip's uniform in a per-eye pass: no multiview extension
-//    or array textures, the eye from the immediates (bit 31 of imm.serial) instead of the view.
-// The functions declared ahead of vs_main that read the uniform (the volumetric fog's vf_*)
-// read the renamed one: the mono uniform, or the first eye copy.
 std::string to_multiview_source(std::string source, uint32_t uniformSize, MultiviewMode mode, bool mapBatch) {
   const bool byImmediate = mode == EyeClipImmediate;
   const bool clip = mode == MultiviewClip || byImmediate;
@@ -3852,8 +3372,6 @@ std::string to_multiview_source(std::string source, uint32_t uniformSize, Multiv
     }
     source.replace(pos, from.size(), to);
   };
-  // GX texture reads go through helpers that add the layer (textures named tex0..tex7):
-  // textureSample* -> mvSample*, and textureLoad (upstream's PhazonPool noise, kind 32) -> mvLoad.
   for (const std::string_view call : {"textureSample"sv, "textureLoad"sv}) {
     for (size_t pos = 0; !byImmediate && (pos = source.find(call, pos)) != std::string::npos;) {
       size_t end = pos + call.size();
@@ -3868,14 +3386,13 @@ std::string to_multiview_source(std::string source, uint32_t uniformSize, Multiv
                              (end + 5 >= source.size() || !(std::isalnum(static_cast<unsigned char>(source[end + 5])) ||
                                                             source[end + 5] == '_'));
       if (gxTexture) {
-        source.replace(pos, std::string_view{"texture"}.size(), "mv"); // textureSample* -> mvSample*
+        source.replace(pos, std::string_view{"texture"}.size(), "mv");
         pos += 2;
       } else {
         pos = end;
       }
     }
   }
-  // Only the GX textures (tex0..tex7) become arrays: the BRDF table and the other 2D bindings stay.
   for (u32 i = 0; !byImmediate && i < MaxTextures; ++i) {
     const std::string from = fmt::format("var tex{}: texture_2d<f32>", i);
     if (const size_t pos = source.find(from); pos != std::string::npos) {
@@ -3907,8 +3424,8 @@ std::string to_multiview_source(std::string source, uint32_t uniformSize, Multiv
           body.replace(pos, from.size(), to);
         }
       };
-      // The clip position per view: points and lines expand around theirs too.
-      for (const std::string_view position : {"mv_pos"sv, "mv_pos_a"sv, "mv_pos_b"sv}) {
+      for (const std::string_view position :
+           {"mv_pos"sv, "mv_pos_a"sv, "mv_pos_b"sv, "icy_vpos"sv, "dc_mv"sv, "sh_pos"sv, "sh_v0"sv, "sh_v1"sv}) {
         replace_all(fmt::format("vec4f({}, 1.0) * ubuf.proj", position),
                     fmt::format("select(vec4f({0}, 1.0) * ubuf_mv.eye_clip0, vec4f({0}, 1.0) * ubuf_mv.eye_clip1, "
                                 "mv_eye1)",
@@ -3924,14 +3441,43 @@ std::string to_multiview_source(std::string source, uint32_t uniformSize, Multiv
                                     "mv_view_in != 0u;") +
                          body);
     }
-    replace_once(fragmentEntry,
-                 std::string{byImmediate ? fragmentEntry : fragmentEntryView} + "\n    let ubuf = &ubuf_mv.u;");
+    const std::string_view monoView = "normalize(-in.pbr_pos)";
+    const size_t fsStart = source.find(fragmentEntry);
+    size_t fsEnd = std::string::npos;
+    if (fsStart != std::string::npos) {
+      const size_t open = source.find('{', fsStart + fragmentEntry.size() - 1);
+      int depth = 0;
+      for (size_t at = open; at != std::string::npos && at < source.size(); ++at) {
+        depth += source[at] == '{' ? 1 : source[at] == '}' ? -1 : 0;
+        if (depth == 0) {
+          fsEnd = at;
+          break;
+        }
+      }
+    }
+    bool eyeOrigin = false;
+    if (fsEnd != std::string::npos) {
+      std::string fs = source.substr(fsStart, fsEnd - fsStart);
+      for (size_t at = 0; (at = fs.find(monoView, at)) != std::string::npos;) {
+        constexpr std::string_view eyeView = "normalize(mv_eye_origin - in.pbr_pos)";
+        fs.replace(at, monoView.size(), eyeView);
+        at += eyeView.size();
+        eyeOrigin = true;
+      }
+      source.replace(fsStart, fsEnd - fsStart, fs);
+    }
+    std::string fragmentPrologue = "\n    let ubuf = &ubuf_mv.u;";
+    if (eyeOrigin) {
+      fragmentPrologue += byImmediate ? "\n    let mv_eye_origin = select(ubuf_mv.eye_origin0.xyz, ubuf_mv.eye_origin1.xyz, "
+                                        "(imm.serial >> 31u) != 0u);"
+                                      : "\n    let mv_eye_origin = select(ubuf_mv.eye_origin0.xyz, ubuf_mv.eye_origin1.xyz, "
+                                        "mv_view_in != 0u);";
+    }
+    replace_once(fragmentEntry, std::string{byImmediate ? fragmentEntry : fragmentEntryView} + fragmentPrologue);
   } else {
     replace_once("var<uniform> ubuf: Uniform;", "var<uniform> ubuf_eyes: array<UniformEye, 2>;");
     replace_once("    var out: VertexOutput;", "    var out: VertexOutput;\n    mv_view = mv_view_in;\n"
                                                "    let ubuf = &ubuf_eyes[mv_view_in & (imm.serial >> 31u)].u;");
-    // The fragment shader reads only what both eye copies share (the eyes have one
-    // size), so the first; the PBR lighting's view-space lights differ per eye.
     const size_t fragmentStart = source.find("fn fs_main(");
     const bool fragmentReadsLights =
         fragmentStart != std::string::npos && source.find("ubuf.lights", fragmentStart) != std::string::npos;
@@ -3939,12 +3485,6 @@ std::string to_multiview_source(std::string source, uint32_t uniformSize, Multiv
                                     (fragmentReadsLights ? "\n    let ubuf = &ubuf_eyes[mv_view_in & (imm.serial >> 31u)].u;"
                                                          : "\n    let ubuf = &ubuf_eyes[0].u;"));
   }
-  // PrimedGun: the module-scope functions ahead of vs_main read the uniform by its name as well:
-  // the volumetric fog's vf_at, vf_depth, vf_tone, vf_untone and vf_apply (uniformPre). The
-  // `let ubuf` above exists only inside vs_main and fs_main, so they read the renamed uniform.
-  // What they read (volfog, volfog_tone) is the same for both eyes: the mono uniform, or the
-  // first eye copy. Everything else ahead of vs_main is a declaration that reads no `ubuf.`
-  // (the renamed uniform, ubuf_mv or ubuf_eyes, among them).
   if (const size_t helpersEnd = source.find("\n@vertex\nfn vs_main("); helpersEnd == std::string::npos) {
     complete = false;
   } else {
@@ -3953,7 +3493,7 @@ std::string to_multiview_source(std::string source, uint32_t uniformSize, Multiv
     std::string helpers = source.substr(0, helpersEnd);
     for (size_t pos = 0; (pos = helpers.find(from, pos)) != std::string::npos;) {
       if (pos > 0 && (std::isalnum(static_cast<unsigned char>(helpers[pos - 1])) || helpers[pos - 1] == '_')) {
-        pos += from.size(); // the end of a longer name
+        pos += from.size();
         continue;
       }
       helpers.replace(pos, from.size(), to);
@@ -3961,8 +3501,6 @@ std::string to_multiview_source(std::string source, uint32_t uniformSize, Multiv
     }
     source.replace(0, helpersEnd, helpers);
   }
-  // Upstream appends shadow entry points after the world shaders. They share
-  // the renamed uniform binding, but render a mono shadow map from its first copy.
   for (const std::string_view entry : {"fn vs_shadow"sv, "fn fs_shadow"sv}) {
     for (size_t pos = 0; (pos = source.find(entry, pos)) != std::string::npos;) {
       const size_t begin = source.find('{', pos);
@@ -4024,22 +3562,20 @@ struct UniformMV {{
     eye_clip0: mat4x4f,
     eye_clip1: mat4x4f,
     eye_render: vec4f,
+    eye_origin0: vec4f,
+    eye_origin1: vec4f,
 }};
 {3})""",
                      byImmediate ? ""sv : "enable chromium_experimental_multiview;\n"sv, source, uniformSize,
                      byImmediate ? ""sv : kMultiviewHelpers);
 }
-} // namespace
+}
 
 std::string_view inventory_visor_expr(std::string_view name) noexcept {
   return name == "alpha" ? InvAlphaExpr : name == "weight" ? InvWeightExpr : std::string_view{};
 }
 
 namespace {
-// The sun shadow map's alpha-tested caster of a Remastered cutout (shadowPass 2): vs_shadow_cut is vs_main (so the
-// fragment stage gets every interpolant) with the position of vs_shadow, and fs_shadow is fs_main up to its cut test
-// (marked //@CUT_END), where it returns: the pixel the colour pass discards casts no shadow either. Remastered's
-// DepthOnly perms of the three cutout shaders (93e0c484, 0b2e072b, 42fe2ed0) are the same test followed by KIL.
 void add_cut_caster(std::string& source, const ShaderConfig& config) {
   constexpr std::string_view marker = "//@CUT_END";
   constexpr std::string_view fsHead = "@fragment\nfn fs_main(in: VertexOutput) -> @location(0) vec4f {";
@@ -4069,7 +3605,6 @@ void add_cut_caster(std::string& source, const ShaderConfig& config) {
   vs.replace(find_anchor(vs, "fn vs_main("), 11, "fn vs_shadow_cut(");
   vs += "\n    var shadow_pos = vec4f(mv_pos, 1.0) * ubuf.shadow_caster[imm.serial];"
         "\n    shadow_pos.z = max(shadow_pos.z, 0.0);"
-        // As vs_shadow: an actor's caster[0] holds its height weight in column 3, so w is pinned to 1.
         "\n    shadow_pos.w = 1.0;"
         "\n    out.pos = shadow_pos;";
   vs += vsTail;
@@ -4081,13 +3616,12 @@ void add_cut_caster(std::string& source, const ShaderConfig& config) {
   }
   source += "\n\n" + vs + "\n\n" + fs + "\n";
 }
-} // namespace
+}
 
 bool apply_dst_alpha_mode(std::string& source, DstAlphaMode mode) noexcept {
   if (mode == DstAlphaMode::None) {
     return true;
   }
-  // fs_main's own return (the draw-id and actor-decal tails replace it and return alpha 1 already).
   constexpr std::string_view tail = "    return prev;\n}";
   const size_t at = source.rfind(tail);
   if (mode == DstAlphaMode::Replace) {
@@ -4120,11 +3654,6 @@ bool shader_has_cut_caster(const ShaderConfig& config) noexcept {
 }
 
 namespace {
-// Texture vertex fetch (gfx::g_vertexFetchTexture): the shader reads the vertex and array data from
-// R32Uint textures instead of read-only storage arrays, which a GPU with no vertex-stage storage
-// buffers cannot declare. Every word access already goes through load_word, which addresses the
-// texture as rows of 4096 texels (gfx::detail::FetchTextureRowBytes), so this only rewrites the
-// data's declarations, the helpers' parameter types and load_word's body.
 void apply_texture_vertex_fetch(std::string& source) {
   const auto replaceAll = [&source](std::string_view from, std::string_view to) {
     for (size_t at = source.find(from); at != std::string::npos; at = source.find(from, at + to.size())) {
@@ -4133,11 +3662,9 @@ void apply_texture_vertex_fetch(std::string& source) {
   };
   replaceAll("var<storage, read> vbuf: array<u32>;", "var vbuf: texture_2d<u32>;");
   replaceAll("var<storage, read> abuf: array<u32>;", "var abuf: texture_2d<u32>;");
-  // The helpers take the data as a parameter; a texture is a value, not a pointer to one.
   replaceAll("ptr<storage, array<u32>>", "texture_2d<u32>");
   replaceAll("&vbuf", "vbuf");
   replaceAll("&abuf", "abuf");
-  // The only word read: the storage version's arrayLength guard becomes the texture's extent.
   constexpr std::string_view guard = "  if (word_idx < arrayLength(p)) {\n    return p[word_idx];\n  }\n  return 0u;\n";
   const size_t wordAt = find_anchor(source, guard);
   source.replace(wordAt, guard.size(),
@@ -4146,8 +3673,6 @@ void apply_texture_vertex_fetch(std::string& source) {
                  "    return textureLoad(p, vec2u(word_idx & 4095u, word_idx >> 12u), 0).x;\n"
                  "  }\n"
                  "  return 0u;\n");
-  // A few expressions index the data directly (the fog row, the TEV colour rows); they become
-  // load_word calls, as their indices are u32 word indices and never nested.
   for (const std::string_view name : {"vbuf"sv, "abuf"sv}) {
     std::string needle{name};
     needle += '[';
@@ -4165,7 +3690,7 @@ void apply_texture_vertex_fetch(std::string& source) {
     }
   }
 }
-} // namespace
+}
 
 std::string build_shader_source(const ShaderConfig& config) noexcept {
   ZoneScoped;
@@ -4248,7 +3773,6 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
   std::string vtxXfrAttrs;
   size_t vtxOutIdx = 0;
 
-  // Load points for line/point expansion
   std::string_view vidxAttr = "vidx"sv;
   if (config.lineMode != 0) {
     vtxInAttrs += ",\n    @builtin(instance_index) iidx: u32";
@@ -4258,7 +3782,6 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
         "\n    line_tex_offset: f32,"
         "\n    line_texcoord_mask: u32,";
     if (config.lineMode == 3) {
-      // GX_POINTS: each instance = one vertex, expand to quad
       vtxXfrAttrsPre += fmt::format(
           "\n    let in_vidx = iidx;"
           "\n    let in_pos = {};"
@@ -4266,7 +3789,6 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
           "\n    let mv_pos = vec4f(in_pos, 1.0) * ubuf.postex_mtx[in_pnmtxidx];",
           attr_load(config, GX_VA_POS, "in_vidx"sv), attr_load(config, GX_VA_PNMTXIDX, "in_vidx"sv));
     } else {
-      // GX_LINES / GX_LINESTRIP: each instance = two vertices, expand to quad
       vtxXfrAttrsPre += fmt::format(
           "\n    let use_b = vidx >= 2u;"
           "\n    let vidx_a = iidx * {}u;"
@@ -4290,7 +3812,6 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
     vtxXfrAttrsPre += fmt::format("\n    let in_pnmtxidx = {}u;", config.currentPnMtx);
   }
 
-  // Load vertex attributes
   u32 nativeLocation = 0;
   for (GXAttr attr = GX_VA_PNMTXIDX; attr <= GX_VA_TEX7; attr = static_cast<GXAttr>(attr + 1)) {
     const auto attrType = config.attrs[attr].attrType;
@@ -4301,19 +3822,14 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
       vtxInAttrs += fmt::format(",\n    @location({}) native_attr{}: {}", nativeLocation++,
                                 static_cast<u32>(attr), native_input_type(attr, config.attrs[attr]));
     }
-    // in_pnmtxidx and in_pos written above for line mode
     if ((attr != GX_VA_PNMTXIDX && attr != GX_VA_POS) || config.lineMode == 0) {
       vtxXfrAttrsPre += fmt::format("\n    let {} = {};", vtx_attr(config, attr), attr_load(config, attr, vidxAttr));
     }
   }
   if (config.pbr != 0) {
-    // Only while the vertex still carries POS as an index. CPU de-indexing (GXState::deindexVertices,
-    // the VR default) inlines the position itself (attrType GX_DIRECT) and native vertex input has no
-    // vbuf record, so such a draw takes the fade from its view-space height (pbr_bind_y -1).
     const auto posType = config.attrs[GX_VA_POS].attrType;
     if (config.pbrBindPos && (posType == GX_INDEX8 || posType == GX_INDEX16) && !config.nativeVertices) {
       const auto& pm = config.attrs[GX_VA_POS];
-      // TEX7's array holds the bind-pose positions (12 bytes each), indexed like POS.
       const auto index = fmt::format(fmt::runtime(pm.attrType == GX_INDEX8 ? "raw_fetch_u8_1(&vbuf, imm.vtx_start + {} * {}u + {}u)"
                                                               : "raw_fetch_u16_1(&vbuf, imm.vtx_start + {} * {}u + {}u, false)"),
                                      vidxAttr, config.vtxStride, pm.offset);
@@ -4344,11 +3860,6 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
                                   attr_load_nbt_slice(config, NbtSlice::T, vidxAttr));
   }
 
-  // Remastered's procedural foliage sway (WindAnimData c4[0..3], in pbr_shield[0..3]): the
-  // model's position moves by the inverse of the model->world 3x3 (rows in pbr_shield[4..6],
-  // the world translation in their w) applied to a per-axis sine, scaled by the vertex
-  // colour's alpha. The impulse terms (c4[4..11]) are zero without a source.
-  // The sway as WGSL: wind_pos from the model-space position and the vertex colour (its alpha is the weight).
   const bool hasWind = config.pbr && config.pbrKind == PbrKind::Standard && config.attrs[GX_VA_CLR0].attrType != GX_NONE;
   const auto windCode = [&](const std::string& pos, const std::string& clr) {
     return fmt::format(
@@ -4371,9 +3882,6 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
         pos, clr);
   };
 
-  // The pickup's (kind 15, Remastered's PickUp 3E95A9FE, perm 000_1) travelling bump: the skinned model-space
-  // position moves along its unit normal by sin(CCH3.y t - CCH3.x p.y) CCH3.z a, a = the vertex colour's alpha
-  // (raw), times vp_c1[0].x (an engine constant, 1 here). CCH3 is pbr_shield[3], t is pbr_param.x.
   const bool hasBump = config.pbr && config.pbrKind == PbrKind::Pickup && config.attrs[GX_VA_CLR0].attrType != GX_NONE &&
                        config.attrs[GX_VA_NRM].attrType != GX_NONE;
   const auto bumpCode = [&](const std::string& pos, const std::string& clr, const std::string& nrm) {
@@ -4385,16 +3893,8 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
         pos, clr, nrm);
   };
 
-  // ShaderConfig::shadow: vs_shadow places the vertex in the sun's shadow map (gfx/shadow.cpp's caster pass).
   std::string shadowVs;
-  // Keep the native-vertex caster entry in stereo variants too: multiview_shader
-  // rewrites its uniform binding alongside the world entries. The shadow pass
-  // itself still draws from the first eye uniform.
   if (config.shadow && config.lineMode == 0) {
-    // PrimedGun: with native vertex input (ShaderConfig::nativeVertices) attr_load reads vs_main's
-    // vertex inputs, so vs_shadow declares them too; the caster's pipeline is built with the same
-    // vertex buffer layout (create_pipeline). lineMode is 0 here, so vtxInAttrs holds only those
-    // inputs, and nothing without native input (the entry point reads as upstream's).
     shadowVs = fmt::format(
         "\n\n@vertex\nfn vs_shadow(@builtin(vertex_index) vidx: u32{}) -> @builtin(position) vec4f {{", vtxInAttrs);
     if (config.attrs[GX_VA_PNMTXIDX].attrType == GX_NONE) {
@@ -4403,7 +3903,6 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
       shadowVs += fmt::format("\n    let {} = {};", vtx_attr(config, GX_VA_PNMTXIDX),
                               attr_load(config, GX_VA_PNMTXIDX, vidxAttr));
     }
-    // Remastered's depth/shadow perm (000_1) carries the same sway, so the caster moves with the foliage.
     std::string shadowPos = vtx_attr(config, GX_VA_POS);
     std::string shadowWind;
     if (hasWind) {
@@ -4415,19 +3914,12 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
     shadowVs += shadowWind;
     shadowVs += fmt::format("\n    let mv_pos = vec4f({}, 1.0) * ubuf.postex_mtx[in_pnmtxidx];"
                             "\n    var pos = vec4f(mv_pos, 1.0) * ubuf.shadow_caster[imm.serial];"
-                            // Pancaked: a caster further toward the sun than the map reaches (a roof high
-                            // over the floor) sits on its near plane rather than being clipped. The map is
-                            // orthographic, so that moves nothing across it.
                             "\n    pos.z = max(pos.z, 0.0);"
-                            // The map is orthographic: an actor's caster[0] holds its height weight in column 3
-                            // (the decal reads it), so w is pinned to 1 rather than taken from the matrix.
                             "\n    pos.w = 1.0;"
                             "\n    return pos;\n}}",
                             shadowPos);
   }
   if (config.mapBatch) {
-    // The ordered map stream interleaves fills and line quads. Expand endpoints
-    // in this eye's clip space, just as the existing GX_LINES shader does.
     vtxOutAttrs += fmt::format("\n    @location({}) @interpolate(flat) map_fill: u32,", vtxOutIdx++);
     vtxXfrAttrsPre +=
         "\n    let mv_pos_a = vec4f(in_pos, 1.0) * ubuf.postex_mtx[in_pnmtxidx];"
@@ -4448,9 +3940,6 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
   } else if (config.lineMode == 0) {
     std::string windPos = vtx_attr(config, GX_VA_POS);
     if (config.pbrKind == PbrKind::RouteHologram) {
-      // 5586D988 VS000 c1[0].x: NVN control+0x700 points to stage+0x500,
-      // binary32 0x3dcccccd. Import conjugates source X/Z scaling by its affine
-      // transform: layer-height.xyz is source Y, the next three scalars its dual.
       vtxXfrAttrsPre += fmt::format(R"(
     let holo_fade = clamp(ubuf.pbr_shield[3].x * ubuf.pbr_shield[7].w, 0.0, 1.0);
     let holo_apex = ubuf.pbr_shield[2].xyz;
@@ -4462,10 +3951,6 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
       windPos = "holo_pos";
     }
     if (config.pbrKind == PbrKind::ChozoLore) {
-      // 9d53cf06 VS002: the wave w (vp_c5[0] = CCH2, row 2; vp_c4[0].x the time) pushes the vertex
-      // along its normal by w x col.a x CCH2.y x vp_c1[0].x (0.1, binary32 0x3dcccccd at 002_1+0x4d0).
-      // The map's texcoord is the object position on Remastered's Z and Y (the port's Y and Z) times
-      // the model's scale on that axis, x 0.1; w goes along for the glow.
       const std::string clr = config.attrs[GX_VA_CLR0].attrType != GX_NONE ? vtx_attr(config, GX_VA_CLR0) : "vec4f(1.0)";
       const std::string nrm = config.attrs[GX_VA_NRM].attrType != GX_NONE ? vtx_attr(config, GX_VA_NRM) : "vec3f(0.0)";
       vtxXfrAttrsPre += fmt::format(R"(
@@ -4495,7 +3980,6 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
         "\n    out.pos = vec4f(mv_pos, 1.0) * ubuf.proj;",
         windPos);
   } else if (config.lineMode == 3) {
-    // GX_POINTS: expand single vertex to axis-aligned screen-space square
     vtxXfrAttrsPre +=
         "\n    let clip = vec4f(mv_pos, 1.0) * ubuf.proj;"
         "\n    let viewport_scale = ubuf.render_viewport_size / max(ubuf.logical_viewport_size, vec2f(1.0));"
@@ -4506,11 +3990,6 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
         "\n    let offset_ndc = (offset_px * 2.0) / ubuf.render_viewport_size;"
         "\n    out.pos = vec4f(clip.xy + offset_ndc * clip.w, clip.zw);";
   } else {
-    // GX_LINES / GX_LINESTRIP: expand line segment perpendicular to direction
-    // Port: GX clips a line at the near plane before widening it. An endpoint behind the eye has a
-    // negative w, so its NDC flips to the far side and the widened quad spans the screen: move it
-    // onto w = eps along the segment first, and drop a segment with both ends behind (z = -2w is
-    // clipped).
     vtxXfrAttrsPre +=
         "\n    var clip_a = vec4f(mv_pos_a, 1.0) * ubuf.proj;"
         "\n    var clip_b = vec4f(mv_pos_b, 1.0) * ubuf.proj;"
@@ -4540,11 +4019,6 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
       "\n    let mv_nrm = select(nrm_tmp, normalize(nrm_tmp), dot(nrm_tmp, nrm_tmp) > 1e-10);",
       vtx_attr(config, GX_VA_NRM));
   if (config.pbr != 0 && config.pbrKind == PbrKind::Icy && config.lineMode == 0) {
-    // Kind 47, RenderIcy's vertex stage (Remastered 0xfc4794): in Remastered's world space R = (-x, z, y)
-    // (pbr_shield[4..6] turn view space into the game's world), each vertex goes out along its normal by
-    // c.x times the distance to the nearest point of a jittered grid at c.z x its xy, then along the freeze
-    // direction d by c.y |sin 20 y| where the normal faces d, its normal bent toward d as far.
-    // c = pbr_shield[0] (0.1k, 0.2k, 2, 0), k the freeze's ramp; d = pbr_shield[1].xyz.
     vtxXfrAttrsPre += R"""(
     let icy_c = ubuf.pbr_shield[0];
     let icy_d = ubuf.pbr_shield[1].xyz;
@@ -4579,19 +4053,12 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
     out.pos = vec4f(icy_vpos, 1.0) * ubuf.proj;)""";
   }
   if (config.actorDecal != 0 && config.lineMode == 0) {
-    // Remastered's projected actor shadow (gfx/actor_shadow.hpp): the fragment stage needs the view-space
-    // position, and the decal sits 0.015 m toward the camera so it wins LEQUAL against the surface it paints.
     vtxOutAttrs += fmt::format("\n    @location({}) dc_pos: vec3f,", vtxOutIdx++);
     vtxXfrAttrsPre += "\n    out.dc_pos = mv_pos;"
-                      "\n    out.pos = vec4f(mv_pos + vec3f(0.0, 0.0, 0.015), 1.0) * ubuf.proj;";
+                      "\n    let dc_mv = mv_pos + vec3f(0.0, 0.0, 0.015);"
+                      "\n    out.pos = vec4f(dc_mv, 1.0) * ubuf.proj;";
   }
   if (config.shell != 0 && config.lineMode == 0) {
-    // GX_AURORA_PORT_SHELL, Model_SilhouetteShell's vertex stage: the model pushed out along its
-    // normalised model-space normal by a breathing amount that grows with the view distance, then
-    // every depth shifted by the constant CScopedGraphicsDepthBias gives: k, the depth change
-    // from moving the bounds centre (view depth shell[5].w) shell[5].y units farther, through
-    // this projection whatever its depth convention (z += k w). Both passes run this same code,
-    // so the colour pass meets the prepass's depth exactly (pos is @invariant).
     vtxXfrAttrsPre += fmt::format(
         "\n    let sh_t = clamp((length(mv_pos) - ubuf.shell[4].x) / (ubuf.shell[4].y - ubuf.shell[4].x), 0.0, 1.0);"
         "\n    let sh_a = ubuf.shell[0].x * ubuf.shell[0].y * (1.0 + sin(ubuf.shell[5].x * 6.0) * ubuf.shell[4].w);"
@@ -4600,16 +4067,16 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
         "\n    let sh_dir = select(sh_n, normalize(sh_n), dot(sh_n, sh_n) > 1e-10);"
         "\n    let sh_pos = mv_pos + vec4f(sh_dir * sh_e, 0.0) * ubuf.postex_mtx[in_pnmtxidx];"
         "\n    out.pos = vec4f(sh_pos, 1.0) * ubuf.proj;"
-        "\n    let sh_c0 = vec4f(0.0, 0.0, -ubuf.shell[5].w, 1.0) * ubuf.proj;"
-        "\n    let sh_c1 = vec4f(0.0, 0.0, -(ubuf.shell[5].w + ubuf.shell[5].y), 1.0) * ubuf.proj;"
+        "\n    let sh_v0 = vec3f(0.0, 0.0, -ubuf.shell[5].w);"
+        "\n    let sh_v1 = vec3f(0.0, 0.0, -(ubuf.shell[5].w + ubuf.shell[5].y));"
+        "\n    let sh_c0 = vec4f(sh_v0, 1.0) * ubuf.proj;"
+        "\n    let sh_c1 = vec4f(sh_v1, 1.0) * ubuf.proj;"
         "\n    if (ubuf.shell[5].w > 0.0) {{"
         "\n        out.pos.z += (sh_c1.z / sh_c1.w - sh_c0.z / sh_c0.w) * out.pos.w;"
         "\n    }}",
         vtx_attr(config, GX_VA_NRM));
   }
   if (config.clipPlane && config.lineMode == 0) {
-    // GX_AURORA_SET_CLIP_PLANE: the signed distance to the plane, interpolated; the fragment stage
-    // discards below zero (a hard cut, as a hardware clip distance).
     vtxOutAttrs += fmt::format("\n    @location({}) clip_d: f32,", vtxOutIdx++);
     vtxXfrAttrsPre += "\n    out.clip_d = dot(vec4f(mv_pos, 1.0), ubuf.clip_plane);";
   }
@@ -4624,7 +4091,6 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
   std::string fragmentFnPre;
   std::string fragmentFn;
   if (config.mapBatch) {
-    // GX lines ignore culling; only the fill primitives inherit the GX mode.
     if (config.mapCull == GX_CULL_FRONT) {
       fragmentFnPre += "\n    if (in.map_fill != 0u && map_front) { discard; }";
     } else if (config.mapCull == GX_CULL_BACK) {
@@ -4648,7 +4114,6 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
     };
     const bool alphaCompareColor =
         stage.alphaOp.op >= GX_TEV_COMP_R8_GT && stage.alphaOp.op <= GX_TEV_COMP_BGR24_EQ;
-    // Packed alpha comparisons use color A/B from before this stage writes its color result.
     if (alphaCompareColor) {
       fragmentFn += fmt::format("\n    let tev_cmp_a{0} = {1};\n    let tev_cmp_b{0} = {2};", idx,
                                 color_arg(stage.colorPass.a), color_arg(stage.colorPass.b));
@@ -4696,7 +4161,7 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
   } else {
     fragmentFnPre += "\n    var prev: vec4f;";
   }
-  for (int i = 1 /* Skip TEVPREV */; i < info.loadsTevReg.size(); ++i) {
+  for (int i = 1 ; i < info.loadsTevReg.size(); ++i) {
     if (info.loadsTevReg.test(i)) {
       uniBufAttrs += fmt::format("\n    tevreg{}: vec4f,", i - 1);
       fragmentFnPre += fmt::format("\n    var tevreg{0} = ubuf.tevreg{0};", i - 1);
@@ -4728,7 +4193,6 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
       vtxXfrAttrs += fmt::format(FMT_STRING(R"""(
     out.mv_pos = mv_pos;
     out.mv_nrm = mv_nrm;)"""));
-      // Interpolation shortens the normal; renormalised as the vertex stage does.
       fragmentFnPre += "\n    let pp_nrm = select(in.mv_nrm, normalize(in.mv_nrm), dot(in.mv_nrm, in.mv_nrm) > 1e-10);";
     }
   }
@@ -4753,7 +4217,6 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
       uniBufAttrs += fmt::format("\n    cc{0}a_mat: vec4f,", i);
     }
 
-    // Output vertex color if necessary
     if (config.perPixelLight) {
       if ((cc.lightingEnabled && cc.ambSrc == GX_SRC_VTX) || cc.matSrc == GX_SRC_VTX ||
           (cca.lightingEnabled && cca.ambSrc == GX_SRC_VTX) || cca.matSrc == GX_SRC_VTX) {
@@ -4789,7 +4252,6 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
       vtxOutAttrs += fmt::format("\n    @location({}) tex{}_uv: vec2f,", vtxOutIdx++, i);
     }
     if (is_emboss_texgen(tcg.type)) {
-      // Emboss bump: offset the source texcoord by the light projected onto tangent/binormal
       const u32 lightIdx = tcg.type - GX_TG_BUMP0;
       vtxXfrAttrs += fmt::format(
           "\n    let bump_ldir{0} = normalize(ubuf.lights[{1}].pos - mv_pos);"
@@ -4811,14 +4273,12 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
     } else if (tcg.src == GX_TG_NRM) {
       vtxXfrAttrs += fmt::format("\n    var tc{} = vec4f({}, 1.0);", i, vtx_attr(config, GX_VA_NRM));
     } else if (tcg.src == GX_TG_COLOR0) {
-      // Per-pixel lighting has no vertex-stage out.cc0; fall back to the raw vertex colour there.
       if (config.perPixelLight) {
         vtxXfrAttrs += fmt::format("\n    var tc{} = {};", i, vtx_attr(config, GX_VA_CLR0));
       } else {
         vtxXfrAttrs += fmt::format("\n    var tc{} = out.cc0;", i);
       }
     } else if (tcg.src == GX_TG_COLOR1) {
-      // Per-pixel lighting has no vertex-stage out.cc1; fall back to the raw vertex colour there.
       if (config.perPixelLight) {
         vtxXfrAttrs += fmt::format("\n    var tc{} = {};", i, vtx_attr(config, GX_VA_CLR1));
       } else {
@@ -4829,11 +4289,6 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
     } else if (tcg.src == GX_TG_TANGENT) {
       vtxXfrAttrs += fmt::format("\n    var tc{} = vec4f({}, 1.0);", i, nbt_slice_local(NbtSlice::T));
     } else if (tcg.src == GX_MAX_TEXGENSRC) {
-      // The game leaves a texcoord generator's source register undefined when
-      // it disables that generator, and only writes the ones it enables. This
-      // value means "no source": the stage contributes nothing, so give it a
-      // constant texcoord instead of aborting on the game's own idle state.
-      // Logging already skips this value (see the dump above).
       vtxXfrAttrs += fmt::format("\n    var tc{} = vec4f(0.0, 0.0, 1.0, 1.0);", i);
     } else
       UNLIKELY FATAL("unhandled tcg src {}", underlying(tcg.src));
@@ -4841,8 +4296,6 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
       if (info.indexAttr.test(GX_VA_TEX0MTXIDX + i)) {
         vtxXfrAttrs += fmt::format("\n    var tc{0}_tmp = tc{0} * ubuf.postex_mtx[in_texmtxidx{0} / 3u];", i);
       } else {
-        // The matrix from the uniform (texcoord_scale[i].z, TexMtxIdentity for GX_IDENTITY), so the
-        // pipeline does not key it (pipeline_unused_inputs).
         vtxXfrAttrs += fmt::format(
             "\n    var tc{0}_tmp = tc{0}.xyz;"
             "\n    let tc{0}_mtx = u32(ubuf.texcoord_scale[{0}].z);"
@@ -4865,9 +4318,7 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
       vtxXfrAttrs +=
           fmt::format("\n    var tc{0}_proj = vec4f(tc{0}_tmp.xyz, 1.0) * ubuf.postmtx[{1}];", i, postMtxIdx);
     }
-    // Apply line/point tex offset
     if (config.lineMode == 3) {
-      // GX_POINTS: offset S for right columns, T for bottom rows
       vtxXfrAttrs += fmt::format(
           "\n    if ((ubuf.line_texcoord_mask & (1u << {0})) != 0u) {{"
           "\n        if ((vidx & 1u) != 0u) {{ tc{0}_proj.x += ubuf.line_tex_offset; }}"
@@ -4875,7 +4326,6 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
           "\n    }}",
           i);
     } else if (config.lineMode != 0) {
-      // GX_LINES / GX_LINESTRIP: offset one axis for perpendicular side
       vtxXfrAttrs += fmt::format(
           "\n    if ((ubuf.line_texcoord_mask & (1u << {0})) != 0u && (vidx & 1u) != 0u) {{"
           "\n        tc{0}_proj.y += ubuf.line_tex_offset;"
@@ -4890,8 +4340,6 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
       fragmentFnPre += fmt::format("\n    var tex{0}_uv = in.tex{0}_uv.xy;", i);
     }
   }
-  // Multiple TEV stages may reference the same indirect stage,
-  // so we sample each indirect texture only once.
   const auto ind_scale = [](const GXIndTexScale s) -> std::string_view {
     switch (s) {
     case GX_ITS_1:
@@ -4923,9 +4371,6 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
     const auto& indStage = config.indStages[i];
     const u32 texCoordId = underlying(indStage.texCoordId);
     const u32 texMapId = underlying(indStage.texMapId);
-    // GX applies the SU texture-coordinate scale before the indirect stage scale.
-    // The shader carries normalized UVs, so convert that texel-space result back
-    // into normalized coordinates for the indirect texture sample.
     const auto scaleExpr =
         fmt::format("tex{0}_uv * ubuf.texcoord_scale[{0}].xy * vec2f({1}, {2}) / ubuf.tex{3}_size_bias.xy", texCoordId,
                     ind_scale(indStage.scaleS), ind_scale(indStage.scaleT), texMapId);
@@ -4938,8 +4383,6 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
   if (info.usedIndStages.any()) {
     fragmentFnPre += "\n    var t_TexCoord = vec2f(0.0);";
   }
-  // PBR mode bit 8192 (8ce05ed0): the first stage reading map 0 samples at uv + (INDI.xy - 0.5) * INDS,
-  // INDI being map 1 on its own texcoord. The bit is read at run time from the material.
   int indBase = -1, indMr = -1;
   if (config.pbr) {
     const bool indShadowed = config.tevStageCount > 2 && config.tevStages[0].channelId == GX_COLOR1A1;
@@ -4970,7 +4413,6 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
     if (needsTevTexCoord) {
       fragmentFnPre += fmt::format("\n    // TEV stage {} indirect", i);
 
-      // Apply indirect texture matrix (produces a texel-space offset)
       std::string indirectOffsetTexel;
       if (needsIndirectCoord && hasIndirectStage) {
         std::string_view fmtShift;
@@ -5016,7 +4458,6 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
         }
 
         if (stage.indTexMtxId >= GX_ITM_0 && stage.indTexMtxId <= GX_ITM_2) {
-          // Static 2x3 matrix: dot(mat_row, vec3(S,T,U)) * scale
           u32 mtxIdx = stage.indTexMtxId - GX_ITM_0;
           fragmentFnPre += fmt::format(
               "\n    let ind{0}_c0 = ubuf.ind_mtx[{1}][0];"
@@ -5029,7 +4470,6 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
               ") * ind{0}_c1.z",
               i);
         } else if (stage.indTexMtxId >= GX_ITM_S0 && stage.indTexMtxId <= GX_ITM_S2 && hasBaseCoord) {
-          // Dynamic S: result = scaled texcoord * ind_coord.x * scale / 256
           u32 mtxIdx = stage.indTexMtxId - GX_ITM_S0;
           u32 regTexCoord = underlying(stage.texCoordId);
           indirectOffsetTexel = fmt::format(
@@ -5037,7 +4477,6 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
               " * ubuf.ind_mtx[{2}][1][2] / 256.0",
               i, regTexCoord, mtxIdx);
         } else if (stage.indTexMtxId >= GX_ITM_T0 && stage.indTexMtxId <= GX_ITM_T2 && hasBaseCoord) {
-          // Dynamic T: result = scaled texcoord * ind_coord.y * scale / 256
           u32 mtxIdx = stage.indTexMtxId - GX_ITM_T0;
           u32 regTexCoord = underlying(stage.texCoordId);
           indirectOffsetTexel = fmt::format(
@@ -5047,10 +4486,8 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
         }
       }
 
-      // Don't convert to/from texel space if we can avoid it
       const bool useSimpleCoords = stage.indTexMtxId == GX_ITM_OFF && !stage.indTexAddPrev;
 
-      // Wrap base coord and combine with the indirect translation.
       auto wrap_comp = [](GXIndTexWrap wrap, std::string&& coord) -> std::string {
         switch (wrap) {
         case GX_ITW_OFF:
@@ -5122,7 +4559,6 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
     CHECK(stage.texMapId != GX_TEXMAP_NULL, "unmapped texture for stage {}", i);
     CHECK(stage.texCoordId != GX_TEXCOORD_NULL, "unmapped texcoord for stage {}", i);
     if (uvIn.empty()) {
-      // No indirect texturing
       uvIn = fmt::format("tex{0}_uv", underlying(stage.texCoordId));
     }
     if (i == indBase && indMr != -1) {
@@ -5140,7 +4576,6 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
         fmt::format("\n    var sampled{0} = textureSampleBias(tex{1}, tex{1}_samp, {2}, ubuf.tex{1}_size_bias.z);", i,
                     underlying(stage.texMapId), uvIn);
     if (config.sdf != 0) {
-      // GX_AURORA_SET_SDF: the sample is a distance, made coverage a screen pixel wide.
       fragmentFnPre += fmt::format("\n    {{"
                                    "\n        let sdf_d = sampled{0}.r;"
                                    "\n        let sdf_w = max(fwidth(sdf_d), 0.0001);"
@@ -5150,12 +4585,8 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
                                    i, float(config.sdf) / 255.f);
     }
     if (config.hudSample == 1) {
-      // GX_AURORA_SET_HUD_SAMPLE: Remastered's UI shaders square the filtered alpha.
       fragmentFnPre += fmt::format("\n    sampled{0}.a = sampled{0}.a * sampled{0}.a;", i);
     } else if (config.hudSample >= 2) {
-      // Remastered's UI_Interference (ad2c208c): DYIN.x scales a per-row jitter of the three
-      // channels' vertical sample position, DYIN.y seeds the rows' hash; DYIN.x == 0 is the
-      // plain picture. The picture is hudRows tall (CCH5.x).
       static constexpr float kRows[5] = {414.476f, 195.048f, 100.f, 64.f, 128.f};
       const float rows = kRows[std::min<int>(config.hudSample - 2, 4)];
       fragmentFnPre += fmt::format(
@@ -5185,15 +4616,9 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
           i, uvIn, rows, underlying(stage.texMapId));
     }
   }
-  // Remastered's volumetric fog on the draws after its full-screen pass (between
-  // GX_AURORA_PORT_VOLUMETRIC_FOG and its END): blended and additive draws are fogged per vertex,
-  // as Remastered's transparent shaders do, and opaque ones per pixel, as the full-screen pass
-  // does. A froxel texel is the in-scatter before the exposure (rgb) and the transmittance (a), at
-  // slice sqrt((z - near) / (range - near)). Blended draws (and premultiplied ones, by their alpha)
-  // take on the in-scatter; additive ones are only dimmed.
   bool pbrVolFog = false;
-  bool pbrEmitted = false; // pbr_func wrote prev: in the HDR scene it is exposed light already
-  bool pbrThermalEmitted = false; // pbr_func wrote Model_ThermalOverride's grey (GXSetPBRThermal)
+  bool pbrEmitted = false;
+  bool pbrThermalEmitted = false;
   std::string volFogSample;
   const auto volFogWeight = [&](std::string_view alpha) -> std::string {
     switch (config.volFog) {
@@ -5220,7 +4645,6 @@ std::string build_shader_source(const ShaderConfig& config) noexcept {
                                "@group(2) @binding({})\n"
                                "var vf_samp: sampler;",
                                kVolFogFroxelBinding, kVolFogSamplerBinding);
-    // The tone curve, its inverse and the exposure, as volfog.cpp's full-screen pass has them.
     uniformPre += R"""(
 fn vf_at(clip: vec4f, viewz: f32) -> vec4f {
     let ndc = clip.xy / clip.w;
@@ -5283,15 +4707,7 @@ fn vf_apply_hdr(c: vec4f, fog: vec4f, w: f32) -> vec4f {
       uniBufAttrs += "\n    pbr_thermal: vec4f,";
     }
     auto pbr = pbr_func(config, info, vtxOutAttrs, vtxXfrAttrs, vtxOutIdx, vidxAttr);
-    // An unlit surface (baked room light: pbr_func drops its light loop) has no room light to
-    // shadow, but takes the sun's own colour.
     if (!pbr.empty() && info.shadowReceive) {
-      // The sun (GXPortSetShadowFrame) through its cascaded shadow map, as Remastered's receivers
-      // (KB material/bfb300b6.md sec 6): the cascade picked by view depth dithered by up to 2.5 on a
-      // 4x4 Bayer pattern, a constant depth bias, 3x3 tent PCF, and faded out over the last cascade's
-      // last fifth; before a map is drawn it is lit. It shadows the room's own directional light
-      // along its direction (CGraphics::LoadLight puts one at -dir * 2^20 in view space) and adds its
-      // own colour, if any, as one more light.
       const auto put = [&](std::string_view what, std::string_view with) {
         const size_t at = pbr.find(what);
         if (at == std::string::npos) {
@@ -5353,10 +4769,6 @@ fn vf_apply_hdr(c: vec4f, fog: vec4f, w: f32) -> vec4f {
                                  kShadowMapBinding, kShadowSamplerBinding);
     }
     if (!pbr.empty() && info.usesVolFog) {
-      // The volumetric fog in the light before the tone curve, as Remastered's shaders fog it.
-      // The pass-through light is already display-referred, so it is only dimmed.
-      // Inventory glass adds a coverage multiplier to this declaration. Match
-      // the declaration itself without losing that multiplier when adding fog.
       const size_t at = find_anchor(pbr, "let pbr_out = ");
       const size_t end = pbr.find(';', at);
       if (end == std::string::npos) {
@@ -5366,9 +4778,6 @@ fn vf_apply_hdr(c: vec4f, fog: vec4f, w: f32) -> vec4f {
       std::string declaration(what);
       declaration.replace(0, 3, "var");
       if (config.sceneHdr) {
-        // In the HDR scene each screen-copy kind fogs as its fog perm does (pbr_func's HDR notes):
-        // its own in-scatter weight, none where the shader has no fog perm, and the frame a blend
-        // keeps (pbr_keep) never dimmed.
         pbr.replace(at, what.size(),
                     declaration + fmt::format(
                                 "\n      var pbr_vf = {};"
@@ -5414,10 +4823,8 @@ fn vf_apply_hdr(c: vec4f, fog: vec4f, w: f32) -> vec4f {
     uniBufAttrs += "\n    hdr_tone: array<vec4f, 3>,";
     uniBufAttrs += "\n    hdr_tev_blend: vec4f, // x: SRCALPHA/ONE or SRCALPHA/INVSRCALPHA, y: dst factor mode";
   }
-  // The tone rows a display colour goes back through into the HDR scene.
   const std::string_view hdrTone = config.pbr ? "ubuf.pbr_tone[0], ubuf.pbr_tone[1], ubuf.pbr_tone[2]"
                                               : "ubuf.hdr_tone[0], ubuf.hdr_tone[1], ubuf.hdr_tone[2]";
-  // Only non-PBR HDR has hdr_tev_blend. In particular, a PBR/SDF fallback must not read it.
   const auto hdrTevConvert = [&] {
     const std::string original = fmt::format("prev = vec4f(hdr_exposed(prev.rgb, {}), prev.a);", hdrTone);
     if (!info.usesHdrTone) {
@@ -5451,8 +4858,6 @@ fn vf_apply_hdr(c: vec4f, fog: vec4f, w: f32) -> vec4f {
     uniBufAttrs += fmt::format("\n    postmtx: array<mat3x4f, {}>,", MaxPTTexMtx);
   }
   if (info.usesColorMatrix) {
-    // GXSetColorMatrix: the shaded colour, before fog and the HDR conversion. The glow-only mode (w of
-    // row 0) is applied by the PBR source to its glow term; a non-PBR draw takes nothing from it.
     fragmentFn += "\n    // Colour matrix"
                   "\n    if (ubuf.color_matrix[0].w < 0.5) {"
                   "\n        prev = vec4f(dot(ubuf.color_matrix[0].xyz, prev.rgb), dot(ubuf.color_matrix[1].xyz, prev.rgb),"
@@ -5472,8 +4877,6 @@ fn vf_apply_hdr(c: vec4f, fog: vec4f, w: f32) -> vec4f {
     uniBufAttrs += "\n    fog: Fog,";
 
     const std::string_view fogDepth = UseReversedZ ? "(1.0 - in.pos.z)" : "in.pos.z";
-    // The GXFogType from the uniform: one pipeline for every fog type, GX_FOG_NONE (0) included
-    // (pipeline_fog).
     fragmentFn += fmt::format(
         "\n    if (ubuf.fog.kind != 0u) {{"
         "\n    var fogBase: f32;"
@@ -5488,7 +4891,7 @@ fn vf_apply_hdr(c: vec4f, fog: vec4f, w: f32) -> vec4f {
     }
     fragmentFn +=
         "\n    var fogF = clamp(fogBase - ubuf.fog.c, 0.0, 1.0);"
-        "\n    var fogZ = fogF;" // GX_FOG_PERSP_LIN, GX_FOG_ORTHO_LIN
+        "\n    var fogZ = fogF;"
         "\n    switch ubuf.fog.kind & 7u {"
         "\n        case 4u: { fogZ = 1.0 - exp2(-8.0 * fogF); }"
         "\n        case 5u: { fogZ = 1.0 - exp2(-8.0 * fogF * fogF); }"
@@ -5497,10 +4900,7 @@ fn vf_apply_hdr(c: vec4f, fog: vec4f, w: f32) -> vec4f {
         "\n        default: {}"
         "\n    }";
     if (pbrThermalEmitted) {
-      // Model_ThermalOverride has no fog.
     } else if (config.sceneHdr && pbrEmitted) {
-      // The PBR light is exposed linear here: the display fog colour goes back through the curve
-      // (an approximation of fogging before the tone; the display-domain mix is not reproduced).
       fragmentFn += fmt::format(
           "\n    prev = vec4f(mix(prev.rgb, hdr_exposed(ubuf.fog.color.rgb, {}), clamp(fogZ, 0.0, 1.0)), prev.a);",
           hdrTone);
@@ -5537,9 +4937,6 @@ fn vf_apply_hdr(c: vec4f, fog: vec4f, w: f32) -> vec4f {
                                kShadowMapBinding, kShadowSamplerBinding);
   }
   if (info.usesShadow) {
-    // GXState::shadowUniform (gfx/shadow.hpp's Uniform): view space to each cascade's map for this
-    // frame's casters and for the maps the receivers read (the previous frame's), the sun's view-space
-    // direction, its colour (w: one texel of the map in uv), the receivers' cascade far ends and fade.
     uniBufAttrs += "\n    shadow_caster: array<mat4x4f, 4>,";
     uniBufAttrs += "\n    shadow_recv: array<mat4x4f, 4>,";
     uniBufAttrs += "\n    shadow_dir: vec4f,";
@@ -5548,12 +4945,11 @@ fn vf_apply_hdr(c: vec4f, fog: vec4f, w: f32) -> vec4f {
     uniBufAttrs += "\n    shadow_fade: vec4f,";
   }
   if (info.usesAlphaRef) {
-    uniBufAttrs += "\n    alpha_ref: vec4u,"; // the alpha compare references (pipeline_alpha_ref)
+    uniBufAttrs += "\n    alpha_ref: vec4u,";
   }
   if (info.usesColorMatrix) {
-    uniBufAttrs += "\n    color_matrix: array<vec4f, 3>,"; // GXSetColorMatrix's rows
+    uniBufAttrs += "\n    color_matrix: array<vec4f, 3>,";
   }
-  // HDR PBR light above 1 is light, not a TEV byte overflow: only its alpha wraps.
   const bool hdrPbrColor = config.sceneHdr && pbrEmitted;
   if (!prevColorNormalized && !prevAlphaNormalized && !hdrPbrColor) {
     fragmentFn += "\n    prev = tev_overflow_vec4f(prev);";
@@ -5564,16 +4960,11 @@ fn vf_apply_hdr(c: vec4f, fog: vec4f, w: f32) -> vec4f {
   }
   bool hdrConverted = false;
   if (info.usesVolFog && !pbrVolFog && config.sceneHdr) {
-    // The HDR scene fogs in the light it holds: the TEV colour (its display fog mixed in above) goes
-    // into the exposed domain first, then the fog applies to it there, with no curve either side.
-    // A PBR draw fogs its own light (pbrVolFog), so only TEV colour reaches here.
     fragmentFn += hdrTevConvert();
     hdrConverted = true;
     fragmentFn += fmt::format("\n    // Volumetric fog\n    prev = vf_apply_hdr(prev, {}, {});", volFogSample,
                               volFogWeight("clamp(prev.a, 0.0, 1.0)"));
   }
-  // Outside the HDR scene (offscreen, probe faces) a TEV draw has no fog to apply: the fog fogs the
-  // HDR scene's light only.
   if (config.alphaCompare) {
     const auto discard = alpha_compare_discard(config);
     if (discard.constant == 1) {
@@ -5586,15 +4977,9 @@ fn vf_apply_hdr(c: vec4f, fog: vec4f, w: f32) -> vec4f {
     }
   }
   if (config.sceneHdr && !pbrEmitted && !hdrConverted && config.shell == 0) {
-    // Retail TEV (and SDF) colour is display sRGB: decoded and taken back through the room's tone
-    // curve. SRCALPHA/ONE weights display RGB first; blends where the source scales the destination
-    // (multiply, add-dest-colour) take it as a linear factor; other blends keep the original inverse.
-    // Alpha is preserved in both branches; hardware blending still operates on exposed light.
     fragmentFn += hdrTevConvert();
   }
   if (config.depthOnly != 0) {
-    // Depth pre-pass: nothing is written but the depth, so the compiler can drop all the
-    // shading that the alpha compare doesn't read.
     fragmentFn += config.depthOnly == 2 ? "\n    prev = vec4f(0.0, 0.0, 0.0, -1.0);" : "\n    prev = vec4f(0.0);";
   }
   if constexpr (EnableNormalVisualization) {
@@ -5997,7 +5382,6 @@ fn fs_main(in: VertexOutput{9}) -> @location(0) vec4f {{{6}{5}
   }
   add_cut_caster(shaderSource, config);
   if (config.drawId) {
-    // The draw serial as the colour, 8 bits a channel, whatever the shading came to (it can still discard).
     constexpr std::string_view tail = "    return prev;\n}";
     const size_t at = find_anchor(shaderSource, tail, true);
     shaderSource.replace(at, tail.size(),
@@ -6005,14 +5389,6 @@ fn fs_main(in: VertexOutput{9}) -> @location(0) vec4f {{{6}{5}
                          "f32((imm.serial >> 16u) & 255u), 255.0) / 255.0;\n}");
   }
   if (config.shell == 2 && config.lineMode == 0) {
-    // Model_SilhouetteShell's colour (kb topic/model-black-silhouette.md): TCH1 (map 1, scrolled in
-    // screen space) offsets the scene copy (lod 1) and TCH0 (map 0, decoded when sRGB), and
-    //   rgb = scene * g * (1 + w1) + (scene + g * invExposure) * (1 + w2), w1 = f CCH3.y - f, w2 = f CCH1.w - f
-    // with f = clamp(1 - pow(|1 - |n.v||, CCH2.z) - CCH2.w) = 1 for every shell the game uses (CCH2.w = -1).
-    // The copy here holds exposed light (scene x exposure), so g * invExposure becomes g. Outside the
-    // HDR scene (the pause screen's doll) the frame and its copy are display-encoded through the tone
-    // curve the PBR models used (shell_tone = pbrTone): the copy goes back through the curve's
-    // inverse and the result through the curve, as Remastered shades the doll in linear light.
     const bool shellLdr = !config.sceneHdr;
     constexpr std::string_view tail = "    return prev;\n}";
     const size_t at = find_anchor(shaderSource, tail, true);
@@ -6039,10 +5415,6 @@ fn fs_main(in: VertexOutput{9}) -> @location(0) vec4f {{{6}{5}
     }
   }
   if (config.actorDecal != 0 && config.lineMode == 0) {
-    // The decal colour: 1 - (1 - vis) * opacity * (1 - sat(w))^2, vis one bilinear compare tap of the caster's
-    // 256^2 depth map (white outside it). shadowUniform holds, as vec4s: 0-2 view -> map clip x/y/z, 3 height
-    // row, 4-9 the receiver box planes, 10 (opacity, fade start height, 1/fade range, layer), 11 (up, normal
-    // threshold). Vec4 k of the uniform is column k % 4 of matrix k / 4.
     constexpr std::string_view tail = "    return prev;\n}";
     const size_t at = find_anchor(shaderSource, tail, true);
     shaderSource.replace(at, tail.size(), R"WGSL(    let dc_dx = dpdx(in.dc_pos);
@@ -6098,8 +5470,6 @@ fn fs_main(in: VertexOutput{9}) -> @location(0) vec4f {{{6}{5}
 }
 
 namespace {
-// Shader debugging: a record of every config a module was built from (a few hundred), so a dump started late
-// still has the modules built before it, and the override directory. Touched once per module, never per draw.
 struct ShaderDebug {
   std::mutex mutex;
   bool envRead = false;
@@ -6147,7 +5517,6 @@ std::string describe_config(u64 hash, const ShaderConfig& c) {
   return out;
 }
 
-// Writes <dir>/<hash16>.wgsl once per hash, and a line to <dir>/index.tsv. Caller holds the mutex.
 bool write_shader_dump(ShaderDebug& dbg, u64 hash, const ShaderConfig& config, const std::string& source) {
   if (dbg.dumpDir.empty() || !dbg.dumped.insert(hash).second) {
     return false;
@@ -6172,7 +5541,6 @@ bool write_shader_dump(ShaderDebug& dbg, u64 hash, const ShaderConfig& config, c
   return true;
 }
 
-// Compiles `source`; null when Dawn rejected it (message in `error`).
 wgpu::ShaderModule create_module_checked(const std::string& source, const char* label, std::string& error) {
   wgpu::ShaderSourceWGSL wgslDescriptor{};
   wgslDescriptor.code = source.c_str();
@@ -6193,7 +5561,7 @@ wgpu::ShaderModule create_module_checked(const std::string& source, const char* 
   webgpu::g_instance.WaitAny(future, 5000000000);
   return failed ? wgpu::ShaderModule{} : module;
 }
-} // namespace
+}
 
 u32 dump_shaders(const char* dir) noexcept {
   auto& dbg = shader_debug();
@@ -6206,8 +5574,6 @@ u32 dump_shaders(const char* dir) noexcept {
   }
   u32 count = 0;
   for (const auto& [hash, config] : dbg.configs) {
-    // The sources of modules built before the dump are generated again: keeping all of them would cost memory
-    // on every run.
     if (write_shader_dump(dbg, hash, config, build_shader_source(config))) {
       ++count;
     }
@@ -6225,14 +5591,13 @@ void set_shader_override_dir(const char* dir) noexcept {
 namespace {
 std::atomic_bool g_drawShaderLog{false};
 std::mutex g_drawShaderMutex;
-// Serials are handed out in order, so the last few frames' fit in a ring.
 constexpr u32 kDrawShaderRing = 1u << 16;
 struct DrawShader {
   u32 serial = 0;
   u64 hash = 0;
 };
 std::vector<DrawShader> g_drawShaders;
-} // namespace
+}
 
 void set_draw_shader_log(bool on) noexcept { g_drawShaderLog.store(on, std::memory_order_relaxed); }
 
@@ -6278,7 +5643,6 @@ wgpu::ShaderModule build_shader(const ShaderConfig& config, DstAlphaMode& dstAlp
   if (!apply_dst_alpha_mode(shaderSource, dstAlphaMode)) {
     dstAlphaMode = DstAlphaMode::None;
   }
-  // A dst alpha mode is its own module (a plain one keeps the config's hash, as dumps and overrides name it).
   const auto hash = dstAlphaMode == DstAlphaMode::None ? xxh3_hash(config) : xxh3_hash(dstAlphaMode, xxh3_hash(config));
   const auto label = fmt::format("GX Shader {:x}", hash);
   auto& dbg = shader_debug();
@@ -6297,7 +5661,6 @@ wgpu::ShaderModule build_shader(const ShaderConfig& config, DstAlphaMode& dstAlp
       const std::string edited{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
       std::string error;
       if (dstAlphaMode == DstAlphaMode::DualSource && edited.find("@blend_src(1)") == std::string::npos) {
-        // The pipeline blends with the second source, which this module wouldn't write.
         Log.error("wgsl override {:016x} has no @blend_src(1) output, using the generated source",
                   static_cast<u64>(hash));
       } else if (auto module = create_module_checked(edited, label.c_str(), error)) {
@@ -6317,4 +5680,4 @@ wgpu::ShaderModule build_shader(const ShaderConfig& config, DstAlphaMode& dstAlp
 }
 
 bool storage_load_clamp_active() noexcept { return clamp_storage_loads() && !gfx::g_vertexFetchTexture; }
-} // namespace aurora::gx
+}

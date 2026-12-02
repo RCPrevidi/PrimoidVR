@@ -3,6 +3,7 @@
 #ifdef TARGET_PC
 #include "port_mods.h"
 #include "port_pause_lighting.h"
+#include "port_vr_helmet.h"
 #include "port_room_env.h"
 #include <dolphin/gx/GXExtra.h>
 #endif
@@ -60,7 +61,6 @@
 
 #include <algorithm>
 
-// Profiling labels retained in the retail string pool.
 static const char* const skGuiElementNames[] = {
     "FaceplateDecoration", "     FaceReflection", "        PlayerVisor", "                Hud",
     "         AutoMapper", "        PauseScreen", "              Total",
@@ -171,7 +171,6 @@ CInGameGuiManager::CInGameGuiManager(const CStateManager& mgr, CArchitectureQueu
   }
   sPortCurrent = this;
 #ifdef TARGET_PC
-  // A new game state loads UI_HUDMPR1 afresh, with its lights inactive.
   PortPauseLighting::orderCount = 0;
 #endif
 }
@@ -180,8 +179,6 @@ CInGameGuiManager::~CInGameGuiManager() {
   if (sPortCurrent == this) {
     sPortCurrent = nullptr;
 #ifdef TARGET_PC
-    // PortVr: no message box outlives the game (main.cpp would keep
-    // publishing it, and the box's screen would stay held).
     PortVr::VrNoteMessageBox(false, false);
     PortVr::VrNoteGameMenu(false);
     aurora_set_stereo_screen_anchor(false);
@@ -302,12 +299,6 @@ void CInGameGuiManager::StartFadeIn() {
   xf8_camFilter.DisableFilter(0.5f);
 }
 
-// Port: the screen rect of the minimap's depth-mask model, for the Android
-// touch overlay's tap-to-open-map. Called right after the mask is drawn, so the
-// HUD camera's view and projection are still current; `world` is the mask's
-// drawn transform (with the widescreen HUD spread). `drawn` is false where the
-// map can open but the minimap isn't drawn (the other visors), and the overlay
-// puts a map button there.
 void CInGameGuiManager::PublishMinimapRect(bool shown, bool drawn, const CTransform4f& world) const {
   const auto& token = x148_model_automapper->GetModel();
   CModel* model = token ? token->GetObject() : nullptr;
@@ -323,7 +314,7 @@ void CInGameGuiManager::PublishMinimapRect(bool shown, bool drawn, const CTransf
   for (int i = 0; i < 8; ++i) {
     const CVector3f eye = toView * box.GetPoint(i);
     if (eye.GetY() <= 0.f) {
-      return; // behind the camera
+      return;
     }
     const CVector3f ndc = proj.MultiplyOneOverW(eye);
     const float x = (static_cast< float >(vp.mLeft) + (ndc.GetX() * 0.5f + 0.5f) * vp.mWidth) /
@@ -335,14 +326,12 @@ void CInGameGuiManager::PublishMinimapRect(bool shown, bool drawn, const CTransf
     y0 = std::min(y0, y);
     y1 = std::max(y1, y);
   }
-  // A little padding for fat fingers.
   const float padX = 0.15f * (x1 - x0);
   const float padY = 0.15f * (y1 - y0);
   PortDebug::SetMinimapRect(true, drawn, x0 - padX, y0 - padY, x1 + padX, y1 + padY);
 }
 
 void CInGameGuiManager::PortDrawScanZoomReticles(const CStateManager& mgr) const {
-  // What Draw draws before the visor's copy, then the visor's own part of it.
   if (!x3c_pauseScreenBlur->IsGameDraw())
     return;
   x34_samusHud->GetTargetingManager().Draw(mgr, true);
@@ -378,14 +367,11 @@ void CInGameGuiManager::Draw(const CStateManager& mgr) const {
   if (!GetIsGameDraw()) {
     gpRender->SetRequestRGBA6(true);
   }
-  // Set below if the minimap is drawn this frame, published whole when the draw ends.
   struct MinimapFrameScope {
     MinimapFrameScope() { PortDebug::BeginMinimapFrame(); }
     ~MinimapFrameScope() { PortDebug::EndMinimapFrame(); }
   } minimapFrameScope;
 #ifdef TARGET_PC
-  // Draw the HUD lag/bob blended to the presented time; the tick state is
-  // restored when the draw ends.
   struct HudLagScope {
     const CSamusHud* hud;
     ~HudLagScope() {
@@ -394,8 +380,6 @@ void CInGameGuiManager::Draw(const CStateManager& mgr) const {
     }
   } hudLagScope = {x34_samusHud.get()};
   if (hudLagScope.hud) {
-    // #97: the X-ray and thermal reticles must follow the world camera, which
-    // keeps this tick's rotation while mouse look is free.
     const CPlayerState::EPlayerVisor visor = mgr.GetPlayerState()->GetActiveVisor(mgr);
     const bool reticleVisor = visor == CPlayerState::kPV_XRay || visor == CPlayerState::kPV_Thermal;
     hudLagScope.hud->PortPresentHudLag(true, reticleVisor && mgr.GetPlayer()->MouseLookIsFree(mgr));
@@ -414,10 +398,6 @@ void CInGameGuiManager::Draw(const CStateManager& mgr) const {
     const int x = viewport.mLeft + (viewport.mWidth - w) / 2 + x1c4_onScreenTex.xc_offset.GetX();
     const int y = viewport.mTop + (viewport.mHeight - h) / 2 - x1c4_onScreenTex.xc_offset.GetY();
 #ifdef TARGET_PC
-    // PortVr: the region's title card (a script billboard, TXTR_LavaBillboard
-    // and the like) is placed in the 2D picture, so each eye would stretch it
-    // over its whole image. The headset shows it on the virtual screen, like
-    // the morph ball's HUD.
     AuroraSetStereoDrawRoute(AURORA_STEREO_ROUTE_SCREEN_2D);
 #endif
     CGraphics::Render2D(tex, x, y, w, h, CColor::White().WithAlphaOf(x1d8_onScreenTexAlpha));
@@ -434,17 +414,8 @@ void CInGameGuiManager::Draw(const CStateManager& mgr) const {
   }
   const bool notInCine = !mgr.GetCameraManager()->IsInCinematicCamera();
 #ifdef TARGET_PC
-  // PortVr: while a message box or the save prompt blurs the live world in the
-  // headset (CPauseScreenBlur::PortVrLiveWorld), the visor and the HUD keep
-  // being drawn under the blur, as the TV's frozen copy holds them; otherwise
-  // they would vanish once the blur is up and come back as it lifts. So too on
-  // the frame that takes the copy kept when the live view ends mid-box.
   const bool vrLiveWorld = x3c_pauseScreenBlur->PortVrLiveWorld();
   const bool vrHudUnderBlur = x3c_pauseScreenBlur->PortVrHudUnderBlur();
-  // PortVr: in the headset the head-locked HUD (its frames, reticles and the
-  // minimap) is not left blurred in front of the eyes: it dissolves out with the
-  // game's own HUD static as the pause blur comes up, and back in as it lifts.
-  // The copy taken when the live view ends mid-box keeps it, as the TV's does.
   const float vrHudFade = vrLiveWorld ? 1.f - x3c_pauseScreenBlur->GetBlurAmt() : 1.f;
 #else
   const bool vrLiveWorld = false;
@@ -467,7 +438,6 @@ void CInGameGuiManager::Draw(const CStateManager& mgr) const {
     }
   }
 #ifdef TARGET_PC
-  // PortVr: what each HUD section costs, for the F1 VR tab (PortVrNoteHudDraws).
   uint32_t drawsVisor = 0;
   uint32_t drawsHud = 0;
   uint32_t drawsMap = 0;
@@ -480,23 +450,25 @@ void CInGameGuiManager::Draw(const CStateManager& mgr) const {
     return count;
   };
 #endif
+#ifdef TARGET_PC
+  PortVrHelmet::NotDrawn();
+#endif
   if (x3c_pauseScreenBlur->IsGameDraw()) {
     if (vrHudFade >= 1.f) {
       x34_samusHud->GetTargetingManager().Draw(mgr, true);
     }
 #ifdef TARGET_PC
+    if (drawVisor) {
+      const bool steamWanted = x1f0_enablePlayerVisor != 0 &&
+                               mgr.GetPlayer()->GetCameraState() == CPlayer::kCS_FirstPerson &&
+                               !PortDebug::HideVisorEffects();
+      PortVrHelmet::SetGlassEffects(steamWanted ? x20_faceplateDecor.PortTexture() : nullptr,
+                                    steamWanted ? mgr.GetPlayer()->GetVisorSteamAlpha() : 0.f, staticAlpha);
+      PortVrHelmet::Draw(mgr, PortDebug::HideVisorEffects() ? nullptr : x40_samusReflection.get(),
+                         x34_samusHud->PortThreatLevel());
+    }
     drawsSince();
-    // PortVr: the visor, helmet and HUD are drawn in the GUI camera's own space,
-    // so the headset keeps them in front of the head. The reticle above stays in
-    // the world (CSamusHud::Draw routes its own reticle draw the same way).
     AuroraSetStereoDrawRoute(AURORA_STEREO_ROUTE_HEAD_LOCKED);
-    // PortVr: the scan visor's window (CPlayerVisor::DrawScanEffect) and its
-    // data dots (CScanDisplay::Draw) are orthographic draws. The headset lays
-    // those on a plane in front of the head that spans the same angles as the
-    // base HUD camera's view, at the depth of the HUD's body (its widgets sit
-    // about twenty units from their camera), so they stay registered with the
-    // HUD; the window's framebuffer copy is taken from each eye through that
-    // plane, so it magnifies what is straight ahead of the head.
     if (x14c_basehud_camera != nullptr) {
       static const float kHudBodyDepth = 20.f;
       AuroraSetStereoHeadLockedPlane(x14c_basehud_camera->GetDrawTanHalfWidth(),
@@ -507,7 +479,11 @@ void CInGameGuiManager::Draw(const CStateManager& mgr) const {
     const bool scanVisor = mgr.GetPlayerState()->GetActiveVisor(mgr) == CPlayerState::kPV_Scan;
     if (drawVisor && x1f0_enablePlayerVisor != 0) {
       if (mgr.GetPlayer()->GetCameraState() == CPlayer::kCS_FirstPerson &&
-          !PortDebug::HideVisorEffects()) {
+          !PortDebug::HideVisorEffects()
+#ifdef TARGET_PC
+          && !PortVrHelmet::DrewGlassSteam()
+#endif
+      ) {
         x20_faceplateDecor.Draw(mgr);
       }
       const bool targetingEnabled = x1e4_enableTargetingManager != 0;
@@ -525,7 +501,11 @@ void CInGameGuiManager::Draw(const CStateManager& mgr) const {
       const bool hudVis = x1ec_hudVisMode != CTweakGui::kHud_Zero;
       const bool targeting = x1e4_enableTargetingManager != 0;
       CGraphics::SetDepthRange(1.f / 512.f, 1.f / 64.f);
-      if (staticAlpha > 0.f) {
+      if (staticAlpha > 0.f
+#ifdef TARGET_PC
+          && !PortVrHelmet::DrewGlassStatic()
+#endif
+      ) {
         CCameraFilterPass::DrawFilter(CCameraFilterPass::kFT_Blend,
                                       CCameraFilterPass::kFS_RandomStatic,
                                       CColor::White().WithAlphaOf(staticAlpha), nullptr, 1.f);
@@ -538,8 +518,6 @@ void CInGameGuiManager::Draw(const CStateManager& mgr) const {
 #ifdef TARGET_PC
     drawsHud = drawsSince();
     AuroraSetStereoDrawRoute(AURORA_STEREO_ROUTE_WORLD);
-    // Match HUD ordering: visor palettes/blur have finished. Keep world-space
-    // tracking, but do not feed the wrist through the scene's visor filters.
     PortVr::VrWristVisorDraw(mgr);
 #endif
   }
@@ -554,9 +532,6 @@ void CInGameGuiManager::Draw(const CStateManager& mgr) const {
 #ifdef TARGET_PC
   float previousTone[3][4];
   const bool hadTone = PortRoomEnv::Tone(previousTone);
-  // RenderPauseScreenElements (0xfa1428) selects the HDR target BEFORE the
-  // priority-sorted capture/blur backdrop (0xe7cabc / 0xe7cc8c). Preserving
-  // colour is only correct when that full-screen backdrop is redrawn here.
   const bool hdr = ui && GXPortPauseSceneHdr();
   const PortPauseLighting::Scope scene(PortPauseLighting::active, ui);
   if (ui) {
@@ -571,7 +546,8 @@ void CInGameGuiManager::Draw(const CStateManager& mgr) const {
     x3c_pauseScreenBlur->Draw(mgr);
   }
 #ifdef TARGET_PC
-  const bool drawMinimap = !PortDebug::HideMinimap();
+  const bool helmetMinimap = PortVrHelmet::HudShown() && !IsInOrTransitioningToOrFromState(kIGGS_MapScreen);
+  const bool drawMinimap = !PortDebug::HideMinimap() && (!helmetMinimap || PortVrHelmet::ZoneHudAlpha() > 0.f);
 #else
   const bool drawMinimap = true;
 #endif
@@ -592,21 +568,14 @@ void CInGameGuiManager::Draw(const CStateManager& mgr) const {
       mapAlpha = 0.f;
     }
 #ifdef TARGET_PC
-    // PortVr: the minimap and its depth mask are drawn in the HUD frame
-    // camera's space, so the headset keeps them in front of the head too.
-    // With the morph ball's HUD they go on its screen with it
-    // (CSamusHud::Draw), where they keep their place in its layout.
+    if (helmetMinimap) {
+      mapAlpha *= PortVrHelmet::ZoneHudAlpha();
+    }
     const uint vrBallRoute = PortVr::VrFloatingHud() ? AURORA_STEREO_ROUTE_FLOATING_HUD
                                                      : AURORA_STEREO_ROUTE_ANCHORED_SCREEN;
     AuroraSetStereoDrawRoute(x34_samusHud->PortVrBallHudShown() ? vrBallRoute
                                                                  : AURORA_STEREO_ROUTE_HEAD_LOCKED);
     drawsSince();
-    // PortVr: the map screen in the headset's immersive view is a 3D map held
-    // in front of the player (AURORA_STEREO_ROUTE_ANCHORED_3D, through the held
-    // screen's anchor): CAutoMapper::Draw builds it with real depth in the
-    // anchor's space instead of flattening it onto the HUD's plane, and lays
-    // its frame and compass on the screen. No depth mask (it clipped the map to
-    // the minimap's frame) and no depth test: the map draws back to front.
     const bool vrMap = PortVrMapInView();
     const CGraphics::CProjectionState vrProjection = CGraphics::GetProjectionState();
     const CTransform4f vrViewPoint = CGraphics::GetViewMatrix();
@@ -616,19 +585,10 @@ void CInGameGuiManager::Draw(const CStateManager& mgr) const {
       float clearance = 0.f;
       float nearPlane = 0.f;
       PortVr::VrMapHologram(distance, halfHeight, clearance, nearPlane);
-      // The frame (legend, area name) and the compass first, on the screen
-      // behind the map, which then draws over them.
       AuroraSetStereoDrawRoute(PortVr::VrFloatingHud() ? AURORA_STEREO_ROUTE_FLOATING_HUD
                                                        : AURORA_STEREO_ROUTE_ANCHORED_SCREEN);
       x38_autoMapper->PortVrDrawFrame(mapAlpha * (x1f4_visorStaticAlpha * t));
       AuroraSetStereoDrawRoute(AURORA_STEREO_ROUTE_ANCHORED_3D);
-      // It grows out of the HUD's minimap and shrinks back into it, from where
-      // the minimap stands on the head-locked HUD (its place in the HUD camera's
-      // space at the head-locked route's scales) at its view's half-height
-      // there: drawn there in the mono picture, and in each eye moved and
-      // turned to where the head has the minimap this frame, less so as it
-      // opens (grow 0 to 1), whichever way the head turned since the map's
-      // anchor was placed.
       float mapGrow = 1.f;
       if (!x38_autoMapper->IsFullyOutOfMiniMapState()) {
         mapGrow = x38_autoMapper->GetNextState() != CAutoMapper::kAMS_MiniMap
@@ -654,9 +614,6 @@ void CInGameGuiManager::Draw(const CStateManager& mgr) const {
       const float tanHalfHeight = x14c_basehud_camera->GetDrawTanHalfHeight();
       if (x34_samusHud->PortVrBallHudShown() && miniCamera.GetY() > 0.f && tanHalfWidth > 0.f &&
           tanHalfHeight > 0.f && screenHalfHeight > 0.f) {
-        // The morph ball's HUD lays the minimap on its screen, the one the map's
-        // anchor holds (with vr_floating_hud, about where that screen eased to):
-        // where the HUD camera's picture has it on that screen.
         const float perDepth = 1.f / miniCamera.GetY();
         miniStart = CVector3f(miniCamera.GetX() * perDepth / tanHalfWidth * screenHalfWidth, screenDistance,
                               miniCamera.GetZ() * perDepth / tanHalfHeight * screenHalfHeight);
@@ -664,11 +621,8 @@ void CInGameGuiManager::Draw(const CStateManager& mgr) const {
         miniFollow = 0.f;
       }
       CAutoMapper::PortVrSetHologram(distance, halfHeight, clearance, miniStart, miniHalfHeight, mapGrow);
-      // The placement takes GX camera axes: x right, y up, looking down -z.
       AuroraSetStereoPlacement3DFollowHead(1.f, 0.f, 0.f, 0.f, miniStart.GetX(), miniStart.GetZ(),
                                            -miniStart.GetY(), miniFollow);
-      // The mono picture (the desktop mirror) through a plain perspective;
-      // each eye puts its own frustum in its place.
       CGraphics::SetPerspective(55.f,
                                 static_cast< float >(CGraphics::GetViewportWidth()) /
                                     static_cast< float >(CGraphics::GetViewportHeight()),
@@ -692,10 +646,6 @@ void CInGameGuiManager::Draw(const CStateManager& mgr) const {
       CGuiCamera* camera = x34_samusHud->GetBaseHudFrame()->GetFrameCamera();
       camera->Draw(CGuiWidgetDrawParms(0.f, CVector3f::Zero()));
       CGraphics::SetDepthRange(0.f, 1.f / 512.f);
-      // The minimap and its depth mask are drawn outside CGuiFrame. Spread both
-      // with one rigid transform so the contents stay registered with the mask.
-      // Its interpolated anchor approaches the view axis on entering the map screen,
-      // and the HUD scale fades out on the way.
       CTransform4f mapSpread = CTransform4f::Identity();
       if (!x38_autoMapper->IsFullyOutOfMiniMapState()) {
         float mapT = 0.f;
@@ -742,11 +692,14 @@ void CInGameGuiManager::Draw(const CStateManager& mgr) const {
     GXSetPBRTone(hadTone ? previousTone : nullptr);
   }
 #endif
-  } // Restore gameplay lighting before the helmet, drawn after UI post (0xfa0be0).
+  }
+#ifdef TARGET_PC
+  if (x1e0_helmetVisMode != 0u && notInCine && !PortDebug::HideHelmet() && !PortVrHelmet::Shown()) {
+#else
   if (x1e0_helmetVisMode != 0u && notInCine && !PortDebug::HideHelmet()) {
+#endif
     const float cameraOffset = x48_pauseScreen.null() ? 0.f : x48_pauseScreen->GetHelmetCamYOff();
 #ifdef TARGET_PC
-    // PortVr: the helmet frame is drawn in its GUI camera's space: head-locked.
     AuroraSetStereoDrawRoute(AURORA_STEREO_ROUTE_HEAD_LOCKED);
     drawsSince();
 #endif
@@ -760,17 +713,6 @@ void CInGameGuiManager::Draw(const CStateManager& mgr) const {
   PortVr::PortVrNoteHudDraws(drawsVisor, drawsHud, drawsMap, drawsHelmet);
 #endif
 #ifdef TARGET_PC
-  // PortVr: in the headset's immersive view the save prompt and the message box
-  // are laid on a 2D screen of the morph ball HUD's size and distance, placed
-  // ahead of the head when the box opens and then held still while the head
-  // looks around (AURORA_STEREO_ROUTE_ANCHORED_SCREEN, held by
-  // PortVrRefreshPausedScreens), or with vr_floating_hud on the morph ball HUD's
-  // easing plane, over the live world the blur covers. Their depth window
-  // is the nearest there is, as the automapper's frame uses (CAutoMapper::Draw):
-  // the world, the HUD and the minimap's depth mask were all drawn this frame,
-  // and the frames set no window of their own. The box's panels are coplanar
-  // and its video band, behind them, is masked to them by a GEQUAL test, so a
-  // single depth keeps its layering.
   const bool vrFloatScreens = vrLiveWorld && (!x4c_saveUI.null() || !x44_messageScreen.null());
   const float vrDepthNear = CGraphics::GetDepthNear();
   const float vrDepthFar = CGraphics::GetDepthFar();
@@ -779,9 +721,6 @@ void CInGameGuiManager::Draw(const CStateManager& mgr) const {
                                                      : AURORA_STEREO_ROUTE_ANCHORED_SCREEN);
     CGraphics::SetDepthRange(0.f, 0.f);
   }
-  // CGuiTextPane::Draw -> QueueRender_HUD -> StoreVisorHUDCommand in MPR.
-  // RenderHUD consumes that list after RenderPauseScreenElements (including
-  // its helmet): text and embedded prompt images must not feed UI bloom.
   pauseText.Flush();
 #endif
   if (!x4c_saveUI.null()) {
@@ -797,18 +736,12 @@ void CInGameGuiManager::Draw(const CStateManager& mgr) const {
   }
 #endif
 #ifdef TARGET_PC
-  // PortVr: in the headset's immersive view the pause menu and logbook go on
-  // the same screen as the message boxes (held, or floating with
-  // vr_floating_hud), over every eye's depth reset to the far plane so their
-  // 3D models keep their own depth against the live world under the blur.
   const bool vrPauseScreen = vrLiveWorld && !x48_pauseScreen.null();
   if (vrPauseScreen) {
     PortVr::VrResetEyeDepth();
     const uint route = PortVr::VrFloatingHud() ? AURORA_STEREO_ROUTE_FLOATING_HUD
                                                : AURORA_STEREO_ROUTE_ANCHORED_SCREEN;
     AuroraSetStereoDrawRoute(route);
-    // Its 3D models (CSamusDoll, CArtifactDoll, CGameCubeDoll) stand on this
-    // screen in 3D (PortVr::VrPauseModel3D).
     PortVr::VrSetPauseScreenRoute(route);
   }
 #endif
@@ -896,9 +829,6 @@ void CInGameGuiManager::PreDraw(CStateManager& mgr, bool isCameraActive) {
   }
 }
 
-// Port: on PAL discs the intro's billboard names a STRG (its subtitle) instead of a TXTR. PAL
-// draws string 0 in FONT_Deface18O; the USA path read the string table as a texture and
-// crashed. This follows PAL's CInGameGuiManager::Update.
 void CInGameGuiManager::PortUpdateSubtitle(const SOnScreenTex& pending, float dt) {
   if (pending.x0_id == x1c4_onScreenTex.x0_id) {
     if (!xPortSubtitle.null()) {
@@ -911,7 +841,7 @@ void CInGameGuiManager::PortUpdateSubtitle(const SOnScreenTex& pending, float dt
   x1c4_onScreenTex.x0_id = kInvalidAssetId;
   if (pending.x0_id == kInvalidAssetId ||
       gpResourceFactory->GetResourceTypeById(pending.x0_id) != 'STRG') {
-    return; // A texture takes the USA path on the next update.
+    return;
   }
   x1c4_onScreenTex.x0_id = pending.x0_id;
   x1c4_onScreenTex.x4_extent = pending.x4_extent;
@@ -958,15 +888,10 @@ void CInGameGuiManager::PortDrawSubtitle() const {
 void CInGameGuiManager::Update(const CStateManager& mgr, float dt, CArchitectureQueue& queue,
                                bool cameraActive) {
   EnsureStates(mgr);
-  // Port: the touch overlay shows R in the pause menu, where it changes screens.
-  // Save stations and upgrade messages read the Menu bindings too (issue #93).
   PortDebug::SetPauseScreenOpen(
       x1c0_nextState == kIGGS_PauseGame || x1c0_nextState == kIGGS_PauseLogBook,
       x1c0_nextState == kIGGS_PauseSaveGame || x1c0_nextState == kIGGS_PauseHUDMessage);
 #ifdef TARGET_PC
-  // PortVr: the map, pause, logbook, save and message screens take the VR
-  // controllers' plain GameCube layout, where A confirms (in the gameplay one
-  // A is the weapon trigger, and a message box looked frozen).
   PortVr::VrNoteInGameMenu(InGameGuiStates::IsPausedState(x1bc_prevState) ||
                            InGameGuiStates::IsPausedState(x1c0_nextState));
 #endif
@@ -1090,21 +1015,12 @@ void CInGameGuiManager::Update(const CStateManager& mgr, float dt, CArchitecture
   }
 #ifdef TARGET_PC
   if (PortVr::VrRemoveCinematicBars()) {
-    // PortVr: a shrunken viewport squeezes the world into a band of each eye.
     mgr.SetViewportScaleX(1.f);
     mgr.SetViewportScaleY(1.f);
   }
-  // PortVr: a message box or the save prompt, noted after this tick's state
-  // changes so the frame drawn next is published with it (main.cpp). Shown in
-  // the immersive view (vr_message_box_immersive), the world keeps being drawn
-  // under the pause blur and the blur is taken from each eye's live image.
   PortVr::VrNoteMessageBox(IsInOrTransitioningToOrFromState(kIGGS_PauseHUDMessage) ||
                                IsInOrTransitioningToOrFromState(kIGGS_PauseSaveGame),
                            mgr.GetCameraManager()->IsInCinematicCamera());
-  // The pause menu, the logbook and the map the same way
-  // (vr_game_menu_screen_enabled off). Brought into view after the area
-  // textures were dumped (the setting turned off mid-menu), they come back
-  // first: the world is not drawn without them (PortVrRefreshPausedScreens).
   PortVr::VrNoteGameMenu(IsInOrTransitioningToOrFromState(kIGGS_MapScreen) ||
                          IsInOrTransitioningToOrFromState(kIGGS_PauseGame) ||
                          IsInOrTransitioningToOrFromState(kIGGS_PauseLogBook));
@@ -1119,21 +1035,12 @@ void CInGameGuiManager::Update(const CStateManager& mgr, float dt, CArchitecture
 
 #ifdef TARGET_PC
 void CInGameGuiManager::PortVrRefreshPausedScreens() const {
-  // main.cpp calls this from the manager's construction on, before
-  // CheckLoadComplete has made the blur and the HUD.
   if (x3c_pauseScreenBlur.null()) {
     return;
   }
   x3c_pauseScreenBlur->PortVrSetLiveWorld(
       (PortVr::VrMessageBoxInView() || PortVr::VrGameMenuInView()) && x12c_dumpedTextures.empty());
-  // The held screen (AURORA_STEREO_ROUTE_ANCHORED_SCREEN), unless they float
-  // (vr_floating_hud): placed where the head faces when a box comes into view
-  // or the morph ball's HUD comes up, and held while either stays (read at the
-  // next frame's begin). A box opened in the morph ball shares the ball HUD's
-  // screen. Switching to fixed mid-box, the screen is placed when it comes back.
   const bool ballHud = !x34_samusHud.null() && x34_samusHud->PortVrBallHudShown();
-  // The 3D map is held still even with vr_floating_hud, so the head can look
-  // around it.
   const bool live = x3c_pauseScreenBlur->PortVrLiveWorld();
   aurora_set_stereo_screen_anchor(PortVrMapInView() ||
                                   (!PortVr::VrFloatingHud() && (live || ballHud)));
@@ -1336,9 +1243,6 @@ void CInGameGuiManager::DoStateTransition(const CStateManager& mgr) {
 
 void CInGameGuiManager::EnsureStates(const CStateManager& mgr) {
 #ifdef TARGET_PC
-  // PortVr: the pause menu, logbook or map shown in the headset's view keeps
-  // the world drawn under the blur, so its area textures stay (the PC has the
-  // memory the GameCube freed here) and the screen is made at once.
   if (x1f8_26_deferTransition && x3c_pauseScreenBlur->PortVrLiveWorld()) {
     x1f8_26_deferTransition = false;
     DoStateTransition(mgr);
@@ -1400,11 +1304,6 @@ void CInGameGuiManager::DestroyAreaTextures(const CStateManager& mgr) {
 
   int memoryFreed = 0;
 #ifndef TARGET_PC
-  // The console reclaims the always-resident in-game GUI/HUD textures here and
-  // reloads them asynchronously on the next transition. On PC this reclaim is
-  // unnecessary, and any transition that leaves a texture dumped makes the HUD
-  // energy/missile bars and scan-visor art bind null bitmap data (they vanish
-  // intermittently). Keep these textures resident instead.
   for (AUTO(it, xd8_inGameTextureIDs.begin()); it != xd8_inGameTextureIDs.end(); ++it) {
     CAssetId id = *it;
     if (!IsTextureInPauseScreen(id)) {

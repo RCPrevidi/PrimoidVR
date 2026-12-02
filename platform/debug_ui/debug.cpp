@@ -35,7 +35,7 @@ void DrawLogSection() {
     }
   }
   if (PortLogFile::Active()) {
-    ImGui::TextWrapped("Writing to %s (last run's: metroid_prime_port.old.log).", logPath.c_str());
+    ImGui::TextWrapped("Writing to %s (last run's: %s.old.log).", logPath.c_str(), PortLogFile::BaseName().c_str());
     if (!sLogFile) {
       ImGui::TextDisabled("Stops at the next start.");
     }

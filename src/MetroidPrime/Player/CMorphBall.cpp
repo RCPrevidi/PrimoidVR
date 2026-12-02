@@ -57,11 +57,14 @@
 
 #include "rstl/math.hpp"
 
+#ifdef TARGET_PC
+float PortVrBallGlowScale();
+#endif
+
 static inline CMaterialFilter MakeBallDamageFilter() {
   return CMaterialFilter::MakeIncludeExclude(CMaterialList(kMT_Solid), CMaterialList());
 }
 
-// The Boost Ball duration cheat (PortDebug::BoostDurationScale) stretches the boosted window.
 static inline float BoostDrainTime() {
   return gpTweakBall->GetBoostBallDrainTime() * PortDebug::BoostDurationScale();
 }
@@ -102,7 +105,6 @@ const SMorphBallModelInfo CMorphBall::skSpiderBallGlass[8] = {
 };
 
 const SMorphBallModelInfo CMorphBall::skFrozenBall[8] = {
-    // TODO hack: where is the \0 coming from?
     {"SamusBallFrozenCMDL\0", 0}, {"SamusBallFrozenCMDL\0", 0}, {"SamusBallFrozenCMDL\0", 0},
     {"SamusBallFrozenCMDL\0", 0}, {"SamusBallFrozenCMDL\0", 0}, {"SamusBallFrozenCMDL\0", 0},
     {"SamusBallFrozenCMDL\0", 0}, {"SamusBallFrozenCMDL\0", 0},
@@ -117,41 +119,40 @@ static const char* const skSamusBallLowPoly = CMorphBall::skBallLowPoly[0].x0_na
 static const char* const skSamusSpiderBallGlass = CMorphBall::skSpiderBallGlass[0].x0_name;
 static const char* const skSamusBallFrozen = CMorphBall::skFrozenBall[0].x0_name;
 
-/** Morph Ball glow color palette, indexed by x8_ballGlowColorIdx */
 const CMorphBall::SColorRgb CMorphBall::skBallInnerGlowColors[9] = {
-    {255, 255, 255}, // White
-    {255, 255, 255}, // White
-    {255, 255, 255}, // White
-    {255, 255, 255}, // White
-    {255, 213, 25},  // Gold
-    {255, 255, 255}, // White
-    {255, 255, 255}, // White
-    {255, 255, 255}, // White
-    {255, 255, 255}, // White
+    {255, 255, 255},
+    {255, 255, 255},
+    {255, 255, 255},
+    {255, 255, 255},
+    {255, 213, 25},
+    {255, 255, 255},
+    {255, 255, 255},
+    {255, 255, 255},
+    {255, 255, 255},
 };
 
 const CMorphBall::SColorRgb CMorphBall::skBallHullGlowColors[9] = {
-    {194, 126, 16},  // Ochre
-    {102, 196, 255}, // Sky blue
-    {96, 255, 144},  // Mint green
-    {51, 51, 255},   // Blue
-    {255, 32, 32},   // Red
-    {0, 157, 182},   // Teal
-    {211, 241, 0},   // Lime
-    {166, 134, 216}, // Lavender
-    {251, 152, 33},  // Orange
+    {194, 126, 16},
+    {102, 196, 255},
+    {96, 255, 144},
+    {51, 51, 255},
+    {255, 32, 32},
+    {0, 157, 182},
+    {211, 241, 0},
+    {166, 134, 216},
+    {251, 152, 33},
 };
 
 const CMorphBall::SColorRgb CMorphBall::skBallBoostedHullGlowColors[9] = {
-    {194, 126, 16},  // Ochre
-    {102, 196, 255}, // Sky blue
-    {108, 255, 97},  // Bright green
-    {51, 51, 255},   // Blue
-    {255, 32, 32},   // Red
-    {0, 157, 182},   // Teal
-    {211, 241, 0},   // Lime
-    {166, 134, 216}, // Lavender
-    {251, 152, 33},  // Orange
+    {194, 126, 16},
+    {102, 196, 255},
+    {108, 255, 97},
+    {51, 51, 255},
+    {255, 32, 32},
+    {0, 157, 182},
+    {211, 241, 0},
+    {166, 134, 216},
+    {251, 152, 33},
 };
 
 inline CColor CMorphBall::GetBallInnerGlowColor(uint idx) {
@@ -178,48 +179,43 @@ inline CColor CMorphBall::GetAmbientColor(const CActorLights& lights) {
   return lights.GetAmbientColor();
 }
 
-// lbl_803CEB24
 const CMorphBall::SColorRgb CMorphBall::skBallTailSwooshColors[9] = {
-    {194, 143, 23},  // Ochre
-    {112, 212, 255}, // Sky blue
-    {106, 255, 138}, // Mint green
-    {61, 77, 255},   // Blue
-    {192, 0, 0},     // Dark red
-    {0, 190, 220},   // Cyan
-    {223, 255, 0},   // Lime
-    {196, 158, 255}, // Lavender
-    {255, 154, 34},  // Orange
+    {194, 143, 23},
+    {112, 212, 255},
+    {106, 255, 138},
+    {61, 77, 255},
+    {192, 0, 0},
+    {0, 190, 220},
+    {223, 255, 0},
+    {196, 158, 255},
+    {255, 154, 34},
 };
 
-// lbl_803CEB40
 const CMorphBall::SColorRgb CMorphBall::skBallBoostedTailSwooshColors[9] = {
-    {255, 230, 0},   // Golden yellow
-    {255, 230, 0},   // Golden yellow
-    {255, 230, 0},   // Golden yellow
-    {255, 230, 0},   // Golden yellow
-    {255, 128, 32},  // Orange
-    {255, 230, 0},   // Golden yellow
-    {255, 230, 0},   // Golden yellow
-    {255, 230, 0},   // Golden yellow
-    {255, 230, 0},   // Golden yellow
+    {255, 230, 0},
+    {255, 230, 0},
+    {255, 230, 0},
+    {255, 230, 0},
+    {255, 128, 32},
+    {255, 230, 0},
+    {255, 230, 0},
+    {255, 230, 0},
+    {255, 230, 0},
 };
 
-// lbl_803CEB5C
 const CMorphBall::SColorRgb CMorphBall::skBallJaggyTrailColors[9] = {
-    {255, 204, 0},   // Gold
-    {255, 204, 0},   // Gold
-    {255, 204, 0},   // Gold
-    {255, 204, 0},   // Gold
-    {255, 213, 25},  // Gold
-    {255, 204, 0},   // Gold
-    {255, 204, 0},   // Gold
-    {255, 204, 0},   // Gold
-    {255, 204, 0},   // Gold
+    {255, 204, 0},
+    {255, 204, 0},
+    {255, 204, 0},
+    {255, 204, 0},
+    {255, 213, 25},
+    {255, 204, 0},
+    {255, 204, 0},
+    {255, 204, 0},
+    {255, 204, 0},
 };
 
 #ifdef TARGET_PC
-// Remastered's morph ball colours, idx 0-4 (kb topic/ball-colour-tables); idx 5-8 are port-only
-// suits and keep the port's values.
 static const CMorphBall::SColorRgb skRemasteredSwooshColors[9] = {
     {128, 94, 15}, {66, 127, 166}, {53, 128, 69}, {52, 65, 217}, {83, 38, 38},
     {0, 190, 220}, {223, 255, 0},  {196, 158, 255}, {255, 154, 34},
@@ -238,17 +234,16 @@ static const CMorphBall::SColorRgb skRemasteredJaggyTrailColors[9] = {
 };
 #endif
 
-// lbl_803CEB78
 const CMorphBall::SColorRgb CMorphBall::skBallLightModulationColors[9] = {
-    {194, 126, 16},  // Ochre
-    {102, 196, 255}, // Sky blue
-    {96, 255, 144},  // Mint green
-    {51, 51, 255},   // Blue
-    {255, 128, 128}, // Salmon pink
-    {0, 157, 182},   // Teal
-    {211, 241, 0},   // Lime
-    {96, 51, 255},   // Violet
-    {251, 152, 33},  // Orange
+    {194, 126, 16},
+    {102, 196, 255},
+    {96, 255, 144},
+    {51, 51, 255},
+    {255, 128, 128},
+    {0, 157, 182},
+    {211, 241, 0},
+    {96, 51, 255},
+    {251, 152, 33},
 };
 
 rstl::reserved_vector< int, 32 > skWakeEffectMap;
@@ -484,8 +479,6 @@ float CMorphBall::ForwardInput(const CFinalInput& input) const {
 
 #ifdef TARGET_PC
 namespace {
-// Time left before the next Spring Ball: randomprime's 40 frames. Seconds, as
-// the port's tick rate varies. There is one morph ball, so a static will do.
 float sSpringBallCooldown = 0.f;
 
 bool SpringBallUnlocked(const CStateManager& mgr) {
@@ -496,21 +489,11 @@ bool SpringBallUnlocked(const CStateManager& mgr) {
   }
   return PortDebug::SpringBall() && bombs;
 }
-} // namespace
+}
 #endif
 
 void CMorphBall::ComputeBallMovement(const CFinalInput& input, CStateManager& mgr, float dt) {
 #ifdef TARGET_PC
-  // Spring Ball, as randomprime patches it into the discs the Archipelago world
-  // makes (and as Metroid Prime Trilogy has it): C-stick up on the ground is a
-  // bomb jump from the ball's own position that keeps the horizontal speed.
-  // Twin stick consumes the C-stick, so its raw right stick counts too, but not
-  // in the frozen-controls calls, whose blank input has no time. (It is the
-  // clamped pad value over 127, so full tilt reads about 0.46.) A gyro flick,
-  // when that option is on, counts as well. So does the Spring Ball input action,
-  // which the beam shifts are bound to in morph ball (beams don't change there), as
-  // the same button, X, does in Remastered's Dual Sticks layout. Jump stays the
-  // Boost Ball's alone.
   if (sSpringBallCooldown > 0.f) {
     sSpringBallCooldown -= dt;
   } else if ((input.ARAUp() > 0.f ||
@@ -1108,10 +1091,8 @@ void CMorphBall::ComputeMarioMovement(const CFinalInput& input, CStateManager& m
     x1c_controlForce = controlForce;
 
 #ifdef TARGET_PC
-    // The boost steering cheat: the stick turns the boosted ball's course at up to kSteerRate,
-    // keeping its speed, where the game only lets it push sideways. Half-pipes keep theirs.
     if (x1de4_24_inBoost && !GetIsInHalfPipeMode() && PortDebug::BoostSteer()) {
-      static const float kSteerRate = 4.7f; // radians per second at full tilt (~270 degrees)
+      static const float kSteerRate = 4.7f;
       const float tilt = CMath::Clamp(0.f, CVector2f(turn, forward).Magnitude(), 1.f);
       CVector3f vel = x0_player.GetVelocityWR();
       const CVector3f want = controlXf.Rotate(CVector3f(turn, forward, 0.f));
@@ -1125,7 +1106,6 @@ void CMorphBall::ComputeMarioMovement(const CFinalInput& input, CStateManager& m
         const auto turnZ = [c, s](const CVector3f& v) {
           return CVector3f(v.GetX() * c - v.GetY() * s, v.GetX() * s + v.GetY() * c, v.GetZ());
         };
-        // The spin turns with the course, or the ball's grip on the ground fights the new course.
         x0_player.SetVelocityWR(turnZ(vel));
         x0_player.SetAngularVelocityWR(
             CAxisAngle::FromVector(turnZ(x0_player.GetAngularVelocityWR().GetVector())));
@@ -1513,9 +1493,6 @@ void CMorphBall::StopParticleWakes() {
 }
 
 #ifdef TARGET_PC
-// The ball's Remastered particle variable bindings (PortBindSwooshVars,
-// PortUpdateWaterFactor, PortBindGlowVars, PortHullFlashFlags, PortBindFlashColor)
-// live in platform/port_morph_ball.cpp.
 #endif
 
 void CMorphBall::UpdateEffects(float dt, CStateManager& mgr) {
@@ -1527,7 +1504,6 @@ void CMorphBall::UpdateEffects(float dt, CStateManager& mgr) {
   float swooshOffsetZ = 0.65f;
 #ifdef TARGET_PC
   if (x19b8_slowBlueTailSwooshGen->PortIsRemastered()) {
-    // Remastered's swoosh offsets (rodata 0x1d25504/8; kb func/CMorphBallMP1-effects).
     swooshOffsetX = 0.03f;
     swooshOffsetZ = 0.6f;
   }
@@ -1536,7 +1512,6 @@ void CMorphBall::UpdateEffects(float dt, CStateManager& mgr) {
   const CVector3f slowBlueOffset1 = swooshToWorld.Rotate(CVector3f(swooshOffsetX, 0.f, 0.f));
   x19b8_slowBlueTailSwooshGen->SetTranslation(swooshToWorld.GetTranslation() + slowBlueOffset1);
   x19b8_slowBlueTailSwooshGen->SetOrientation(swooshToWorld.GetRotation());
-  // Retail uses zero dt: SetWarmUp forces an update without advancing elapsed time.
   x19b8_slowBlueTailSwooshGen->SetWarmUp();
   x19b8_slowBlueTailSwooshGen->Update(0.0);
 
@@ -1593,14 +1568,19 @@ void CMorphBall::UpdateEffects(float dt, CStateManager& mgr) {
   }
 
   if (x1e38_wallSparkFrameCountdown > 0.f) {
-    // Authored in 60 Hz frames; count down real time so the effect keeps its
-    // duration at a raised simulation rate.
     x1e38_wallSparkFrameCountdown -= PortDebug::TickFrames();
     if (x1e38_wallSparkFrameCountdown <= 0.f) {
       x19cc_wallSparkGen->SetParticleEmission(false);
     }
   }
 
+#ifdef TARGET_PC
+  {
+    const float glowScale = PortVrBallGlowScale();
+    PortGlowGen()->SetGlobalScale(CVector3f(glowScale, glowScale, glowScale));
+    x19d8_boostBallGlowGen->SetGlobalScale(CVector3f(glowScale, glowScale, glowScale));
+  }
+#endif
   PortGlowGen()->SetGlobalTranslation(swooshToWorld.GetTranslation());
   PortGlowGen()->Update(dt);
 
@@ -1642,7 +1622,6 @@ void CMorphBall::UpdateEffects(float dt, CStateManager& mgr) {
   UpdateIceBreakEffect(dt);
 
 #ifdef TARGET_PC
-  // As Remastered: a flash with a light is bound its colour; otherwise the glow is bound.
   if (IsMorphBallTransitionFlashValid() && x19dc_morphBallTransitionFlashGen->SystemHasLight()) {
     PortBindFlashColor();
   } else {
@@ -1693,8 +1672,6 @@ void CMorphBall::UpdateEffects(float dt, CStateManager& mgr) {
         }
 
 #ifdef TARGET_PC
-        // Remastered lights its PBR scenery with the inner glow's light as an HDR light of its
-        // own (see port_remastered_ball_light.h), at the ball's centre rather than on top.
         lightCopy.ClearPortHdr();
         if (innerGlowLight && PortRemasteredBallLight::Enabled()) {
           float fade = 1.f;
@@ -1824,7 +1801,6 @@ void CMorphBall::ComputeBoostBallMovement(const CFinalInput& input, const CState
       LeaveBoosting();
     }
 
-    // The boost-anywhere cheat lets a boost run its course off the ground, undamped.
     if (!GetIsInHalfPipeMode() && !x1df8_27_ballCloseToCollision && !PortDebug::BoostAnywhere()) {
       if (x1df4_boostDrainTime / BoostDrainTime() < 0.3f) {
         DampLinearAndAngularVelocities(0.5f, 0.01f);
@@ -1891,8 +1867,6 @@ void CMorphBall::EnterBoosting(CStateManager& mgr) {
   x0_player.ApplyImpulseWR(lookDir * (speedMul * incSpeed * x0_player.GetMass()),
                            CAxisAngle::Identity());
 #ifdef TARGET_PC
-  // Remastered sets the drain to ~1.19e-7 (kb func/CMorphBallMP1-effects), so the boosted swoosh
-  // and glow are already live on the entry frame.
   x1df4_boostDrainTime = x19b8_slowBlueTailSwooshGen->PortIsRemastered() ? 1.1920929e-7f : 0.f;
 #else
   x1df4_boostDrainTime = 0.f;
@@ -2030,7 +2004,6 @@ bool CMorphBall::UpdateMarbleDynamics(CStateManager&, float dt, const CVector3f&
 }
 
 void CMorphBall::ApplyFriction(float friction) {
-  // The tweak friction is authored per 60 Hz tick; scale it to the actual step.
   friction *= PortDebug::TickPeriod() * 60.f;
   CVector3f vel = x0_player.GetVelocityWR();
   if (friction < vel.Magnitude()) {
@@ -2042,7 +2015,6 @@ void CMorphBall::ApplyFriction(float friction) {
 }
 
 void CMorphBall::DampLinearAndAngularVelocities(float linDamp, float angDamp) {
-  // Per-tick decay factors; raise them to the step (in 60 Hz ticks) to match.
   const float ticks = PortDebug::TickPeriod() * 60.f;
   CVector3f vel = x0_player.GetVelocityWR();
   vel *= CMath::PowF(1.f - linDamp, ticks);
@@ -2261,8 +2233,6 @@ void CMorphBall::Render(const CStateManager& mgr, const CActorLights* lights) co
 
   {
 #ifdef TARGET_PC
-    // Sparks and wakes are emitted at world points (contacts, the ball's last tick
-    // position), so they blend themselves and must not ride the player's shift.
     CPortRenderScopeSuspend portWorldFx(true);
 #endif
     x19cc_wallSparkGen->Render();
@@ -2750,7 +2720,6 @@ float CMorphBall::CalculateSurfaceFriction() const {
     friction *= drainSourceCount * 1.5f;
   }
 
-  // The duration cheat: a boosted ball keeps its speed that much longer.
   if (x1de4_24_inBoost) {
     friction /= PortDebug::BoostDurationScale();
   }
@@ -2821,11 +2790,9 @@ void CMorphBall::FluidFXThink(CActor::EFluidState state, CScriptWater& water, CS
   const CVector3f splashPos(x0_player.GetTranslation().GetX(), x0_player.GetTranslation().GetY(),
                             water.GetTriggerBoundsWR().GetMaxPoint().GetZ());
 #ifdef TARGET_PC
-  // Remastered (CMorphBallMP1::FluidFXThink 0xcecb64; kb func/CMorphBallMP1-fluidfx).
   if (x19b8_slowBlueTailSwooshGen->PortIsRemastered()) {
     const float maxVel = x0_player.GetBallMaxVelocity();
     const float threshold = rstl::min_val(8.f, maxVel - 0.1f);
-    // The 8th CreateSplash argument: no splash particles on lava.
     const CFluidPlane::EFluidType type = water.GetFluidPlane().GetFluidType();
     const bool effect = type != CFluidPlane::kFT_Lava && type != CFluidPlane::kFT_ThickLava;
     CFluidPlaneManager* fluidMgr = mgr.FluidPlaneManager();
@@ -2990,14 +2957,11 @@ void CMorphBall::LoadMorphBallModel(CStateManager& mgr) {
 #ifdef TARGET_PC
 uint CMorphBall::PortBallGlowColorIdx(int suit, bool spiderBall) {
   if (spiderBall) {
-    // The generated Power Suit spider ball is Varia's look, so it takes Varia's glow.
     if (suit == CPlayerState::kPS_Power && PortBallLooks::Active(PortBallLooks::Look::PowerSpider)) {
       return skSpiderBallGlowColorIdx[CPlayerState::kPS_Varia];
     }
     return skSpiderBallGlowColorIdx[suit];
   }
-  // The generated Gravity and Phazon balls take their suit's spider ball glow,
-  // not the Power Suit's ball's.
   if ((suit == CPlayerState::kPS_Gravity && PortBallLooks::Active(PortBallLooks::Look::Gravity)) ||
       (suit == CPlayerState::kPS_Phazon && PortBallLooks::Active(PortBallLooks::Look::Phazon))) {
     return skSpiderBallGlowColorIdx[suit];
@@ -3016,7 +2980,6 @@ CModelData* CMorphBall::GetMorphBallModel(const rstl::string& name, float radius
 #endif
   const SObjectTag* tag = gpResourceFactory->GetResourceIdByName(name.data());
 
-  // Keep a copy of the resolved resource ID while allocating the model.
 #ifdef TARGET_PC
   const CAssetId& id = PortSuitVariant(tag->GetId(), tag->GetType(), suit);
 #else
@@ -3073,7 +3036,6 @@ void CMorphBall::AddSpiderBallElectricalEffect() {
 
     for (uint j = 0; j < 6; ++j) {
       swoosh->SetTranslation(translation);
-      // Retail uses zero dt; SetWarmUp forces each of these six updates.
       swoosh->SetWarmUp();
       swoosh->Update(0.0);
       translation += transInc;
@@ -3182,8 +3144,6 @@ void CMorphBall::TakeDamage(float damage) {
 }
 
 void CMorphBall::SelectMorphBallSounds(const CMaterialList& materials) {
-  // ushort, not short: a short 0xffff is -1 and never equals 0xffff, so a
-  // surface with no roll sound would stop the current one (Metaforce: u16).
   ushort rollSfx;
   if (x0_player.x9c5_30_selectFluidBallSound) {
     if (x0_player.x82c_inLava) {
@@ -3234,7 +3194,6 @@ void CMorphBall::UpdateMorphBallSound(float dt) {
 
       CSfxManager::PitchBend(x1e2c_rollSfxHandle,
                              CMath::Clamp(0, static_cast< int >(speed) * 500 + 0x2b4, 0x4000));
-      // ? this forces them into .sdata2
       const float kRollVolumeMin = 64.f;
       const float kRollVolumeMax = 127.f;
       const uchar vol =
@@ -3279,7 +3238,6 @@ void CMorphBall::StopSounds() {
 
 void CMorphBall::StartLandingSfx() {
   if (x0_player.GetVelocityWR().GetZ() < -5.f && x1e36_landSfx != 0xffff) {
-    // ? this forces them into .sdata2
     static const float kLandingVolumeMin = 95.f;
     static const float kLandingVolumeMax = 127.f;
     const uchar vol = CCast::ToUint8(CMath::Clamp(
@@ -3369,7 +3327,6 @@ void CMorphBall::RenderToShadowTex(CStateManager& mgr) {
   const float ballRadius = xc_radius;
   CVector3f primitiveOffset = x0_player.GetPrimitiveOffset();
 #ifdef TARGET_PC
-  // Cast from the presented ball so the shadow doesn't step behind it at the tick rate.
   const CVector3f center = x0_player.PortPresentedPoint(
       x0_player.GetTranslation() + primitiveOffset + CVector3f(0.f, 0.f, ballRadius));
 #else

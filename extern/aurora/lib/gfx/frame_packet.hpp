@@ -149,6 +149,14 @@ struct RenderPass {
   bool efb = false;
   StereoPassReplay stereo;
   std::vector<tex_palette_conv::ConvRequest> paletteConvs;
+  struct EyeMipFill {
+    TextureHandle target;
+    Range uniformRange;
+    tex_copy_conv::CopyDomain domain = tex_copy_conv::CopyDomain::Display;
+  };
+  std::vector<EyeMipFill> eyeMipFills;
+  bool deferEyeMips = false;
+  uint32_t thermalMonoSlot = UINT32_MAX;
 
   RenderTargetLayout target_layout() const noexcept;
   bool has_consumer() const { return resolveTarget || snapshotColorDst || snapshotDepthDst; }

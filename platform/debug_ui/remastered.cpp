@@ -1,6 +1,3 @@
-// F1 overlay: The Mods page's built-in sections, PAL languages and Remastered debugging. State and
-// helpers shared with the other parts are in debug_ui_internal.h.
-
 #include "debug_ui_internal.h"
 
 #include "port_env.h"
@@ -60,7 +57,6 @@ void DrawRemasteredWarning() {
 
 }
 
-// The PAL disc's languages for a USA one (port_pal_languages.h).
 void DrawPalLanguages() {
   if (PortDisc::IsTrilogy(PortDisc::Current())) {
     ImGui::TextDisabled("Trilogy disc: support is experimental.");
@@ -78,7 +74,6 @@ void DrawPalLanguages() {
   {
     std::lock_guard lock(sRemasteredPickMutex);
 #if defined(__ANDROID__)
-    // A pick the previous process never saw (the game was killed behind the picker).
     static bool sTookFile = false;
     if (!sTookFile) {
       sTookFile = true;
@@ -155,7 +150,6 @@ void DrawLanguageSection() {
 
 }
 
-// The saved settings for Remastered's rooms, at the top of Debug's room models header.
 void DrawRemasteredRoomModels(bool geoReady) {
   ImGui::BeginDisabled(!geoReady);
   static const char* const kModes[] = {"off", "in place of the room", "on top of the room"};
@@ -167,7 +161,6 @@ void DrawRemasteredRoomModels(bool geoReady) {
                         "instead of the original rooms,\n"
                         "or over them to compare. Needs a room geometry mod.");
 #ifdef __ANDROID__
-  // The defaults (MSAA off, 1x) are fine; this catches a phone set up for the original rooms.
   if (PortRoomGeo::GetMode() != PortRoomGeo::Mode::Off && (EffectiveMsaa() > 1 || EffectiveRenderScale() <= 0.f || EffectiveRenderScale() > 2.f)) {
     ImGui::TextColored(ThemeWarnColor(), "Slow on phones with MSAA or native scale.");
     ImGui::SameLine();
@@ -216,9 +209,6 @@ void DrawRemasteredRoomModels(bool geoReady) {
 }
 
 namespace {
-// Whether a built-in mod's import is older than this build. port_mods marks an import made by the
-// Remastered importer on its ModInfo; the Dread and Echoes imports keep their own stamps instead
-// (port_dread_samus_mod.h, port_echoes_suits_mod.h), which the loader reports among the status messages.
 bool ModImportStale(const PortMods::Status& status, const char* modName) {
   return std::any_of(status.messages.begin(), status.messages.end(), [modName](const std::string& message) {
     return message.find(modName) != std::string::npos &&
@@ -226,9 +216,6 @@ bool ModImportStale(const PortMods::Status& status, const char* modName) {
   });
 }
 
-// A built-in mod's switch, shared by the Remastered and Dread sections: the mods_disabled entry the
-// Mods page writes for every mod. Nothing to switch while the mod is not installed. Below it: the
-// switch's value (what the next reload loads) and, apart from it, whether this launch loaded it.
 void DrawBuiltinModToggle(const char* modName, const char* label, bool stale) {
   const PortMods::Status& status = PortMods::CurrentStatus();
   const auto mod = std::find_if(status.mods.begin(), status.mods.end(), [modName](const PortMods::ModInfo& m) {
@@ -245,8 +232,6 @@ void DrawBuiltinModToggle(const char* modName, const char* label, bool stale) {
   }
   std::vector<std::string> disabled = PortMods::SplitDisabled(sModsDisabled);
   bool on = std::find(disabled.begin(), disabled.end(), mod->name) == disabled.end();
-  // ModsEnabled, not the Load mods setting: Original experience turns every mod off whatever
-  // mods_disabled says, and the switch would be a lie. The setting itself is kept as it is.
   const bool modsOn = ModsEnabled();
   ImGui::BeginDisabled(!modsOn);
   if (ImGui::Checkbox(label, &on)) {
@@ -263,7 +248,6 @@ void DrawBuiltinModToggle(const char* modName, const char* label, bool stale) {
     SameLineAfterHelp();
     ImGui::TextDisabled(sModsEnabled ? "(Original experience is on: no mods load)" : "(mods are off)");
   }
-  // What this launch loaded, which the switch above only changes at the next reload.
   if (mod->enabled) {
     ImGui::TextDisabled(on ? "Loaded." : "Loaded until the mods are reloaded.");
   } else if (!on) {
@@ -277,8 +261,6 @@ void DrawBuiltinModToggle(const char* modName, const char* label, bool stale) {
   }
 }
 
-// Which parts of the installed import the mods load (remastered_hide): the disc's own stands in
-// for each part left out, without importing again. Applies at the next reload.
 void DrawRemasteredParts() {
   const PortMods::Status& status = PortMods::CurrentStatus();
   const auto mod = std::find_if(status.mods.begin(), status.mods.end(), [](const PortMods::ModInfo& m) {
@@ -331,21 +313,15 @@ void DrawRemasteredParts() {
   }
   ImGui::TreePop();
 }
-} // namespace
+}
 
-// The port's own mods, each with its import: Prime Remastered's models, Dread's Samus and Echoes' suits.
 void DrawBuiltinMods() {
   ImGui::SeparatorText("Built-in mods");
   const PortMods::Status& status = PortMods::CurrentStatus();
-  // One prod.keys serves both imports, so the page has one row for it, above both sections and
-  // inside neither: it stays visible whichever of them is open, and neither section owns it.
   DrawImportKeys();
-  // MP_DEBUG_TAB=Mods/<section>, and the old Remastered and Dread page names, open one of these.
   if (StartSection("Mods", "Prime Remastered")) {
     ImGui::SetNextItemOpen(true);
   }
-  // Its header is the only wrapper Prime's content has: the import and the gallery are drawn
-  // straight into this indented body, which ends before the next header.
   if (ImGui::CollapsingHeader("Prime Remastered")) {
     ImGui::Indent();
     DrawBuiltinModToggle(PortRemastered::kImportModName, "Use the Remastered models",
@@ -369,7 +345,6 @@ void DrawBuiltinMods() {
   if (StartSection("Mods", "Metroid Dread")) {
     ImGui::SetNextItemOpen(true);
   }
-  // A sibling of the Prime section, at the same level: neither import sits under the other.
   if (ImGui::CollapsingHeader("Metroid Dread")) {
     ImGui::Indent();
     DrawBuiltinModToggle(PortDreadSamus::kModName, "Use the Dread Suit models",
@@ -380,6 +355,44 @@ void DrawBuiltinMods() {
       MarkDirty();
     }
     ItemHelp("Off keeps Prime's own arm cannon in first person; the Dread Suit bodies stay. Applies at once.");
+    {
+      static constexpr const char* kLabels[PortDreadSamus::kSuitOverrideCount] = {
+          "Off (Power and Varia swapped)", "Off (as imported)", "Dread Power Suit", "Dread Varia Suit",
+          "Dread Gravity Suit", "Dread Metroid Suit", "Prime Remastered (not rigged yet)",
+          "Fusion (not rigged yet)"};
+      const PortDreadSamus::SuitOverride current = PortDreadSamus::GetSuitOverride();
+      if (ImGui::BeginCombo("Samus suit override", kLabels[int(current)])) {
+        for (int i = 0; i < PortDreadSamus::kSuitOverrideCount; ++i) {
+          const auto o = PortDreadSamus::SuitOverride(i);
+          ImGui::BeginDisabled(PortDreadSamus::SuitOverridePlaceholder(o));
+          if (ImGui::Selectable(kLabels[i], o == current)) {
+            PortDreadSamus::SetSuitOverride(o);
+            MarkDirty();
+          }
+          ImGui::EndDisabled();
+        }
+        ImGui::EndCombo();
+      }
+      ItemHelp("The Dread suit model every suit wears: body, VR body, first-person cannon, Morph Ball and pause "
+               "screen. Off swaps Power and Varia (Dread's Power body fits the VR body best; Varia is the suit "
+               "worn longest). Fusion suits keep their own models.");
+      const auto dread = std::find_if(status.mods.begin(), status.mods.end(), [](const PortMods::ModInfo& m) {
+        return m.name == PortDreadSamus::kModName;
+      });
+      bool pending = false;
+      for (int suit = 0; suit < 4; ++suit) {
+        pending = pending || PortDreadSamus::SuitModelFor(PortDreadSamus::GetSuitOverride(), suit) !=
+                                 PortDreadSamus::ServedSuitModel(suit);
+      }
+      if (dread != status.mods.end() && dread->enabled && !ModImportStale(status, PortDreadSamus::kModName) &&
+          pending) {
+        ImGui::TextColored(ThemeWarnColor(), "Reload the mods to apply.");
+        ImGui::SameLine();
+        if (ImGui::SmallButton("Reload mods##dreadsuit")) {
+          PortSaveState::RequestModReload();
+        }
+      }
+    }
     ImGui::SeparatorText("Import");
     DrawDreadSamusImport();
     ImGui::Unindent();
@@ -405,7 +418,6 @@ void DrawBuiltinMods() {
     }
     ItemHelp("Dark Samus's body in place of every suit's, in third person, cutscenes and the pause screen. "
              "The first-person arm and the Morph Ball stay the suit's.");
-    // A stale import has no Dark Samus to serve: its own note asks for the re-import.
     const auto echoes = std::find_if(status.mods.begin(), status.mods.end(), [](const PortMods::ModInfo& m) {
       return m.name == PortEchoesSuits::kModName;
     });
@@ -423,16 +435,13 @@ void DrawBuiltinMods() {
   }
 }
 
-// The Remastered pass tests and inspectors, for the Debug page.
 void DrawRemasteredDebug() {
   ImGui::SeparatorText("Remastered");
-  // What the middle of the screen looks at.
   float origin[3];
   float forward[3];
   const bool inWorld = PortDebug::ViewRay(origin, forward);
 
   if (ImGui::CollapsingHeader("Remastered room models")) {
-    // The frame's buffers are only sized for room geometry when the game started with some.
     const bool geoReady = PortRoomGeo::BuffersReady();
     if (!geoReady && PortMods::RoomGeometryLoaded()) {
       ImGui::TextColored(ThemeWarnColor(), "Restart the game to see the Remastered rooms.");
@@ -645,8 +654,6 @@ void ToggleRemastered() {
   } else {
     disabled.push_back(mod->name);
   }
-  // Saved now: outside the overlay, changes are otherwise written at exit, which a phone's
-  // app rarely reaches before Android kills it.
   SetModsDisabled(PortMods::JoinDisabled(disabled));
   SaveSettingsNow();
   PortLog::Write("port: remastered %s\n", on ? "on" : "off");
@@ -660,4 +667,4 @@ void ToggleRemastered() {
   ShowNote(on ? "Remastered: on" : "Remastered: off");
 }
 
-} // namespace PortDebug
+}

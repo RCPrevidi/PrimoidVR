@@ -43,6 +43,14 @@
 #ifdef TARGET_PC
 #include "Kyoto/CResFactory.hpp"
 #include "Kyoto/Graphics/CCubeModel.hpp"
+#include "Kyoto/Animation/CCharLayoutInfo.hpp"
+#include "Kyoto/Animation/CHierarchyPoseBuilder.hpp"
+#include "Kyoto/Animation/CPoseAsTransforms.hpp"
+#include "MetroidPrime/CModelData.hpp"
+#include "MetroidPrime/CRagDoll.hpp"
+#include <algorithm>
+#include <cfloat>
+#include <vector>
 #include "port_icy_assets.h"
 #include "port_room_effects.h"
 #endif
@@ -192,13 +200,14 @@ CPatterned::CPatterned(const EPatternedAI character, const TUniqueId uid, const 
 #ifdef TARGET_PC
 , xPortFreezeDir(CVector3f::Zero())
 , xPortFreezeTime(0.f)
+, xPortHoldLease(0.f)
+, xPortHoldSpin(0.f)
+, xPortRagDoll(nullptr)
 #endif
 {
   CAssetId particle1 = pinfo.x11c_particle1;
   CAssetId particle2 = pinfo.x130_particle2;
 #ifdef TARGET_PC
-  // PORT: a retail enemy the script matcher paired with a Remastered one takes the death
-  // particles (and their offsets) the mod has for it (port_room_effects.h PatternedEffect).
   for (uint32_t slot = 0; slot < PortRoomEffects::kPatternedSlots; ++slot) {
     const PortRoomEffects::PatternedEffect* const fx =
         PortRoomEffects::FindPatternedEffect(info.GetEditorId().value, slot);
@@ -745,6 +754,9 @@ void CPatterned::KnockBack(const CVector3f& backVec, CStateManager& mgr, const C
   default:
     break;
   }
+#ifdef TARGET_PC
+  PortStaggerOnHit(mgr, info);
+#endif
 }
 
 void CPatterned::UpdateAlphaDelta(float dt, CStateManager& mgr) {
@@ -784,7 +796,6 @@ void CPatterned::UpdateDamageColor(float dt) {
   }
 }
 
-// TODO: Move to rstl/string.hpp once header inlining preserves the helper and Think codegen.
 bool rstl::operator==(const char* lhs, const rstl::string& rhs) {
   return rhs.compare(lhs, -1) == 0;
 }
@@ -915,19 +926,24 @@ void CPatterned::Think(float dt, CStateManager& mgr) {
     thinkDt = dt * CalcDyingThinkRate();
   }
 
-  x450_bodyController->Update(thinkDt, mgr);
-  x450_bodyController->MultiplyPlaybackRate(x3b4_speed);
+#ifdef TARGET_PC
+  if (!PortHoldThink(thinkDt, mgr))
+#endif
+  {
+    x450_bodyController->Update(thinkDt, mgr);
+    x450_bodyController->MultiplyPlaybackRate(x3b4_speed);
 
-  reinterpret_cast< CAdvancementDeltas& >(x434_posDelta) =
-      UpdateAnimation(thinkDt, mgr, !x450_bodyController->IsFrozen());
+    reinterpret_cast< CAdvancementDeltas& >(x434_posDelta) =
+        UpdateAnimation(thinkDt, mgr, !x450_bodyController->IsFrozen());
 
-  if (x403_25_enableStateMachine && x450_bodyController->GetPercentageFrozen() < 1.f) {
-    x330_stateMachineState.Update(mgr, *this, thinkDt);
+    if (x403_25_enableStateMachine && x450_bodyController->GetPercentageFrozen() < 1.f) {
+      x330_stateMachineState.Update(mgr, *this, thinkDt);
+    }
+
+    ThinkAboutMove(thinkDt);
+
+    x460_knockBackController.Update(thinkDt, mgr, *this);
   }
-
-  ThinkAboutMove(thinkDt);
-
-  x460_knockBackController.Update(thinkDt, mgr, *this);
 
   x4e4_latestPredictedTranslation = GetTranslation() + PredictMotion(thinkDt).GetTranslation();
 
@@ -993,6 +1009,11 @@ void CPatterned::CollidedWith(const TUniqueId& id, const CCollisionInfoList& lis
         if (!x400_25_alive || x450_bodyController->IsFrozen()) {
           cDamage.SetDamage(0.f);
         }
+#ifdef TARGET_PC
+        if (PortIsHeld()) {
+          cDamage.SetDamage(0.f);
+        }
+#endif
 
         if (jumpOnHead) {
           mgr.ApplyDamage(GetUniqueId(), player->GetUniqueId(), GetUniqueId(), cDamage,
@@ -1213,8 +1234,6 @@ void CPatterned::Freeze(CStateManager& mgr, const CVector3f& pos, CUnitVector3f 
   } else if (!x450_bodyController->IsElectrocuting() && !x450_bodyController->IsOnFire()) {
     x450_bodyController->Freeze(x4f4_intoFreezeDur, frozenDur, x4f8_outofFreezeDur);
 #ifdef TARGET_PC
-    // Remastered's Freeze (0xd2b900) keeps the direction and the scene clock of a new freeze
-    // (+0x71c, +0x728) for RenderIcy; a refreeze keeps both.
     xPortFreezeDir = dir;
     xPortFreezeTime = CGraphics::GetSimTime();
 #endif
@@ -1234,6 +1253,453 @@ void CPatterned::Freeze(CStateManager& mgr, const CVector3f& pos, CUnitVector3f 
         posOut, CVector3f::Zero(), true, false, CSfxManager::kMedPriority, CSfxManager::kAllAreas);
   }
 }
+
+#ifdef TARGET_PC
+namespace {
+const char* const kPortStaggerWhy = "stagger";
+}
+
+void CPatterned::PortHold(CStateManager& mgr, const char* why, float lease, float spinDegPerSec) {
+  if (!x400_25_alive || lease <= 0.f || GetUniqueId() == mgr.GetBossId()) {
+    return;
+  }
+  xPortHoldLease = lease;
+  xPortHoldSpin = spinDegPerSec;
+}
+
+void CPatterned::PortReleaseHold(const char* why) {
+  if (xPortHoldLease <= 0.f) {
+    return;
+  }
+  xPortHoldLease = 0.f;
+}
+
+bool CPatterned::PortHoldThink(float dt, CStateManager& mgr) {
+  if (xPortHoldLease <= 0.f) {
+    return false;
+  }
+  if (!x400_25_alive) {
+    PortReleaseHold("it died");
+    return false;
+  }
+  if (xPortHoldLease - dt <= 0.f) {
+    PortReleaseHold("no longer renewed");
+    return false;
+  }
+  xPortHoldLease -= dt;
+  if (xPortHoldSpin != 0.f) {
+    SetTransform(GetTransform() * CTransform4f::RotateZ(CRelAngle(xPortHoldSpin * dt * 0.017453292f)));
+  }
+  ModelData()->AdvanceParticles(GetTransform(), dt, mgr);
+  UpdateSfxEmitters();
+  if (x328_25_verticalMovement || x328_27_onGround) {
+    SetVelocityWR(CVector3f::Zero());
+  }
+  RotateToOR(CQuaternion::NoRotation(), dt);
+  return true;
+}
+
+namespace {
+bool sPortStaggerOn = true;
+float sPortStaggerTime = 0.11f;
+}
+void CPatterned::PortSetStagger(bool on, float seconds) {
+  sPortStaggerOn = on;
+  sPortStaggerTime = seconds;
+}
+void CPatterned::PortStaggerOnHit(CStateManager& mgr, const CDamageInfo& info) {
+  if (!sPortStaggerOn || sPortStaggerTime <= 0.f || !x400_25_alive || GetUniqueId() == mgr.GetBossId()) {
+    return;
+  }
+  const CWeaponMode& mode = info.GetWeaponMode();
+  const EWeaponType type = mode.GetType();
+  if ((type != kWT_Power && type != kWT_Ice && type != kWT_Wave && type != kWT_Plasma && type != kWT_Phazon) ||
+      mode.IsComboed()) {
+    return;
+  }
+  if (x460_knockBackController.GetCreatureSize() == kCS_Large || x450_bodyController->IsFrozen()) {
+    return;
+  }
+  if (x460_knockBackController.GetActiveParms().x0_animState >= kAR_KnockBack) {
+    return;
+  }
+  const pas::EAnimationState state = x450_bodyController->GetCurrentStateId();
+  if (state == pas::kAS_KnockBack || state == pas::kAS_Hurled || state == pas::kAS_Fall ||
+      state == pas::kAS_Getup || state == pas::kAS_LieOnGround) {
+    return;
+  }
+  if (xPortHoldLease >= sPortStaggerTime) {
+    return;
+  }
+  if (PortIsHeld() && type != kWT_Power) {
+    return;
+  }
+  PortHold(mgr, kPortStaggerWhy, sPortStaggerTime, 0.f);
+}
+
+class CPortRagDoll : public CRagDoll {
+public:
+  CPortRagDoll(CStateManager& mgr, CPatterned& owner);
+  void PortPose(const CVector3f& pos, CModelData& mData);
+  bool PortUsable() const { return !x4_particles.empty(); }
+  int PortPoints() const { return x4_particles.size(); }
+  CVector3f PortCentre() const { return x4_particles[0].GetPosition(); }
+  void PortSetLaunch(const CVector3f& velocity) {
+    mLaunch = velocity;
+    mLaunchPending = true;
+  }
+  void PortApplyLaunch(float dt) {
+    if (mLaunchPending) {
+      mLaunchPending = false;
+      PortAddVelocity(mLaunch, dt);
+    }
+  }
+
+private:
+  struct SJoint {
+    int parent = -1;
+    int first = -1;
+    int second = -1;
+    CQuaternion world = CQuaternion::NoRotation();
+    CQuaternion parentWorld = CQuaternion::NoRotation();
+    CVector3f toFirst = CVector3f::Zero();
+    CVector3f toSecond = CVector3f::Zero();
+    CVector3f start = CVector3f::Zero();
+  };
+  std::vector< SJoint > mJoints;
+  CVector3f mLaunch = CVector3f::Zero();
+  bool mLaunchPending = false;
+};
+
+namespace {
+int sPortRagDolls = 0;
+
+CQuaternion PortTwistAbout(const CVector3f& axis, const CVector3f& from, const CVector3f& to) {
+  const CVector3f a = from - axis * CVector3f::Dot(from, axis);
+  const CVector3f b = to - axis * CVector3f::Dot(to, axis);
+  if (!a.CanBeNormalized() || !b.CanBeNormalized()) {
+    return CQuaternion::NoRotation();
+  }
+  const CVector3f an = a.AsNormalized();
+  const CVector3f bn = b.AsNormalized();
+  const float angle = atan2f(CVector3f::Dot(CVector3f::Cross(an, bn), axis), CVector3f::Dot(an, bn));
+  return CQuaternion(cosf(0.5f * angle), axis * sinf(0.5f * angle));
+}
+}
+
+CPortRagDoll::CPortRagDoll(CStateManager& mgr, CPatterned& owner) : CRagDoll(-50.f, 3.f, 8.f, 0) {
+  CModelData* const mData = owner.ModelData();
+  CAnimData* const animData = mData->AnimationData();
+  animData->BuildPose();
+  const CCharLayoutInfo& layout = *animData->GetCharLayoutInfo();
+  const CHierarchyPoseBuilder& builder = animData->GetPoseBuilder();
+  const CPoseAsTransforms& pose = animData->GetPose();
+  const CSegIdList& segs = layout.GetBodyPartSegIds();
+  const CVector3f scale = mData->GetScale();
+  const CTransform4f xf = owner.GetTransform();
+  const CQuaternion actorRot = CQuaternion::FromMatrix(xf);
+
+  struct SBone {
+    uchar seg = 0;
+    int parent = -1;
+    int depth = 0;
+    int point = -1;
+    CQuaternion rot = CQuaternion::NoRotation();
+    CVector3f pos = CVector3f::Zero();
+  };
+  std::vector< SBone > bones;
+  int slot[256];
+  for (int i = 0; i < 256; ++i) {
+    slot[i] = -1;
+  }
+  for (CSegIdList::const_iterator it = segs.begin(); it != segs.end(); ++it) {
+    const CSegId seg = *it;
+    if (slot[seg.val()] >= 0 || !pose.ContainsDataFor(seg)) {
+      continue;
+    }
+    SBone bone;
+    bone.seg = seg.val();
+    bone.pos = xf * CVector3f::ByElementMultiply(scale, pose.GetOffset(seg));
+    slot[seg.val()] = int(bones.size());
+    bones.push_back(bone);
+  }
+  if (bones.empty()) {
+    return;
+  }
+  for (SBone& bone : bones) {
+    const CSegId parent = layout.GetOriginalParent(CSegId(int(bone.seg)));
+    bone.parent = parent == CSegId::Character() ? -1 : slot[parent.val()];
+  }
+  for (SBone& bone : bones) {
+    int depth = 0;
+    for (int at = bone.parent; at >= 0 && depth < 100; at = bones[at].parent) {
+      ++depth;
+    }
+    bone.depth = depth;
+  }
+  std::vector< int > order(bones.size());
+  for (int i = 0; i < int(order.size()); ++i) {
+    order[i] = i;
+  }
+  std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return bones[a].depth < bones[b].depth; });
+  for (int index : order) {
+    SBone& bone = bones[index];
+    const CQuaternion local = builder.GetSegRotation(CSegId(int(bone.seg)));
+    bone.rot = bone.parent >= 0 ? bones[bone.parent].rot * local : actorRot * local;
+  }
+
+  CVector3f lo = bones[order[0]].pos;
+  CVector3f hi = lo;
+  for (const SBone& bone : bones) {
+    lo = CVector3f(std::min(lo.GetX(), bone.pos.GetX()), std::min(lo.GetY(), bone.pos.GetY()),
+                   std::min(lo.GetZ(), bone.pos.GetZ()));
+    hi = CVector3f(std::max(hi.GetX(), bone.pos.GetX()), std::max(hi.GetY(), bone.pos.GetY()),
+                   std::max(hi.GetZ(), bone.pos.GetZ()));
+  }
+  const CAABox box = owner.GetBoundingBox();
+  const CVector3f boxSize = box.GetMaxPoint() - box.GetMinPoint();
+  float size = std::max(hi.GetX() - lo.GetX(), std::max(hi.GetY() - lo.GetY(), hi.GetZ() - lo.GetZ()));
+  if (size < 0.05f) {
+    size = std::max(boxSize.GetX(), std::max(boxSize.GetY(), boxSize.GetZ()));
+  }
+  const float minLength = std::max(0.12f * size, 0.08f);
+  const int kMaxPoints = 16;
+
+  std::vector< int > points;
+  const int root = order[0];
+  bones[root].point = 0;
+  points.push_back(root);
+  std::vector< int > pointParent(1, -1);
+  for (int index : order) {
+    if (index == root || int(points.size()) >= kMaxPoints) {
+      continue;
+    }
+    int near = bones[index].parent;
+    int guard = 0;
+    while (near >= 0 && bones[near].point < 0 && guard++ < 100) {
+      near = bones[near].parent;
+    }
+    if (near < 0 || bones[near].point < 0) {
+      continue;
+    }
+    if ((bones[index].pos - bones[near].pos).Magnitude() < minLength) {
+      continue;
+    }
+    bones[index].point = int(points.size());
+    points.push_back(index);
+    pointParent.push_back(bones[near].point);
+  }
+
+  const int count = int(points.size());
+  mJoints.resize(count);
+  std::vector< std::vector< int > > children(count);
+  for (int i = 1; i < count; ++i) {
+    children[pointParent[i]].push_back(i);
+  }
+  const float bodyRadius = std::max(0.1f, std::min(0.5f, 0.25f * std::min(boxSize.GetX(),
+                                                                         std::min(boxSize.GetY(), boxSize.GetZ()))));
+  SetNumParticles(count);
+  const CVector3f centre = box.GetCenterPoint();
+  for (int i = 0; i < count; ++i) {
+    const SBone& bone = bones[points[i]];
+    float shortest = -1.f;
+    if (pointParent[i] >= 0) {
+      shortest = (bone.pos - bones[points[pointParent[i]]].pos).Magnitude();
+    }
+    for (int child : children[i]) {
+      const float length = (bone.pos - bones[points[child]].pos).Magnitude();
+      shortest = shortest < 0.f || length < shortest ? length : shortest;
+    }
+    const float radius = shortest < 0.f ? bodyRadius : std::max(0.06f, std::min(0.3f, 0.3f * shortest));
+    AddParticle(CSegId(int(bone.seg)), centre, bone.pos, radius);
+  }
+  SatisfyWorldConstraintsOnConstruction(mgr);
+
+  SetNumLengthConstraints(count * 6 + 4);
+  for (int i = 0; i < count; ++i) {
+    const SBone& bone = bones[points[i]];
+    SJoint& joint = mJoints[i];
+    joint.parent = pointParent[i];
+    joint.world = bone.rot;
+    joint.parentWorld = bone.parent >= 0 ? bones[bone.parent].rot : CQuaternion::NoRotation();
+    joint.start = bone.pos;
+    std::vector< int >& kids = children[i];
+    std::sort(kids.begin(), kids.end(), [&](int a, int b) {
+      return (bones[points[a]].pos - bone.pos).MagSquared() > (bones[points[b]].pos - bone.pos).MagSquared();
+    });
+    if (!kids.empty()) {
+      joint.first = kids[0];
+      joint.toFirst = bones[points[kids[0]]].pos - bone.pos;
+      for (int k = 1; k < int(kids.size()) && joint.second < 0; ++k) {
+        const CVector3f other = bones[points[kids[k]]].pos - bone.pos;
+        const float cross = CVector3f::Cross(joint.toFirst, other).Magnitude();
+        if (cross > 0.2f * joint.toFirst.Magnitude() * other.Magnitude()) {
+          joint.second = kids[k];
+          joint.toSecond = other;
+        }
+      }
+    }
+  }
+  const auto link = [&](int a, int b, float factor, int type) {
+    const float length = (mJoints[a].start - mJoints[b].start).Magnitude() * factor;
+    x14_lengthConstraints.push_back(CRagDollLengthConstraint(&x4_particles[a], &x4_particles[b], length, type));
+  };
+  for (int i = 1; i < count; ++i) {
+    link(i, pointParent[i], 1.f, 0);
+    const int grand = pointParent[pointParent[i]];
+    if (grand >= 0) {
+      link(i, grand, 0.6f, 1);
+      link(i, grand, 1.3f, 2);
+    }
+  }
+  for (int i = 0; i < count; ++i) {
+    const SJoint& joint = mJoints[i];
+    for (int child : children[i]) {
+      if (child != joint.first && joint.first >= 0) {
+        link(child, joint.first, 1.f, 0);
+      }
+      if (child != joint.first && child != joint.second && joint.second >= 0) {
+        link(child, joint.second, 1.f, 0);
+      }
+    }
+  }
+}
+
+void CPortRagDoll::PortPose(const CVector3f& pos, CModelData& mData) {
+  if (IsOver() || mJoints.empty()) {
+    return;
+  }
+  CAnimData* const animData = mData.AnimationData();
+  CHierarchyPoseBuilder& builder = animData->PoseBuilder();
+  const int count = int(mJoints.size());
+  std::vector< CQuaternion > turn(count, CQuaternion::NoRotation());
+  for (int i = 0; i < count; ++i) {
+    const SJoint& joint = mJoints[i];
+    const CQuaternion parentTurn = joint.parent >= 0 ? turn[joint.parent] : CQuaternion::NoRotation();
+    CQuaternion mine = parentTurn;
+    if (joint.first >= 0) {
+      const CVector3f toFirst = x4_particles[joint.first].GetPosition() - x4_particles[i].GetPosition();
+      if (toFirst.CanBeNormalized()) {
+        if (joint.second >= 0) {
+          const CQuaternion arc = CQuaternion::ShortestRotationArc(joint.toFirst, toFirst);
+          const CVector3f toSecond = x4_particles[joint.second].GetPosition() - x4_particles[i].GetPosition();
+          mine = PortTwistAbout(toFirst.AsNormalized(), arc.Transform(joint.toSecond), toSecond) * arc;
+        } else {
+          mine = CQuaternion::ShortestRotationArc(parentTurn.Transform(joint.toFirst), toFirst) * parentTurn;
+        }
+      }
+    }
+    turn[i] = mine;
+    if (i != 0 && joint.first < 0) {
+      continue;
+    }
+    const CQuaternion world = mine * joint.world;
+    const CQuaternion local = i == 0 ? world : (parentTurn * joint.parentWorld).BuildInverted() * world;
+    builder.Insert(x4_particles[i].GetBone(), local);
+  }
+  const CVector3f scale = mData.GetScale();
+  const CVector3f offset = x4_particles[0].GetPosition() - pos;
+  builder.Insert(x4_particles[0].GetBone(),
+                 CVector3f(scale.GetX() != 0.f ? offset.GetX() / scale.GetX() : 0.f,
+                           scale.GetY() != 0.f ? offset.GetY() / scale.GetY() : 0.f,
+                           scale.GetZ() != 0.f ? offset.GetZ() / scale.GetZ() : 0.f));
+  animData->SetPoseBuilderValid(false);
+}
+
+CPatterned::~CPatterned() {
+  if (xPortRagDoll != nullptr) {
+    delete xPortRagDoll;
+    xPortRagDoll = nullptr;
+    --sPortRagDolls;
+  }
+}
+
+int CPatterned::PortRagDollCount() { return sPortRagDolls; }
+
+int CPatterned::PortRagDollPoints() const { return xPortRagDoll != nullptr ? xPortRagDoll->PortPoints() : 0; }
+
+bool CPatterned::PortStartRagDoll(CStateManager& mgr, const CVector3f& velocity) {
+  if (xPortRagDoll != nullptr) {
+    return true;
+  }
+  CHealthInfo* const health = HealthInfo(mgr);
+  if (!GetActive() || GetUniqueId() == mgr.GetBossId() || health == nullptr || health->GetHP() > 0.f ||
+      ModelData() == nullptr || !ModelData()->HasAnimation() || x450_bodyController.null() ||
+      x450_bodyController->GetPercentageFrozen() > 0.f || x400_29_pendingMassiveFrozenDeath) {
+    return false;
+  }
+  if (x400_25_alive) {
+    Death(mgr, CVector3f::Zero(), kSS_DeathRattle);
+    if (x400_25_alive) {
+      return false;
+    }
+  }
+  CPortRagDoll* const doll = new CPortRagDoll(mgr, *this);
+  if (!doll->PortUsable()) {
+    delete doll;
+    return false;
+  }
+  doll->Prime(mgr, GetTransform(), *ModelData());
+  doll->PortSetLaunch(velocity);
+  xPortRagDoll = doll;
+  ++sPortRagDolls;
+  xPortHoldLease = 0.f;
+  RemoveMaterial(kMT_Solid, kMT_AIBlock, kMT_GroundCollider, mgr);
+  RemoveMaterial(kMT_Orbit, kMT_Target, mgr);
+  health->SetHP(-1.f);
+  const CVector3f centre = doll->PortCentre();
+  SetTransform(CTransform4f::Identity());
+  SetTranslation(centre);
+  SetVelocityWR(CVector3f::Zero());
+  SetMomentumWR(CVector3f::Zero());
+  x450_bodyController->SetPlaybackRate(0.f);
+  RemoveEmitter();
+  x400_27_fadeToDeath = false;
+  x3e8_alphaDelta = 0.f;
+  return true;
+}
+
+bool CPatterned::PortRagDollThink(float dt, CStateManager& mgr) {
+  if (xPortRagDoll == nullptr) {
+    return false;
+  }
+  if (!GetActive() || dt <= 0.f) {
+    return true;
+  }
+  xPortRagDoll->PortApplyLaunch(dt);
+  xPortRagDoll->Update(mgr, dt, -FLT_MAX / 2.f);
+  SetTranslation(xPortRagDoll->PortCentre());
+  SetVelocityWR(CVector3f::Zero());
+  SetMomentumWR(CVector3f::Zero());
+  ModelData()->AdvanceParticles(GetTransform(), dt, mgr);
+  UpdateDamageColor(dt);
+  if (xPortRagDoll->IsOver()) {
+    if (x42c_color.GetAlpha() <= 0.f) {
+      if (x400_28_pendingMassiveDeath) {
+        x400_28_pendingMassiveDeath = false;
+        SendScriptMsgs(kSS_AboutToMassivelyDie, mgr, kSM_None);
+        SendScriptMsgs(kSS_MassiveDeath, mgr, kSM_None);
+      }
+      DeathDelete(mgr);
+      return true;
+    }
+    if (x3e8_alphaDelta == 0.f) {
+      x3e8_alphaDelta = -1.f / 3.f;
+      AddMaterial(kMT_ProjectilePassthrough, mgr);
+    }
+  }
+  UpdateAlphaDelta(dt, mgr);
+  return true;
+}
+
+void CPatterned::PortRagDollPreRender(CStateManager& mgr, const CFrustumPlanes& frustum) {
+  xPortRagDoll->PortPose(GetTranslation(), *ModelData());
+  const CAABox bounds = xPortRagDoll->CalculateRenderBounds();
+  const CVector3f margin(1.f, 1.f, 1.f);
+  SetRenderBounds(CAABox(bounds.GetMinPoint() - margin, bounds.GetMaxPoint() + margin));
+  CPatterned::PreRender(mgr, frustum);
+}
+#endif
 
 void CPatterned::PhazeOut(CStateManager& mgr) {
   if (!x400_27_fadeToDeath) {
@@ -1342,7 +1808,6 @@ void CPatterned::PreRender(CStateManager& mgr, const CFrustumPlanes& frustum) {
     }
 
     if (x401_29_laggedBurnDeath) {
-      // TODO: maybe this is CModelFlags::ColorModulate?
       uchar stripedAlpha = alpha > 127 ? (alpha - 128) * 2 : 255;
       SetModelFlags(
           CModelFlags(CModelFlags::kT_Three,
@@ -1421,16 +1886,6 @@ void CPatterned::Render(const CStateManager& mgr) const {
       }
     } else {
 #ifdef TARGET_PC
-      // Remastered's Render (0xd2d94c): a frozen enemy that isn't burning draws its body as
-      // RenderIcy (0xfc4794) in place of the body and the ice model, given the time since the
-      // freeze on the scene clock (which wraps at 15120 s). It does so in every pass the thermal
-      // gate lets through: the thermal visor's cold pass draws it on the thermal model
-      // (CModelDataMP1::RenderIcy 0xfa79ec); a frozen enemy is cold (UpdateThermalFrozenState), so
-      // the hot pass skips it, and the icy material yields to the thermal override. The X-ray visor draws the body as X-ray and then RenderIcy on the
-      // normal model (PickRenderProxy(which == 1 ? 0 : which)). With no icy material from a mod
-      // it draws as retail.
-      // With a frozen model (PortFrozenModel), 0xd2d94c skips RenderIcy and draws the actor
-      // normally, the frozen model standing in for the body (0xc4c4cc), and no ice overlay.
       if (x450_bodyController->IsFrozen() && GetModelData()->PortFrozenModel() != nullptr) {
         CModelData::sPortDrawFrozen = true;
         CPhysicsActor::Render(mgr);

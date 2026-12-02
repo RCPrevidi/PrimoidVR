@@ -20,10 +20,22 @@
 #include "port_apclient.h"
 #include "port_debug.h"
 
-// Scans the save does not track (a randomized pickup's made-up SCAN): kept
-// until the next new game or load, like an unsaved retail scan, but never
-// saved. The constructors clear them.
 static std::map< CAssetId, float > sPortExtraScanTimes;
+
+namespace {
+float sPortMetroidMeter = 0.f;
+bool sPortMetroidSuit = false;
+const CPlayerState* sPortMetroidOwner = nullptr;
+CPlayerState::EPlayerSuit sPortMetroidRealSuit = CPlayerState::kPS_Power;
+bool sPortMetroidToggle = false;
+}
+void CPlayerState::PortMetroidReset() {
+  sPortMetroidMeter = 0.f;
+  sPortMetroidSuit = false;
+  sPortMetroidOwner = nullptr;
+  sPortMetroidToggle = false;
+}
+void CPlayerState::PortClearExtraScanTimes() { sPortExtraScanTimes.clear(); }
 #endif
 
 static const int kPowerUpMax[] = {
@@ -32,13 +44,11 @@ static const int kPowerUpMax[] = {
 };
 
 #ifdef TARGET_PC
-// Port: what a pickup may raise a capacity to. An Archipelago seed lifts the
-// missile and power bomb limits; the save keeps the disc's field widths, so
-// kPowerUpMax still sizes those.
 static int sPortPowerUpLimit[] = {
     1, 1, 1, 1,  250, 1, 1, 8, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
     1, 1, 1, 14, 1,   0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
 };
+static int sPortMissileExpansion = 15;
 #else
 #define sPortPowerUpLimit kPowerUpMax
 #endif
@@ -58,7 +68,6 @@ static const char* kVisorNames[] = {
     "ThermalVisor",
 };
 
-// Port: not constants, an Archipelago seed may set a tank's capacity.
 static float kEnergyTankCapacity = 100.f;
 static float kBaseHealthCapacity = 99.f;
 
@@ -93,11 +102,7 @@ CPlayerState::CPlayerState()
 , x170_scanTimes()
 , x180_scanCompletionRateFirst(0)
 , x184_scanCompletionRateSecond(0)
-, x188_staticIntf(5) {
-#ifdef TARGET_PC
-  sPortExtraScanTimes.clear();
-#endif
-}
+, x188_staticIntf(5) {}
 
 CPlayerState::CPlayerState(CInputStream& stream)
 : x0_24_alive(true)
@@ -115,9 +120,6 @@ CPlayerState::CPlayerState(CInputStream& stream)
 , x180_scanCompletionRateFirst(0)
 , x184_scanCompletionRateSecond(0)
 , x188_staticIntf(5) {
-#ifdef TARGET_PC
-  sPortExtraScanTimes.clear();
-#endif
   x4_enabledItems = uint(stream.ReadBits(32));
 
   const uint integralHP = uint(stream.ReadBits(32));
@@ -141,7 +143,6 @@ CPlayerState::CPlayerState(CInputStream& stream)
     x24_powerups.push_back(pw);
   }
 
-  // Scan
   const rstl::vector< CMemoryCard::ScanState >& scanStates = gpMemoryCard->GetScanStates();
   x170_scanTimes.reserve(scanStates.size());
   for (rstl::vector< CMemoryCard::ScanState >::const_iterator it = scanStates.begin();
@@ -160,14 +161,17 @@ void CPlayerState::PutTo(COutputStream& stream) {
   const float realHP = xc_health.GetHP();
   stream.WriteBits(*(int*)(&realHP), 32);
   stream.WriteBits(x8_currentBeam, GetBitCount(5));
+#ifdef TARGET_PC
+  stream.WriteBits(PortMetroidForm() ? sPortMetroidRealSuit : x20_currentSuit, GetBitCount(4));
+#else
   stream.WriteBits(x20_currentSuit, GetBitCount(4));
+#endif
 
   CPowerUp* powup = x24_powerups.data();
   for (int i = 0; i < x24_powerups.capacity(); ++i) {
     if (0 < kPowerUpMax[i]) {
       int bitCount = GetBitCount(kPowerUpMax[i]);
 #ifdef TARGET_PC
-      // More than the field holds is kept in the Archipelago trailer.
       stream.WriteBits(rstl::min_val(powup[i].x0_amount, kPowerUpMax[i]), bitCount);
       stream.WriteBits(rstl::min_val(powup[i].x4_capacity, kPowerUpMax[i]), bitCount);
 #else
@@ -202,7 +206,15 @@ void CPlayerState::InitializePowerUp(CPlayerState::EItemType type, int capacity)
     return;
 
   CPowerUp& pup = x24_powerups[uint(type)];
+#ifdef TARGET_PC
+  int limit = sPortPowerUpLimit[uint(type)];
+  if (type == kIT_Missiles && 50 * sPortMissileExpansion > limit) {
+    limit = 50 * sPortMissileExpansion;
+  }
+  pup.x4_capacity = CMath::Clamp(0, capacity + pup.x4_capacity, limit);
+#else
   pup.x4_capacity = CMath::Clamp(0, capacity + pup.x4_capacity, sPortPowerUpLimit[uint(type)]);
+#endif
   pup.x0_amount = rstl::min_val(pup.x0_amount, pup.x4_capacity);
   if (type >= kIT_PowerSuit && type <= kIT_PhazonSuit) {
     if (HasPowerUp(kIT_PhazonSuit))
@@ -213,8 +225,46 @@ void CPlayerState::InitializePowerUp(CPlayerState::EItemType type, int capacity)
       x20_currentSuit = kPS_Varia;
     else
       x20_currentSuit = kPS_Power;
+#ifdef TARGET_PC
+    if (PortMetroidForm()) {
+      sPortMetroidRealSuit = x20_currentSuit;
+      x20_currentSuit = kPS_Phazon;
+    }
+#endif
   }
 }
+
+#ifdef TARGET_PC
+float CPlayerState::PortMetroidMeter() { return sPortMetroidMeter; }
+void CPlayerState::PortSetMetroidMeter(float meter) {
+  sPortMetroidMeter = meter < 0.f ? 0.f : (meter > 1.f ? 1.f : meter);
+}
+bool CPlayerState::PortMetroidForm() const { return sPortMetroidSuit && sPortMetroidOwner == this; }
+void CPlayerState::PortWearMetroidSuit(bool on) {
+  if (on == PortMetroidForm()) {
+    return;
+  }
+  if (on) {
+    sPortMetroidRealSuit = x20_currentSuit;
+    sPortMetroidOwner = this;
+    sPortMetroidSuit = true;
+    x20_currentSuit = kPS_Phazon;
+  } else {
+    x20_currentSuit = sPortMetroidRealSuit;
+    sPortMetroidSuit = false;
+    sPortMetroidOwner = nullptr;
+  }
+}
+CPlayerState::EPlayerSuit CPlayerState::PortMetroidRealSuit() const {
+  return PortMetroidForm() ? sPortMetroidRealSuit : x20_currentSuit;
+}
+void CPlayerState::PortRequestMetroidToggle() { sPortMetroidToggle = true; }
+bool CPlayerState::PortTakeMetroidToggle() {
+  const bool was = sPortMetroidToggle;
+  sPortMetroidToggle = false;
+  return was;
+}
+#endif
 
 const float CPlayerState::CalculateHealth() {
   return (kEnergyTankCapacity * x24_powerups[kIT_EnergyTanks].x0_amount) + kBaseHealthCapacity;
@@ -276,7 +326,6 @@ void CPlayerState::DecrPickUp(CPlayerState::EItemType type, int amount) {
   }
 
 #ifdef TARGET_PC
-  // Firing is the only caller for missiles and power bombs: the cheat keeps the count.
   if (PortInfiniteAmmo(type)) {
     return;
   }
@@ -334,8 +383,6 @@ const bool CPlayerState::HasPowerUp(const CPlayerState::EItemType type) const {
     return false;
   }
 #ifdef TARGET_PC
-  // An AP seed with progressive beams charges only the beams that have their
-  // Charge Beam upgrade.
   if (type == kIT_ChargeBeam && x24_powerups[uint(type)].x4_capacity > 0)
     return PortAp::ChargeBeamRule(GetCurrentBeam());
 #endif
@@ -416,6 +463,12 @@ void CPlayerState::PortSetEnergyTankCapacity(float capacity) {
 }
 
 #ifdef TARGET_PC
+void CPlayerState::PortSetMissileExpansion(int perPickup) {
+  sPortMissileExpansion = perPickup > 0 ? perPickup : 5;
+}
+
+int CPlayerState::PortMissileExpansion() { return sPortMissileExpansion; }
+
 void CPlayerState::PortSetAmmoLimits(int missiles, int powerBombs) {
   sPortPowerUpLimit[kIT_Missiles] = missiles;
   sPortPowerUpLimit[kIT_PowerBombs] = powerBombs;
@@ -514,7 +567,11 @@ int CPlayerState::GetTotalPickupCount() const { return 99; }
 int CPlayerState::CalculateItemCollectionRate() const {
   int pbCount = GetItemCapacity(kIT_PowerBombs);
   return GetItemCapacity(kIT_IceBeam) + GetItemCapacity(kIT_WaveBeam) +
+#ifdef TARGET_PC
+         GetItemCapacity(kIT_PlasmaBeam) + GetItemCapacity(kIT_Missiles) / PortMissileExpansion() +
+#else
          GetItemCapacity(kIT_PlasmaBeam) + GetItemCapacity(kIT_Missiles) / 5 +
+#endif
          GetItemCapacity(kIT_MorphBallBombs) + (pbCount >= 4 ? pbCount - 3 : pbCount) +
          GetItemCapacity(kIT_Flamethrower) + GetItemCapacity(kIT_ThermalVisor) +
          GetItemCapacity(kIT_ChargeBeam) + GetItemCapacity(kIT_SuperMissile) +

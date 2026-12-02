@@ -45,11 +45,16 @@ QString Bullets(const QStringList& items) {
 
 void BuildAboutTab(TabContext& ctx, QTabWidget* tabs) {
   QVBoxLayout* layout = ctx.MakeScrollTab(tabs, QObject::tr("About"));
-  layout->addWidget(ctx.Section(QObject::tr("PrimedGun")));
+  layout->addWidget(ctx.Section(QObject::tr("Primoid VR")));
   layout->addWidget(Paragraph(QObject::tr(
-      "Metroid Prime as a native VR game, built on the Metroid Prime decompilation's PC port.")));
+      "Metroid Prime as a native VR game, built on the Metroid Prime decompilation's PC port. Primoid VR is "
+      "a fork of PrimedGun with new VR moves, a first-person body and a helmet HUD.")));
   layout->addWidget(Paragraph(
-      QObject::tr("Version: %1").arg(QStringLiteral(PRIMEDGUN_LAUNCHER_VERSION)), true));
+      QObject::tr("Primoid VR version: %1").arg(QLatin1String(kPrimoidVrVersion)), true));
+  layout->addWidget(Paragraph(
+      QObject::tr("PrimedGun version: %1 (the release this fork is built on)")
+          .arg(QStringLiteral(PRIMEDGUN_LAUNCHER_VERSION)),
+      true));
   // MP_BUILD_REVISION is a char array defined in the generated port_build_info.cpp
   // (upstream 074e531a), not a literal, so QStringLiteral cannot take it.
   layout->addWidget(Paragraph(
@@ -114,7 +119,7 @@ void BuildAboutTab(TabContext& ctx, QTabWidget* tabs) {
                                     .replace(QLatin1Char('\n'), QStringLiteral("<br>"))));
     layout->addSpacing(6);
   };
-  addCredit(QObject::tr("Created by"), QObject::tr("Nobbie and iChris4"));
+  addCredit(QObject::tr("Created by"), QObject::tr("Nobbie, iChris4 and Nishirasu"));
   addCredit(QObject::tr("Quest Port & Early VR Development"),
             QObject::tr("iChris4\n"
                         "Creator of Dolphin ReduX for PC and Quest. Ported PrimedGun to Quest, "

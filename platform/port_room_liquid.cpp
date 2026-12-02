@@ -1,5 +1,3 @@
-// Liquid surfaces at run time: which areas have a file, their meshes and models, and the
-// draw. See port_room_liquid.h.
 #include "port_env.h"
 #include "port_room_liquid.h"
 #include "port_strings.h"
@@ -42,47 +40,39 @@
 namespace PortRoomLiquid {
 namespace {
 
-constexpr uint32_t kMagic = 0x4C52504D; // 'MPRL'
+constexpr uint32_t kMagic = 0x4C52504D;
 constexpr uint32_t kVersion = 5;
 constexpr size_t kHeaderBytes = 12;
 constexpr size_t kSurfaceBytes = 12 + 12 * 4;
-// The Water block before its vertices: 2 counts, the bounds, the feature bytes, then
-// 49 floats and 5 ids.
 constexpr size_t kWaterBytes = 8 + 24 + 12 + 49 * 4 + 5 * 4;
 constexpr size_t kVertexBytes = 32;
 constexpr size_t kFilterBytes = 7 * 4;
-// How far a surface may be from the water object it is drawn for.
 constexpr float kReach = 2.f;
 constexpr float kPi = 3.14159265358979f;
-// CStateManagerGameData's water clock wraps at this many seconds.
 constexpr float kClockWrap = 5000.f;
 
 struct Placed {
   uint32_t type = 0;
   uint32_t id = 0;
-  uint32_t owner = 0; // Surface::owner
-  CTransform4f xf = CTransform4f::Identity(); // model -> world
-  bool taken = false;                         // a water object draws it
-  // Lava: a CMDL.
+  uint32_t owner = 0;
+  CTransform4f xf = CTransform4f::Identity();
+  bool taken = false;
   std::unique_ptr< CModelData > data;
   std::unique_ptr< CActorLights > lights;
-  // Water and poison: Remastered's mesh and material.
   Water water;
   std::vector< aurora::gfx::water::Vertex > verts;
-  // Null for none (an empty CToken cannot be assigned to).
   std::unique_ptr< TCachedToken< CTexture > > normalMap, flowMap, rainNoise;
 };
 
 struct Area {
   bool read = false;
-  bool placed = false; // the surfaces have their world transforms
+  bool placed = false;
   std::vector< Placed > items;
-  std::unordered_map< uint32_t, int > owners; // water object -> its surface, -1 for none
-  std::vector< Filter > filters;                     // positions in world space once placed
-  std::unordered_map< uint32_t, int > filterOwners; // water object -> its filter, -1 for none
+  std::unordered_map< uint32_t, int > owners;
+  std::vector< Filter > filters;
+  std::unordered_map< uint32_t, int > filterOwners;
 };
 
-// Never destroyed, as port_room_geo.cpp's: the tokens must not outlive the pool.
 std::unordered_map< uint32_t, Area >& Areas() {
   static auto* const areas = new std::unordered_map< uint32_t, Area >();
   return *areas;
@@ -91,17 +81,14 @@ std::unordered_map< uint32_t, Area >& Areas() {
 int sEnabled = -1;
 int sDrawn = 0;
 int sDrawnLast = 0;
-float sClock = 0.f; // Advance
+float sClock = 0.f;
 
 using port::HexDigit;
 
-// The whole file, in one read when its size is known. The stream is left as a read
-// through istreambuf_iterator leaves it: failed only when the file did not open.
 using port::ReadAll;
 
 using port::ReadLE32;
 
-// Reads `count` floats at `p`, moving it on; false when one is not finite.
 bool ReadFloats(const uint8_t*& p, float* out, size_t count) {
   for (size_t i = 0; i < count; ++i, p += 4) {
     const uint32_t bits = ReadLE32(p);
@@ -172,13 +159,10 @@ void Load(uint32_t mrea, Area& area) {
                  area.items.size(), missing, area.filters.size());
 }
 
-// Where the surface lies in the world as Remastered placed it: a lava model's origin, a water
-// mesh's top (its bounds' top, y up).
 float SurfaceTop(const Placed& item) {
   return item.type == 2 ? item.xf.Get23() : (item.xf * CVector3f(0.f, item.water.boundsMax[1], 0.f)).GetZ();
 }
 
-// The area's file, read and placed in the world; null when it is off.
 Area* Prepare(const CGameArea& gameArea) {
   if (!Enabled()) {
     return nullptr;
@@ -203,8 +187,6 @@ Area* Prepare(const CGameArea& gameArea) {
   return &area;
 }
 
-// The texture once it is in memory, loaded to `map`; null for none. `pending` is set while
-// it is still streaming in.
 const GXTexObj* Texture(const std::unique_ptr< TCachedToken< CTexture > >& token, GXTexMapID map, bool& pending) {
   if (token == nullptr) {
     return nullptr;
@@ -218,16 +200,14 @@ const GXTexObj* Texture(const std::unique_ptr< TCachedToken< CTexture > >& token
   return tex->PortTexObj();
 }
 
-// A WaterRenderVolume (CWaterSceneNode): its uniforms as water::SetupSurfaceParamsData and
-// SetupWaveSim fill them, its cull and pixel shader as PreRender picks them, and the room's
-// light as CCubeModel gives it to a PBR model (build/mpr/water/B-cpu.md, G-rainflags.md).
 bool DrawWater(Placed& item, const CStateManager& mgr, uint32_t mrea, const CTransform4f& xf) {
   const Water& w = item.water;
   const uint8_t* const b = w.features;
-  // CWaterSceneNode's flags from the loader's feature bytes; the node is made only with a
-  // top (b1) or a bottom (b2).
   if (b[1] == 0 && b[2] == 0) {
     return true;
+  }
+  if (!CCubeMaterial::sPortSceneHdr) {
+    return false;
   }
   bool pending = false;
   aurora::gfx::water::DrawDesc d;
@@ -235,25 +215,19 @@ bool DrawWater(Placed& item, const CStateManager& mgr, uint32_t mrea, const CTra
   d.sourceFlow = Texture(item.flowMap, GX_TEXMAP1, pending);
   d.rainNoise = Texture(item.rainNoise, GX_TEXMAP2, pending);
   if (pending) {
-    // Skip the frame rather than flash retail's plane in while the maps stream.
     return true;
   }
 
-  // The cull (0x399ff4): both sides drawn with a top and a bottom, else the back faces go
-  // for a top and the front faces for a bottom alone.
   d.cull = b[1] != 0 && b[2] != 0 ? aurora::gfx::water::Cull::None
            : b[1] != 0            ? aurora::gfx::water::Cull::Back
                                   : aurora::gfx::water::Cull::Front;
 
-  // PreRender: the camera's signed distance to the plane through the top of the mesh's bounds
-  // (the mesh is y up), along the plane's normal through the transform.
   const CTransform4f& view = CGraphics::GetViewMatrix();
   const CVector3f eye = view.GetTranslation();
   const CVector3f planePoint = xf * CVector3f(0.f, w.boundsMax[1], 0.f);
   const CVector3f normal = xf.GetInverse().TransposeRotate(CVector3f(0.f, 1.f, 0.f)).AsNormalized();
   d.bottom = CVector3f::Dot(normal, eye) - CVector3f::Dot(normal, planePoint) < 0.f;
 
-  // uc_surface.
   const float* const mat = w.material;
   const float* const flow = w.flow;
   float(&S)[8][4] = d.surface;
@@ -266,24 +240,16 @@ bool DrawWater(Placed& item, const CStateManager& mgr, uint32_t mrea, const CTra
   S[1][2] = w.normalSpeed;
   S[1][3] = 1.f - mat[1];
   std::memcpy(S[2], w.tint, sizeof(S[2]));
-  // CScriptWaterMP1::Render (0xd19404) sets the opacity multiplier in the X-Ray visor and resets
-  // it to 1 otherwise; PushTransferData (0x3998b8) multiplies the tint's alpha by it.
   if (mgr.GetPlayerState()->GetActiveVisor(mgr) == CPlayerState::kPV_XRay) {
     S[2][3] *= w.xrayOpacity;
   }
   S[3][0] = mat[0];
   S[3][1] = mat[3];
-  S[3][2] = 1.f; // the dynamics simulation's, off
+  S[3][2] = 1.f;
   S[3][3] = 1.f;
   S[4][0] = flow[0];
   S[4][1] = -flow[1];
   S[4][2] = 1.f / std::max(flow[3], 0.001f);
-  // The flow simulation's displacement scale. b8 turns Remastered's CFluidSurfaceDynamicsSim on
-  // (node+0x608), and the vertex shader lifts the mesh by (height + source flow w - 1) * this. The
-  // sim rests at height 1 - w (1 in the water, where w is 0; 0 on land), so a still surface is
-  // flat. The port runs no sim and binds black for its height, which would sink every surface
-  // whose flow map marks the water with w = 0 (Phendrana Shorelines' by 2.2, under its shelf).
-  // So it is 0, as SetupSurfaceParamsData (0x39c09c) leaves it with the sim off.
   S[4][3] = 0.f;
   S[6][0] = S[6][1] = S[6][2] = 1.f;
   S[6][3] = mat[4];
@@ -292,8 +258,6 @@ bool DrawWater(Placed& item, const CStateManager& mgr, uint32_t mrea, const CTra
   S[7][2] = w.fogColor[2];
   S[7][3] = 1.f / std::max(w.fogDistance, 0.001f);
 
-  // uc_waveParams: both waves' directions, then per wave its two amplitudes, phase and wave
-  // number. No waves when every amplitude is about 0.
   const float(&wave)[2][5] = w.waves;
   if (std::fabs(wave[0][1]) + std::fabs(wave[1][1]) >= 1e-5f ||
       std::fabs(wave[0][2]) + std::fabs(wave[1][2]) >= 1e-5f) {
@@ -311,7 +275,6 @@ bool DrawWater(Placed& item, const CStateManager& mgr, uint32_t mrea, const CTra
     }
   }
 
-  // The rain ripples, with a noise texture and the rain flag (b5).
   if (d.rainNoise != nullptr && b[5] != 0 && w.rainNoiseWidth != 0 && w.rainNoiseHeight != 0) {
     d.rain = true;
     d.rainParams[0][0] = 1.f / float(w.rainNoiseWidth);
@@ -322,8 +285,6 @@ bool DrawWater(Placed& item, const CStateManager& mgr, uint32_t mrea, const CTra
     std::memcpy(d.rainParams[2], w.rain + 6, 4 * sizeof(float));
   }
 
-  // The room's light, as CCubeModel sets it for a PBR model: the probe's cube and the baked
-  // volume, both in world space with the shader's directions in view space.
   const f32 viewToWorld[3][3] = {
       {view.Get00(), view.Get02(), -view.Get01()},
       {view.Get10(), view.Get12(), -view.Get11()},
@@ -340,7 +301,6 @@ bool DrawWater(Placed& item, const CStateManager& mgr, uint32_t mrea, const CTra
   PortRoomEnv::ClearVolumeHint();
   if (found && env.cube != 0) {
     d.cube = env.cube;
-    // The TOP shader takes the cube without the probe's intensity.
     d.cubeScale = env.params[0] / (d.bottom ? 1.f : std::max(env.cubeIntensity, 1e-4f));
     d.cubeMips = env.params[1];
     for (int row = 0; row < 3; ++row) {
@@ -371,12 +331,11 @@ bool DrawWater(Placed& item, const CStateManager& mgr, uint32_t mrea, const CTra
   }
   d.volumeScale[3] = 1.f;
   if (PortRoomEnv::Tone(d.tone)) {
-    d.tone[0][3] = 1.f; // drawn in the sorted pass
+    d.tone[0][3] = 1.f;
   }
   const CGraphics::CProjectionState& proj = CGraphics::GetProjectionState();
   d.zNear = proj.GetNear();
   d.zFar = proj.GetFar();
-  // SetupViewForDraw's depth range.
   d.zMin = 0.125f;
   d.zMax = 1.f;
 
@@ -395,7 +354,6 @@ bool DrawLava(Placed& item, const CStateManager& mgr, const CGameArea& gameArea,
   const CAABox bounds = item.data->GetBounds().GetTransformedAABox(xf);
   const bool baked = PortRoomEnv::HasVolume(mrea);
   if (item.lights == nullptr) {
-    // As room geometry: the baked ambient already holds the area's lights.
     item.lights.reset(new CActorLights(8, CVector3f(0.f, 0.f, 0.f), 4, baked ? 0 : 4));
     if (baked) {
       item.lights->SetAmbientColor(CColor::White());
@@ -409,9 +367,6 @@ bool DrawLava(Placed& item, const CStateManager& mgr, const CGameArea& gameArea,
     item.lights->BuildAreaLightList(mgr, gameArea, bounds);
   }
   item.lights->BuildDynamicLightList(mgr, bounds);
-  // The object is drawn in the sorted pass, so both halves go here. The thermal visor's
-  // passes take the fluid plane's whole shader too (the hot one adds it), so the surface
-  // keeps its own; the X-Ray visor draws it as it is.
   const EThermalDrawFlag thermal = mgr.GetThermalDrawFlag();
   const CCubeMaterial::EPortPBRThermal outerThermal = CCubeMaterial::sPortPBRThermal;
   CCubeMaterial::sPortPBRThermal = thermal == kTD_Hot    ? CCubeMaterial::kPT_Additive
@@ -423,7 +378,6 @@ bool DrawLava(Placed& item, const CStateManager& mgr, const CGameArea& gameArea,
   model.DrawUnsortedParts(CModelFlags::Normal());
   model.DrawSortedParts(CModelFlags::Normal());
   if (CCubeMaterial::sPortPBRThermal == CCubeMaterial::kPT_Additive) {
-    // The blend was set past the material cache.
     CCubeMaterial::ResetCachedMaterials();
   }
   CCubeMaterial::sPortPBRThermal = outerThermal;
@@ -435,7 +389,7 @@ bool DrawLava(Placed& item, const CStateManager& mgr, const CGameArea& gameArea,
   return true;
 }
 
-} // namespace
+}
 
 bool ParseFileName(const std::string& fileName, uint32_t& id) {
   return port::ParseHexFileName(fileName, ".roomliquid", id);
@@ -579,8 +533,6 @@ bool Draw(const CStateManager& mgr, const CGameArea& gameArea, uint32_t uid, uin
   const uint32_t mrea = gameArea.GetAreaAssetId();
   auto owner = area.owners.find(uid);
   if (owner == area.owners.end()) {
-    // The surface the importer matched to this object; else the nearest unmatched surface of
-    // what the object holds (thick lava is lava here).
     const uint32_t type = fluidType == 1 ? 1 : fluidType == 2 || fluidType == 5 ? 2 : fluidType == 0 ? 0 : ~0u;
     const uint32_t eid = editorId & 0x3FFFFFFu;
     int best = -1;
@@ -623,8 +575,6 @@ bool Draw(const CStateManager& mgr, const CGameArea& gameArea, uint32_t uid, uin
     return false;
   }
   Placed& item = area.items[size_t(owner->second)];
-  // The surface lies where the game has its own, which a script may raise or drain: a lava
-  // model's origin, a water mesh's top (its bounds' top, y up).
   CTransform4f xf(item.xf);
   xf.AddTranslationZ(surfaceZ - SurfaceTop(item));
   if (item.type == 2 ? !DrawLava(item, mgr, gameArea, mrea, xf) : !DrawWater(item, mgr, mrea, xf)) {
@@ -667,7 +617,6 @@ void Reset() { Areas().clear(); }
 
 void SetEnabled(bool enabled) {
   sEnabled = enabled ? 1 : 0;
-  // The objects are matched again, and the models let go when it is off.
   Areas().clear();
 }
 
@@ -689,4 +638,4 @@ void Stats(int& areas, int& surfaces, int& drawn) {
   drawn = sDrawnLast;
 }
 
-} // namespace PortRoomLiquid
+}

@@ -3,34 +3,23 @@
 #include "../logging.hpp"
 #include "../webgpu/gpu.hpp"
 #include "../webgpu/gpu_prof.hpp"
+#include "hdr_tone.hpp"
 #include "recording.hpp"
+#include "render_worker.hpp"
+#include "stereo_eyes.hpp"
+#include "stereo_shadow.hpp"
 
 #include <aurora/gfx.hpp>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <mutex>
 #include <string>
 #include <vector>
 #include "texture_sites.hpp"
 
-// Remastered's thermal visor post (NRenderThermalVisor), run on the finished EFB:
-//  - cold (shader 7e5c16a5, after the cold actors): the frame sampled at the pixel plus a
-//    heat-haze offset from a 64x64 R8 noise texture (nearest, repeat; uv scaled by viewport width
-//    / 64 and shifted by two CRandom16 draws per call, offset = (r, 0) 0.02 - 0.01, y flipped),
-//    each channel x of the exposed colour mapped to x/(x+1) 0.5;
-//  - hot (d9ee4f80, after the hot actors) into a half-resolution target (fb >> 1, in sixths while
-//    the visor ramps up for 0.5 s): the luminance L of the exposed frame goes through a 256-texel
-//    heat gradient, lut(heat + L) rescaled to luminance 2L + 0.5 clamp((heat - 0.8) / 0.2) and
-//    mixed by smoothstep(clamp((L - 0.45) 10)) with lut(0.3 heat + L); then, past 0.1 s of
-//    thermal time, the previous frame's target blended in at 0.6;
-//  - upscale (a1dc45c4) back to the frame: the target, darkened by vertical stripes of period
-//    width / 200 pixels (down to 0.896).
-// Remastered keeps this in HDR and divides the exposure out of the luminance (a shader constant
-// E on both sides), so on the port's HDR scene (the exposed linear light, kb
-// topic/visor-hdr-pipeline.md) E cancels: scene() takes the light as it is, and enc() hands it
-// back as it is, for the post's tonemap to encode. Outside the HDR scene there is no thermal post.
 namespace aurora::gfx::thermal {
 namespace {
 Module Log("aurora::gfx::thermal");
@@ -40,7 +29,30 @@ constexpr wgpu::TextureFormat TargetFormat = wgpu::TextureFormat::RGBA16Float;
 constexpr uint32_t NoiseSize = 64;
 constexpr size_t LutBytes = 256 * 4 * 4;
 
-constexpr const char* Source = R"(
+constexpr uint32_t MonoView = 0;
+constexpr uint32_t ViewCount = 1 + AURORA_STEREO_EYE_COUNT;
+static_assert(ViewCount == 3, "the per-view labels below name two eyes");
+constexpr std::array<const char*, ViewCount> ViewNames{"mono", "eye 0", "eye 1"};
+
+struct PassLabels {
+  const char* cold;
+  const char* copy;
+  const char* hot;
+  const char* blurH;
+  const char* blurV;
+  const char* ghost;
+  const char* upscale;
+};
+constexpr std::array<PassLabels, ViewCount> Labels{{
+    {"Thermal cold", "Thermal opaque copy", "Thermal hot", "Thermal blur H", "Thermal blur V", "Thermal ghost",
+     "Thermal upscale"},
+    {"Thermal cold e0", "Thermal opaque copy e0", "Thermal hot e0", "Thermal blur H e0", "Thermal blur V e0",
+     "Thermal ghost e0", "Thermal upscale e0"},
+    {"Thermal cold e1", "Thermal opaque copy e1", "Thermal hot e1", "Thermal blur H e1", "Thermal blur V e1",
+     "Thermal ghost e1", "Thermal upscale e1"},
+}};
+
+constexpr const char* SourceHead = R"(
 struct Uniforms {
   tone: array<vec4f, 3>,
   v: vec4f,
@@ -67,14 +79,25 @@ fn vs_main(@builtin(vertex_index) i: u32) -> VertexOutput {
   out.pos = vec4f(corners[i], 0.0, 1.0);
   return out;
 }
+)";
 
+constexpr const char* HdrIo = R"(
 // The HDR scene holds the exposed linear light itself; the result goes back as it is, for the
 // post's tonemap to encode once.
 fn scene(uv: vec2f) -> vec3f {
   return textureSampleLevel(src, clampSamp, uv, 0.0).rgb;
 }
 fn enc(c: vec3f) -> vec3f { return c; }
+)";
 
+constexpr const char* LdrIo = R"(
+fn scene(uv: vec2f) -> vec3f {
+  return hdr_exposed(textureSampleLevel(src, clampSamp, uv, 0.0).rgb, u.tone[0], u.tone[1], u.tone[2]);
+}
+fn enc(c: vec3f) -> vec3f { return hdr_post_tone(c, u.tone[0], u.tone[1], u.tone[2]); }
+)";
+
+constexpr const char* SourceBody = R"(
 @fragment
 fn fs_cold(@builtin(position) pos: vec4f) -> @location(0) vec4f {
   let size = u.fb.xy;
@@ -168,8 +191,7 @@ struct Uniforms {
 };
 static_assert(sizeof(Uniforms) == 28 * 4);
 
-struct State {
-  EncoderTaskId task = InvalidEncoderTask;
+struct Pipelines {
   wgpu::RenderPipeline cold;
   wgpu::RenderPipeline copy;
   wgpu::RenderPipeline hot;
@@ -177,9 +199,44 @@ struct State {
   wgpu::RenderPipeline blurH;
   wgpu::RenderPipeline blurV;
   wgpu::RenderPipeline upscale;
+  wgpu::TextureFormat format = wgpu::TextureFormat::Undefined;
+  uint32_t samples = 0;
+};
+
+struct CachedGroup {
+  WGPUTextureView src = nullptr;
+  WGPUTextureView previous = nullptr;
+  wgpu::BindGroup group;
+};
+
+struct View {
+  std::array<wgpu::Texture, 3> targets;
+  std::array<wgpu::TextureView, 3> targetViews;
+  wgpu::Texture opaqueCopy;
+  wgpu::TextureView opaqueCopyView;
+  uint32_t targetWidth = 0;
+  uint32_t targetHeight = 0;
+  uint32_t current = 0;
+  uint32_t prevWidth = 0;
+  uint32_t prevHeight = 0;
+  wgpu::Texture frame;
+  wgpu::TextureView frameView;
+  wgpu::TextureFormat frameFormat = wgpu::TextureFormat::Undefined;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  bool logged = false;
+  bool loggedLdr = false;
+  uint32_t loggedWidth = 0;
+  uint32_t loggedHeight = 0;
+  uint32_t loggedSamples = 0;
+  std::array<std::array<CachedGroup, 7>, 8> groups;
+};
+
+struct State {
+  EncoderTaskId task = InvalidEncoderTask;
+  std::array<Pipelines, 2> pipelines;
   wgpu::BindGroupLayout layout;
-  wgpu::TextureFormat pipelineFormat = wgpu::TextureFormat::Undefined;
-  uint32_t pipelineSamples = 0;
+  wgpu::PipelineLayout pipelineLayout;
   wgpu::Buffer uniforms;
   wgpu::Sampler clampSampler;
   wgpu::Sampler repeatSampler;
@@ -187,33 +244,23 @@ struct State {
   wgpu::TextureView lutView;
   wgpu::Texture noise;
   wgpu::TextureView noiseView;
-  std::array<wgpu::Texture, 3> targets;  // the two ping-pong targets and the blur scratch
-  std::array<wgpu::TextureView, 3> targetViews;
-  wgpu::Texture opaqueCopy;  // the hot pass's input, the targets' size
-  wgpu::TextureView opaqueCopyView;
-  uint32_t targetWidth = 0;
-  uint32_t targetHeight = 0;
-  uint32_t current = 0;    // the target the next hot pass draws
-  uint32_t prevWidth = 0;  // the region the other target holds
-  uint32_t prevHeight = 0;
-  wgpu::Texture frame;
-  wgpu::TextureView frameView;
-  wgpu::TextureFormat frameFormat = wgpu::TextureFormat::Undefined;
-  uint32_t width = 0;
-  uint32_t height = 0;
+  std::array<View, ViewCount> views;
 };
 State g_state;
 
 std::mutex g_lutMutex;
 std::vector<uint8_t> g_lutData;
-std::vector<uint8_t> g_noiseData;  // the 64x64 R8 noise
+std::vector<uint8_t> g_noiseData;
 bool g_lutUploaded = false;
 
-// The targets a slot reads and writes, taken at the FIFO: the recorder's HDR mode is reset every
-// frame, so the encode cannot ask it.
+struct ViewCapture {
+  webgpu::TextureWithSampler color;
+  webgpu::TextureWithSampler resolved;
+};
 struct Capture {
-  webgpu::TextureWithSampler color;    // the pass's scene attachment (MSAA when samples > 1)
-  webgpu::TextureWithSampler resolved; // its resolve target
+  std::array<ViewCapture, ViewCount> views;
+  bool ldr = false;
+  bool monoDeferred = false;
 };
 
 std::array<Params, 8> g_recorded;
@@ -222,49 +269,96 @@ constexpr uint64_t SlotStride = 256;
 static_assert(sizeof(Uniforms) <= SlotStride);
 uint32_t g_nextSlot = 0;
 
-void ensure_pipelines(wgpu::TextureFormat format, uint32_t samples) {
-  if (g_state.cold && g_state.pipelineFormat == format && g_state.pipelineSamples == samples) {
+enum class Refusal : uint8_t {
+  NoTask,
+  NotEfbPass,
+  NoTarget,
+  Multiview,
+  EyeTarget,
+  NotRecorded,
+  BadTarget,
+  Count,
+};
+constexpr std::array<const char*, size_t(Refusal::Count)> RefusalText{
+    "the task is not registered (no thermal gradient imported)",
+    "the pass is neither the HDR scene's nor the display EFB's (offscreen or a colour pass)",
+    "the HDR scene target has no size",
+    "this frame's eye passes are multiview, which the post has no path for",
+    "an eye target is not valid: that eye keeps its frame without the post",
+    "the encoder task could not be recorded (no active on-screen EFB pass)",
+    "a captured target changed format or sample layout before the encode: that view is skipped",
+};
+struct RefusalLog {
+  uint64_t count = 0;
+  uint64_t reported = 0;
+  std::chrono::steady_clock::time_point last{};
+  bool any = false;
+};
+std::mutex g_refusalMutex;
+std::array<RefusalLog, size_t(Refusal::Count)> g_refusals;
+
+void refuse(Refusal reason) {
+  const auto now = std::chrono::steady_clock::now();
+  std::lock_guard lock(g_refusalMutex);
+  auto& entry = g_refusals[size_t(reason)];
+  ++entry.count;
+  if (entry.any && now - entry.last < std::chrono::seconds(10)) {
     return;
   }
-  const std::string code = Source;
+  Log.warn("[vr] thermal post refused: {} ({} time(s) since the last report)", RefusalText[size_t(reason)],
+           entry.count - entry.reported);
+  entry.reported = entry.count;
+  entry.last = now;
+  entry.any = true;
+}
+
+const Pipelines& ensure_pipelines(bool ldr, wgpu::TextureFormat format, uint32_t samples) {
+  Pipelines& set = g_state.pipelines[ldr ? 1 : 0];
+  if (set.cold && set.format == format && set.samples == samples) {
+    return set;
+  }
+  if (!g_state.layout) {
+    const auto texture = [](uint32_t binding) {
+      return wgpu::BindGroupLayoutEntry{
+          .binding = binding,
+          .visibility = wgpu::ShaderStage::Fragment,
+          .texture = {.sampleType = wgpu::TextureSampleType::Float, .viewDimension = wgpu::TextureViewDimension::e2D},
+      };
+    };
+    const auto sampler = [](uint32_t binding) {
+      return wgpu::BindGroupLayoutEntry{
+          .binding = binding,
+          .visibility = wgpu::ShaderStage::Fragment,
+          .sampler = {.type = wgpu::SamplerBindingType::Filtering},
+      };
+    };
+    const std::array entries{
+        wgpu::BindGroupLayoutEntry{
+            .binding = 0,
+            .visibility = wgpu::ShaderStage::Fragment,
+            .buffer = {.type = wgpu::BufferBindingType::Uniform, .minBindingSize = sizeof(Uniforms)},
+        },
+        texture(1), texture(2), texture(3), texture(4), sampler(5), sampler(6),
+    };
+    const wgpu::BindGroupLayoutDescriptor layoutDescriptor{
+        .label = "Thermal Post Layout",
+        .entryCount = entries.size(),
+        .entries = entries.data(),
+    };
+    g_state.layout = g_device.CreateBindGroupLayout(&layoutDescriptor);
+    const wgpu::PipelineLayoutDescriptor pipelineLayoutDescriptor{
+        .label = "Thermal Post Pipeline Layout",
+        .bindGroupLayoutCount = 1,
+        .bindGroupLayouts = &g_state.layout,
+    };
+    g_state.pipelineLayout = g_device.CreatePipelineLayout(&pipelineLayoutDescriptor);
+  }
+  const std::string code = source_for(ldr);
   wgpu::ShaderSourceWGSL wgsl{};
   wgsl.code = code.c_str();
-  const wgpu::ShaderModuleDescriptor moduleDescriptor{.nextInChain = &wgsl, .label = "Thermal Post"};
+  const wgpu::ShaderModuleDescriptor moduleDescriptor{.nextInChain = &wgsl,
+                                                      .label = ldr ? "Thermal Post (LDR)" : "Thermal Post"};
   const auto module = g_device.CreateShaderModule(&moduleDescriptor);
-  const auto texture = [](uint32_t binding) {
-    return wgpu::BindGroupLayoutEntry{
-        .binding = binding,
-        .visibility = wgpu::ShaderStage::Fragment,
-        .texture = {.sampleType = wgpu::TextureSampleType::Float, .viewDimension = wgpu::TextureViewDimension::e2D},
-    };
-  };
-  const auto sampler = [](uint32_t binding) {
-    return wgpu::BindGroupLayoutEntry{
-        .binding = binding,
-        .visibility = wgpu::ShaderStage::Fragment,
-        .sampler = {.type = wgpu::SamplerBindingType::Filtering},
-    };
-  };
-  const std::array entries{
-      wgpu::BindGroupLayoutEntry{
-          .binding = 0,
-          .visibility = wgpu::ShaderStage::Fragment,
-          .buffer = {.type = wgpu::BufferBindingType::Uniform, .minBindingSize = sizeof(Uniforms)},
-      },
-      texture(1), texture(2), texture(3), texture(4), sampler(5), sampler(6),
-  };
-  const wgpu::BindGroupLayoutDescriptor layoutDescriptor{
-      .label = "Thermal Post Layout",
-      .entryCount = entries.size(),
-      .entries = entries.data(),
-  };
-  g_state.layout = g_device.CreateBindGroupLayout(&layoutDescriptor);
-  const wgpu::PipelineLayoutDescriptor pipelineLayoutDescriptor{
-      .label = "Thermal Post Pipeline Layout",
-      .bindGroupLayoutCount = 1,
-      .bindGroupLayouts = &g_state.layout,
-  };
-  const auto pipelineLayout = g_device.CreatePipelineLayout(&pipelineLayoutDescriptor);
   const wgpu::ColorTargetState frameTarget{.format = format, .writeMask = wgpu::ColorWriteMask::All};
   const wgpu::ColorTargetState levelTarget{.format = TargetFormat, .writeMask = wgpu::ColorWriteMask::All};
   const wgpu::BlendState alphaBlend{
@@ -281,7 +375,7 @@ void ensure_pipelines(wgpu::TextureFormat format, uint32_t samples) {
     const wgpu::FragmentState fragment{.module = module, .entryPoint = entry, .targetCount = 1, .targets = target};
     const wgpu::RenderPipelineDescriptor descriptor{
         .label = label,
-        .layout = pipelineLayout,
+        .layout = g_state.pipelineLayout,
         .vertex = {.module = module, .entryPoint = "vs_main"},
         .primitive = {.topology = wgpu::PrimitiveTopology::TriangleList},
         .multisample = {.count = count, .mask = UINT32_MAX},
@@ -289,20 +383,20 @@ void ensure_pipelines(wgpu::TextureFormat format, uint32_t samples) {
     };
     return g_device.CreateRenderPipeline(&descriptor);
   };
-  g_state.cold = make("Thermal Cold", "fs_cold", &frameTarget, samples);
-  g_state.copy = make("Thermal Opaque Copy", "fs_copy", &levelTarget, 1);
-  g_state.hot = make("Thermal Hot", "fs_hot", &levelTarget, 1);
-  g_state.ghost = make("Thermal Ghost", "fs_ghost", &ghostTarget, 1);
-  g_state.blurH = make("Thermal Blur H", "fs_blur_h", &levelTarget, 1);
-  g_state.blurV = make("Thermal Blur V", "fs_blur_v", &levelTarget, 1);
-  g_state.upscale = make("Thermal Upscale", "fs_upscale", &frameTarget, samples);
-  g_state.pipelineFormat = format;
-  g_state.pipelineSamples = samples;
+  set.cold = make("Thermal Cold", "fs_cold", &frameTarget, samples);
+  set.copy = make("Thermal Opaque Copy", "fs_copy", &levelTarget, 1);
+  set.hot = make("Thermal Hot", "fs_hot", &levelTarget, 1);
+  set.ghost = make("Thermal Ghost", "fs_ghost", &ghostTarget, 1);
+  set.blurH = make("Thermal Blur H", "fs_blur_h", &levelTarget, 1);
+  set.blurV = make("Thermal Blur V", "fs_blur_v", &levelTarget, 1);
+  set.upscale = make("Thermal Upscale", "fs_upscale", &frameTarget, samples);
+  set.format = format;
+  set.samples = samples;
   if (!g_state.uniforms) {
     const wgpu::BufferDescriptor bufferDescriptor{
         .label = "Thermal Post Uniforms",
         .usage = wgpu::BufferUsage::Uniform | wgpu::BufferUsage::CopyDst,
-        .size = SlotStride * g_recorded.size(),
+        .size = SlotStride * g_recorded.size() * ViewCount,
     };
     g_state.uniforms = g_device.CreateBuffer(&bufferDescriptor);
     wgpu::SamplerDescriptor samplerDescriptor{
@@ -316,15 +410,13 @@ void ensure_pipelines(wgpu::TextureFormat format, uint32_t samples) {
     samplerDescriptor.label = "Thermal Post Repeat";
     samplerDescriptor.addressModeU = wgpu::AddressMode::Repeat;
     samplerDescriptor.addressModeV = wgpu::AddressMode::Repeat;
-    // The noise's sampler is Simple(filter 0, wrap 1): NVN nearest, repeat (0x10dc50, table 0x1d0d0dc).
     samplerDescriptor.magFilter = wgpu::FilterMode::Nearest;
     samplerDescriptor.minFilter = wgpu::FilterMode::Nearest;
     g_state.repeatSampler = g_device.CreateSampler(&samplerDescriptor);
   }
+  return set;
 }
 
-// The gradient (sRGB tagged, as Remastered's) and the noise texture (GetNoiseTexture(4), a 64x64
-// R8 table out of the executable); both arrive together in thermal.lut.
 void ensure_textures(const wgpu::Queue& queue) {
   std::lock_guard lock(g_lutMutex);
   if (!g_state.noise) {
@@ -364,14 +456,15 @@ void ensure_textures(const wgpu::Queue& queue) {
   }
 }
 
-void ensure_targets(uint32_t width, uint32_t height) {
-  if (g_state.targets[0] && g_state.targetWidth == width && g_state.targetHeight == height) {
+void ensure_targets(View& view, uint32_t width, uint32_t height) {
+  if (view.targets[0] && view.targetWidth == width && view.targetHeight == height) {
     return;
   }
-  g_state.targetWidth = width;
-  g_state.targetHeight = height;
-  g_state.prevWidth = g_state.prevHeight = 0;
-  for (size_t i = 0; i < g_state.targets.size(); ++i) {
+  view.targetWidth = width;
+  view.targetHeight = height;
+  view.prevWidth = view.prevHeight = 0;
+  view.groups = {};
+  for (size_t i = 0; i < view.targets.size(); ++i) {
     const wgpu::TextureDescriptor descriptor{
         .label = "Thermal Target",
         .usage = wgpu::TextureUsage::RenderAttachment | wgpu::TextureUsage::TextureBinding,
@@ -379,8 +472,8 @@ void ensure_targets(uint32_t width, uint32_t height) {
         .format = TargetFormat,
     };
     AURORA_NOTE_TEXTURE(&descriptor);
-    g_state.targets[i] = g_device.CreateTexture(&descriptor);
-    g_state.targetViews[i] = g_state.targets[i].CreateView();
+    view.targets[i] = g_device.CreateTexture(&descriptor);
+    view.targetViews[i] = view.targets[i].CreateView();
   }
   const wgpu::TextureDescriptor copyDescriptor{
       .label = "Thermal Opaque Copy",
@@ -389,34 +482,43 @@ void ensure_targets(uint32_t width, uint32_t height) {
       .format = TargetFormat,
   };
   AURORA_NOTE_TEXTURE(&copyDescriptor);
-  g_state.opaqueCopy = g_device.CreateTexture(&copyDescriptor);
-  g_state.opaqueCopyView = g_state.opaqueCopy.CreateView();
+  view.opaqueCopy = g_device.CreateTexture(&copyDescriptor);
+  view.opaqueCopyView = view.opaqueCopy.CreateView();
 }
 
-// The HDR targets a pass reads and writes, checked as one whole: the scene format throughout, and a
-// resolve target when multisampled. Anything else fails closed (no visor post) instead of shrinking
-// 16F texels as 8-bit ones or the reverse.
-bool hdr_capture_valid(const Capture& c, uint32_t& samples) {
-  if (!c.color.texture || !c.color.view || c.color.format != webgpu::SceneHdrFormat ||
-      c.color.texture.GetFormat() != webgpu::SceneHdrFormat) {
+bool ldr_format(wgpu::TextureFormat format) {
+  return format == wgpu::TextureFormat::RGBA8Unorm || format == wgpu::TextureFormat::BGRA8Unorm ||
+         format == wgpu::TextureFormat::RGB10A2Unorm;
+}
+
+bool capture_valid(const ViewCapture& c, bool ldr, uint32_t& samples) {
+  if (!c.color.texture || !c.color.view) {
+    return false;
+  }
+  const auto format = c.color.format;
+  if (ldr ? !ldr_format(format) : format != webgpu::SceneHdrFormat) {
+    return false;
+  }
+  if (c.color.texture.GetFormat() != format) {
     return false;
   }
   samples = c.color.texture.GetSampleCount();
   if (samples > 1) {
-    return c.resolved.texture && c.resolved.view && c.resolved.format == webgpu::SceneHdrFormat &&
-           c.resolved.texture.GetFormat() == webgpu::SceneHdrFormat && c.resolved.texture.GetSampleCount() == 1 &&
+    return c.resolved.texture && c.resolved.view && c.resolved.format == format &&
+           c.resolved.texture.GetFormat() == format && c.resolved.texture.GetSampleCount() == 1 &&
            c.resolved.size.width == c.color.size.width && c.resolved.size.height == c.color.size.height;
   }
   return true;
 }
 
-void ensure_frame(uint32_t width, uint32_t height, wgpu::TextureFormat format) {
-  if (g_state.frame && g_state.width == width && g_state.height == height && g_state.frameFormat == format) {
+void ensure_frame(View& view, uint32_t width, uint32_t height, wgpu::TextureFormat format) {
+  if (view.frame && view.width == width && view.height == height && view.frameFormat == format) {
     return;
   }
-  g_state.width = width;
-  g_state.height = height;
-  g_state.frameFormat = format;
+  view.width = width;
+  view.height = height;
+  view.frameFormat = format;
+  view.groups = {};
   const wgpu::TextureDescriptor descriptor{
       .label = "Thermal Post Frame Copy",
       .usage = wgpu::TextureUsage::TextureBinding | wgpu::TextureUsage::CopyDst,
@@ -424,44 +526,46 @@ void ensure_frame(uint32_t width, uint32_t height, wgpu::TextureFormat format) {
       .format = format,
   };
   AURORA_NOTE_TEXTURE(&descriptor);
-  g_state.frame = g_device.CreateTexture(&descriptor);
-  g_state.frameView = g_state.frame.CreateView();
+  view.frame = g_device.CreateTexture(&descriptor);
+  view.frameView = view.frame.CreateView();
 }
 
-void encode(const EncoderTaskContext& ctx, const wgpu::CommandEncoder& cmd, const void* payload, size_t payloadSize,
-            void*) {
-  uint32_t slot = 0;
-  if (payloadSize != sizeof(slot)) {
-    return;
-  }
-  std::memcpy(&slot, payload, sizeof(slot));
-  slot %= g_recorded.size();
-  const Params& params = g_recorded[slot];
-  const Capture& capture = g_recordedCapture[slot];
+void encode_view(const wgpu::Queue& queue, const wgpu::CommandEncoder& cmd, const Params& params,
+                 const ViewCapture& capture, bool ldr, uint32_t slot, uint32_t viewIndex) {
   uint32_t samples = 1;
-  if (!hdr_capture_valid(capture, samples)) {
+  if (!capture_valid(capture, ldr, samples)) {
+    refuse(Refusal::BadTarget);
     return;
   }
-  // The targets this frame was recorded against (a resize may have made newer ones since).
+  View& view = g_state.views[viewIndex];
+  const PassLabels& labels = Labels[viewIndex];
   const auto& source = samples > 1 ? capture.resolved : capture.color;
   const auto& target = capture.color;
   const auto& resolveTarget = capture.resolved;
-  const auto format = webgpu::SceneHdrFormat;
+  const auto format = capture.color.format;
   const uint32_t width = source.size.width;
   const uint32_t height = source.size.height;
   if (width == 0 || height == 0 || !source.texture || !target.view) {
+    refuse(Refusal::BadTarget);
     return;
   }
   const bool hot = params.v[0] == 1.f;
-  ensure_pipelines(format, samples);
-  ensure_frame(width, height, format);
-  ensure_textures(ctx.queue);
+  const Pipelines& pipelines = ensure_pipelines(ldr, format, samples);
+  ensure_frame(view, width, height, format);
   const uint32_t fullWidth = std::max(1u, width >> 1);
   const uint32_t fullHeight = std::max(1u, height >> 1);
-  ensure_targets(fullWidth, fullHeight);
+  ensure_targets(view, fullWidth, fullHeight);
+  if (!view.logged || view.loggedLdr != ldr || view.loggedWidth != width || view.loggedHeight != height ||
+      view.loggedSamples != samples) {
+    Log.info("[vr] thermal post: view {} {} {}x{} {}x, history {}x{}", ViewNames[viewIndex], ldr ? "LDR" : "HDR",
+             width, height, samples, fullWidth, fullHeight);
+    view.logged = true;
+    view.loggedLdr = ldr;
+    view.loggedWidth = width;
+    view.loggedHeight = height;
+    view.loggedSamples = samples;
+  }
 
-  // init_frame 0xfb0d30: while the visor ramps up (0.5 s) the target is scaled by
-  // ((int)(t / 0.5 6) + 1) / 6.
   float scale = 1.f;
   if (params.v[2] < 0.5f) {
     scale = float(int(std::max(params.v[2], 0.f) / 0.5f * 6.f) + 1) / 6.f;
@@ -473,23 +577,28 @@ void encode(const EncoderTaskContext& ctx, const wgpu::CommandEncoder& cmd, cons
   uniforms.params = params;
   uniforms.rt[0] = float(regionWidth);
   uniforms.rt[1] = float(regionHeight);
-  uniforms.rt[2] = float(g_state.prevWidth ? g_state.prevWidth : regionWidth);
-  uniforms.rt[3] = float(g_state.prevHeight ? g_state.prevHeight : regionHeight);
+  uniforms.rt[2] = float(view.prevWidth ? view.prevWidth : regionWidth);
+  uniforms.rt[3] = float(view.prevHeight ? view.prevHeight : regionHeight);
   uniforms.fb[0] = float(width);
   uniforms.fb[1] = float(height);
   uniforms.fb[2] = float(fullWidth);
   uniforms.fb[3] = float(fullHeight);
-  const uint64_t offset = uint64_t(slot) * SlotStride;
-  ctx.queue.WriteBuffer(g_state.uniforms, offset, &uniforms, sizeof(uniforms));
+  const uint64_t offset = (uint64_t(slot) * ViewCount + viewIndex) * SlotStride;
+  queue.WriteBuffer(g_state.uniforms, offset, &uniforms, sizeof(uniforms));
 
-  const uint32_t cur = g_state.current;
+  const uint32_t cur = view.current;
   const uint32_t prev = cur ^ 1;
   const wgpu::TexelCopyTextureInfo copySource{.texture = source.texture};
-  const wgpu::TexelCopyTextureInfo copyTarget{.texture = g_state.frame};
+  const wgpu::TexelCopyTextureInfo copyTarget{.texture = view.frame};
   const wgpu::Extent3D copySize{width, height, 1};
   cmd.CopyTextureToTexture(&copySource, &copyTarget, &copySize);
 
-  const auto makeGroup = [&](const char* label, const wgpu::TextureView& src, const wgpu::TextureView& previous) {
+  const auto makeGroup = [&](uint32_t kind, const char* label, const wgpu::TextureView& src,
+                             const wgpu::TextureView& previous) -> const wgpu::BindGroup& {
+    CachedGroup& cached = view.groups[slot][kind];
+    if (cached.group && cached.src == src.Get() && cached.previous == previous.Get()) {
+      return cached.group;
+    }
     const std::array groupEntries{
         wgpu::BindGroupEntry{.binding = 0, .buffer = g_state.uniforms, .offset = offset, .size = sizeof(Uniforms)},
         wgpu::BindGroupEntry{.binding = 1, .textureView = src},
@@ -505,9 +614,11 @@ void encode(const EncoderTaskContext& ctx, const wgpu::CommandEncoder& cmd, cons
         .entryCount = groupEntries.size(),
         .entries = groupEntries.data(),
     };
-    return g_device.CreateBindGroup(&groupDescriptor);
+    cached.src = src.Get();
+    cached.previous = previous.Get();
+    cached.group = g_device.CreateBindGroup(&groupDescriptor);
+    return cached.group;
   };
-  // A pass into the frame (every pixel written without blending, so it need not be loaded).
   const auto drawFrame = [&](const char* label, const wgpu::RenderPipeline& pipeline, const wgpu::BindGroup& group) {
     const wgpu::RenderPassColorAttachment attachment{
         .view = target.view,
@@ -530,14 +641,13 @@ void encode(const EncoderTaskContext& ctx, const wgpu::CommandEncoder& cmd, cons
   };
 
   if (!hot) {
-    drawFrame("Thermal cold", g_state.cold, makeGroup("Thermal Cold", g_state.frameView, g_state.frameView));
+    drawFrame(labels.cold, pipelines.cold, makeGroup(0, "Thermal Cold", view.frameView, view.frameView));
     return;
   }
-  // The new target, then (past 0.1 s) the previous one over it.
   const auto drawTarget = [&](const char* label, const wgpu::RenderPipeline& pipeline, const wgpu::BindGroup& group,
                               bool clear, uint32_t into) {
     const wgpu::RenderPassColorAttachment attachment{
-        .view = g_state.targetViews[into],
+        .view = view.targetViews[into],
         .loadOp = clear ? wgpu::LoadOp::Clear : wgpu::LoadOp::Load,
         .storeOp = wgpu::StoreOp::Store,
         .clearValue = {0.0, 0.0, 0.0, 0.0},
@@ -556,46 +666,81 @@ void encode(const EncoderTaskContext& ctx, const wgpu::CommandEncoder& cmd, cons
     pass.Draw(3);
     pass.End();
   };
-  // CopyOpaqueColorBuffer into the target's resolution, then the hot pass reads it texel for texel.
-  const auto copyGroup = makeGroup("Thermal Opaque Copy", g_state.frameView, g_state.targetViews[prev]);
+  const auto& copyGroup = makeGroup(1, "Thermal Opaque Copy", view.frameView, view.targetViews[prev]);
   {
     const wgpu::RenderPassColorAttachment attachment{
-        .view = g_state.opaqueCopyView,
+        .view = view.opaqueCopyView,
         .loadOp = wgpu::LoadOp::Clear,
         .storeOp = wgpu::StoreOp::Store,
         .clearValue = {0.0, 0.0, 0.0, 0.0},
     };
     const wgpu::RenderPassDescriptor passDescriptor{
-        .label = "Thermal opaque copy",
+        .label = labels.copy,
         .colorAttachmentCount = 1,
         .colorAttachments = &attachment,
-        .timestampWrites = webgpu::gpu_prof::pass_writes("Thermal opaque copy"),
+        .timestampWrites = webgpu::gpu_prof::pass_writes(labels.copy),
     };
     const auto pass = cmd.BeginRenderPass(&passDescriptor);
     pass.SetViewport(0.f, 0.f, float(regionWidth), float(regionHeight), 0.f, 1.f);
     pass.SetScissorRect(0, 0, regionWidth, regionHeight);
-    pass.SetPipeline(g_state.copy);
+    pass.SetPipeline(pipelines.copy);
     pass.SetBindGroup(0, copyGroup);
     pass.Draw(3);
     pass.End();
   }
-  drawTarget("Thermal hot", g_state.hot, makeGroup("Thermal Hot", g_state.opaqueCopyView, g_state.targetViews[prev]), true, cur);
-  // Blur mode 2 (LDTA +0x48 -> size index 1 -> blur mode 1, 0xfb1cf0): H into the scratch, V back.
-  drawTarget("Thermal blur H", g_state.blurH, makeGroup("Thermal Blur H", g_state.targetViews[cur], g_state.targetViews[prev]), true, 2);
-  drawTarget("Thermal blur V", g_state.blurV, makeGroup("Thermal Blur V", g_state.targetViews[2], g_state.targetViews[prev]), true, cur);
-  if (params.v[3] > 0.f && g_state.prevWidth != 0) {
-    drawTarget("Thermal ghost", g_state.ghost,
-               makeGroup("Thermal Ghost", g_state.frameView, g_state.targetViews[prev]), false, cur);
+  drawTarget(labels.hot, pipelines.hot, makeGroup(2, "Thermal Hot", view.opaqueCopyView, view.targetViews[prev]), true,
+             cur);
+  drawTarget(labels.blurH, pipelines.blurH,
+             makeGroup(3, "Thermal Blur H", view.targetViews[cur], view.targetViews[prev]), true, 2);
+  drawTarget(labels.blurV, pipelines.blurV,
+             makeGroup(4, "Thermal Blur V", view.targetViews[2], view.targetViews[prev]), true, cur);
+  if (params.v[3] > 0.f && view.prevWidth != 0) {
+    drawTarget(labels.ghost, pipelines.ghost, makeGroup(5, "Thermal Ghost", view.frameView, view.targetViews[prev]),
+               false, cur);
   }
-  drawFrame("Thermal upscale", g_state.upscale, makeGroup("Thermal Upscale", g_state.targetViews[cur], g_state.targetViews[prev]));
-  g_state.prevWidth = regionWidth;
-  g_state.prevHeight = regionHeight;
-  g_state.current = prev;
+  drawFrame(labels.upscale, pipelines.upscale,
+            makeGroup(6, "Thermal Upscale", view.targetViews[cur], view.targetViews[prev]));
+  view.prevWidth = regionWidth;
+  view.prevHeight = regionHeight;
+  view.current = prev;
 }
-} // namespace
 
-// The task's source: outside the anonymous namespace so it is the one declared in thermal.hpp.
-std::string source() { return Source; }
+void encode(const EncoderTaskContext& ctx, const wgpu::CommandEncoder& cmd, const void* payload, size_t payloadSize,
+            void*) {
+  uint32_t slot = 0;
+  if (payloadSize != sizeof(slot)) {
+    return;
+  }
+  std::memcpy(&slot, payload, sizeof(slot));
+  slot %= g_recorded.size();
+  const Params& params = g_recorded[slot];
+  Capture& capture = g_recordedCapture[slot];
+  ensure_textures(ctx.queue);
+  for (uint32_t viewIndex = 0; viewIndex < ViewCount; ++viewIndex) {
+    if (viewIndex == MonoView && capture.monoDeferred) {
+      continue;
+    }
+    if (capture.views[viewIndex].color.texture) {
+      encode_view(ctx.queue, cmd, params, capture.views[viewIndex], capture.ldr, slot, viewIndex);
+    }
+    capture.views[viewIndex] = {};
+  }
+}
+}
+
+std::string source_for(bool ldr) {
+  if (!ldr) {
+    return std::string{SourceHead} + HdrIo + SourceBody;
+  }
+  std::string code{hdr::ToneWgsl};
+  code += hdr::PostToneWgsl;
+  code += SourceHead;
+  code += LdrIo;
+  code += SourceBody;
+  return code;
+}
+
+std::string source() { return source_for(false); }
 
 bool set_lut(const uint8_t* rgba, uint32_t size) {
   if (rgba == nullptr || size != LutBytes + NoiseSize * NoiseSize) {
@@ -627,25 +772,82 @@ bool ensure_task() {
   return true;
 }
 
+bool post_available() {
+  return !recording_multiview();
+}
+
 bool record(const Params& params) {
   if (g_state.task == InvalidEncoderTask) {
+    refuse(Refusal::NoTask);
     return false;
   }
-  // The targets are the pass's, taken here at the FIFO; the encode never asks the recorder, whose HDR
-  // mode is reset every frame. Outside the HDR scene (no scene, offscreen, a colour pass) there is no
-  // target this post knows: fail closed.
-  if (!scene_hdr_pass_active()) {
-    return false;
-  }
-  const auto& size = webgpu::g_sceneHdr.size;
-  if (size.width == 0 || size.height == 0) {
+  Capture capture{};
+  if (scene_hdr_pass_active()) {
+    const auto& size = webgpu::g_sceneHdr.size;
+    if (size.width == 0 || size.height == 0) {
+      refuse(Refusal::NoTarget);
+      return false;
+    }
+    capture.views[MonoView] = ViewCapture{.color = webgpu::g_sceneHdr, .resolved = webgpu::g_sceneHdrResolved};
+  } else if (display_efb_pass_active()) {
+    if (recording_multiview()) {
+      refuse(Refusal::Multiview);
+      return false;
+    }
+    capture.ldr = true;
+    capture.views[MonoView] = ViewCapture{.color = webgpu::g_frameBuffer, .resolved = webgpu::g_frameBufferResolved};
+    if (stereo_shadow::active()) {
+      for (uint32_t eye = 0; eye < AURORA_STEREO_EYE_COUNT; ++eye) {
+        const auto& eyeTarget = stereo_eye_target(eye);
+        if (!eyeTarget.valid()) {
+          refuse(Refusal::EyeTarget);
+          continue;
+        }
+        capture.views[1 + eye] = ViewCapture{.color = eyeTarget.color, .resolved = eyeTarget.resolved};
+        capture.monoDeferred = true;
+      }
+    }
+  } else {
+    refuse(Refusal::NotEfbPass);
     return false;
   }
   const uint32_t slot = g_nextSlot++ % g_recorded.size();
   g_recorded[slot] = params;
-  g_recordedCapture[slot] = Capture{.color = webgpu::g_sceneHdr, .resolved = webgpu::g_sceneHdrResolved};
-  record_encoder_task(g_state.task, &slot, sizeof(slot));
+  g_recordedCapture[slot] = capture;
+  if (!record_encoder_task(g_state.task, &slot, sizeof(slot))) {
+    refuse(Refusal::NotRecorded);
+    return false;
+  }
+  if (capture.monoDeferred) {
+    defer_thermal_mono(slot);
+  }
   return true;
+}
+
+void encode_mono(const wgpu::CommandEncoder& cmd, uint32_t slot, bool skipped) {
+  slot %= g_recorded.size();
+  const Params& params = g_recorded[slot];
+  Capture& capture = g_recordedCapture[slot];
+  if (skipped) {
+    if (params.v[0] == 1.f) {
+      g_state.views[MonoView].prevWidth = 0;
+      g_state.views[MonoView].prevHeight = 0;
+    }
+  } else if (capture.views[MonoView].color.texture) {
+    ensure_textures(webgpu::g_queue);
+    encode_view(webgpu::g_queue, cmd, params, capture.views[MonoView], capture.ldr, slot, MonoView);
+  }
+  capture.views[MonoView] = {};
+}
+
+void initialize() {
+  render_worker::enqueue_work([] {
+    const auto format = webgpu::g_graphicsConfig.surfaceConfiguration.format;
+    const uint32_t samples = webgpu::g_graphicsConfig.msaaSamples;
+    if (ldr_format(format) && samples != 0) {
+      ensure_pipelines(true, format, samples);
+    }
+  });
 }
 
 void shutdown() {
@@ -657,4 +859,4 @@ void shutdown() {
     unregister_encoder_task_type(task);
   }
 }
-} // namespace aurora::gfx::thermal
+}

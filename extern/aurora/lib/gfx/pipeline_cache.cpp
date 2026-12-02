@@ -6,6 +6,7 @@
 #include "hash.hpp"
 #include "stereo_multiview.hpp"
 #include "../gx/pipeline.hpp"
+#include "../internal.hpp"
 #include "../io.hpp"
 #ifdef AURORA_ENABLE_RMLUI
 #include "../rmlui/pipeline.hpp"
@@ -42,23 +43,12 @@ namespace aurora::gfx {
 static Module Log("aurora::gfx::pipeline_cache");
 
 constexpr int PipelineCacheSchema = 1;
-// PrimedGun: the layout of the GX rows in a user's cache, kept in SQLite's user_version
-// (purge_previous_layout_gx_rows). Raise it when the fork's ShaderConfig bytes move again
-// without a GXPipelineConfigVersion bump, or when most rows become configs no draw asks for, so
-// the older rows are dropped once.
-// 1: the 2026-10-08 upstream merge moved the fork's ShaderConfig fields into upstream's spare bytes.
-// 2: the 2026-10-10 upstream merge (ecf519cf) stopped world draws from setting hudSample.
-// 3: upstream 0.35 claims the old spare bytes; VR flags extend ShaderConfig by four bytes.
 constexpr int PortGxLayoutEpoch = 4;
 constexpr const char* InitialPipelineCacheName = "initial_pipeline_cache.db";
-// The name the seed VFS maps to AuroraConfig::pipelineCacheSeedData instead of a file.
 constexpr const char* EmbeddedSeedName = ":embedded-initial-pipeline-cache:";
-// PrimedGun: and the one it maps to AuroraConfig::pipelineCacheExtraSeedData.
 constexpr const char* EmbeddedExtraSeedName = ":embedded-primedgun-pipeline-cache:";
 constexpr const char* SdlVfsName = "aurora_pipeline_cache_sdl_vfs";
 
-// Frames begun by the draw thread (begin_pipeline_frame). Pipelines are stamped with it when a draw
-// looks them up, which is what idle eviction goes by.
 static std::atomic_uint32_t g_pipelineFrame = 0;
 
 struct CachedPipeline {
@@ -89,7 +79,6 @@ struct SdlVfsSqliteFile {
 static std::mutex g_pipelineMutex;
 static bool g_hasPipelineThread = false;
 static size_t g_pipelinesPerFrame = 0;
-// For synchronous pipeline fallback (OpenGL)
 #ifdef NDEBUG
 constexpr size_t BuildPipelinesPerFrame = 5;
 #else
@@ -102,7 +91,6 @@ static std::condition_variable g_pipelineReadyCv;
 static absl::flat_hash_map<PipelineRef, CachedPipeline> g_pipelines;
 static std::deque<PendingPipeline> g_pipelineQueue;
 static std::deque<PendingPipeline> g_backgroundPipelineQueue;
-// Set by set_background_pipelines_paused: background builds wait, lookups still compile.
 static bool g_backgroundPipelinesPaused = false;
 static absl::flat_hash_set<PipelineRef> g_pendingPipelines;
 static std::atomic_bool g_gpuCachePrunePending = false;
@@ -112,7 +100,6 @@ static sqlite3* g_pipelineCacheDb = nullptr;
 static sqlite3_stmt* g_pipelineCacheLoadStmt = nullptr;
 static sqlite3_stmt* g_pipelineCacheUpsertStmt = nullptr;
 static bool g_pipelineCacheBroken = false;
-// A failed operation found the file damaged; pipeline_cache_abort() deletes it.
 static std::atomic_bool g_pipelineCacheCorrupt = false;
 static std::thread g_pipelineCacheWriterThread;
 static std::condition_variable g_pipelineCacheWriterCv;
@@ -121,20 +108,15 @@ static std::deque<PipelineCacheWrite> g_pipelineCacheWriteQueue;
 static bool g_pipelineCacheWriterStop = false;
 static int g_sdlVfsRegisterResult = SQLITE_ERROR;
 
-// Per-context pipeline use (issue #187). Draws record (context, hash) in pipeline_use; a lazy cache
-// builds a context's rows in the background when the game asks (aurora_pipeline_prefetch).
 static sqlite3_stmt* g_pipelineUseInsertStmt = nullptr;
 static sqlite3_stmt* g_pipelineContextLoadStmt = nullptr;
 static sqlite3_stmt* g_pipelineSharedLoadStmt = nullptr;
 static sqlite3_stmt* g_pipelineWorldLoadStmt = nullptr;
 static std::atomic_uint64_t g_pipelineContext = AURORA_PIPELINE_CONTEXT_FRONTEND;
-// The uses recorded this session; any draw thread (require_pipeline records from the render thread).
 static std::mutex g_recordedUsesMutex;
 static absl::flat_hash_set<std::pair<uint64_t, PipelineRef>> g_recordedUses;
-// Under g_pipelineMutex: GLOBAL pipelines, never evicted; and (lazy only) the hashes the cache has rows for.
 static absl::flat_hash_set<PipelineRef> g_pinnedPipelines;
 static absl::flat_hash_set<PipelineRef> g_knownPipelines;
-// Under g_pipelineCacheWriterMutex, written by the writer thread.
 static std::deque<std::pair<uint64_t, PipelineRef>> g_pipelineUseQueue;
 static std::deque<uint64_t> g_pipelinePrefetchQueue;
 static absl::flat_hash_map<uint64_t, uint32_t> g_prefetchFrames;
@@ -452,7 +434,6 @@ static PendingPipeline* touch_pending_pipeline(PipelineRef hash, PipelinePriorit
   case PipelinePriority::Background:
     return &*backgroundIt;
   case PipelinePriority::Normal:
-    // A draw wants a pipeline that a startup load or prefetch queued but hasn't built yet.
     g_lateMisses.fetch_add(1, std::memory_order_relaxed);
     g_pipelineQueue.emplace_back(std::move(*backgroundIt));
     g_backgroundPipelineQueue.erase(backgroundIt);
@@ -486,9 +467,6 @@ static std::optional<PendingPipeline> take_pending_pipeline(PipelineRef hash) {
   return std::nullopt;
 }
 
-// Slow-pipeline diagnostics (issue #8 hangs in pipeline creation): every GX
-// render pipeline creation is timed here, slow ones are named, and a summary
-// lands in the log as the count crosses 100, 500 and 1000.
 static std::atomic<uint64_t> g_compileCount = 0;
 static std::atomic<uint64_t> g_compileTotalMs = 0;
 static std::atomic<uint64_t> g_compileSlowestMs = 0;
@@ -527,25 +505,19 @@ static void notify_pipeline_ready(bool queued) {
              std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() -
                                                                    g_pipelineLoadStart)
                  .count());
-    // Prune GPU cache entries after fully loading the pipeline cache.
-    webgpu::cache_prune();
   }
   g_pipelineReadyCv.notify_all();
 }
 
 static PipelineRef g_lastPipelineRef = std::numeric_limits<PipelineRef>::max();
-// The frame g_lastPipelineRef was last stamped in: the same-pipeline shortcut only holds within it.
 static uint32_t g_lastPipelineStampFrame = 0;
 static std::atomic_bool g_dropPipelines = false;
-// Idle eviction (see evict_idle_pipelines): never evicts anything used in the last MinEvictIdleFrames.
 constexpr uint32_t MinEvictIdleFrames = 16;
 constexpr uint32_t EvictSweepFrames = 600;
 constexpr uint32_t NoTrimRequest = UINT32_MAX;
 static std::atomic_uint32_t g_pipelineEvictFrames = 0;
 static std::atomic_uint32_t g_pipelineTrimRequest = NoTrimRequest;
 
-// drop_pipelines() only raises a flag; the next lookup (on the thread that builds draws) does the
-// work, so no draw loses its pipeline in the middle of one.
 static void apply_pipeline_drop() {
   std::scoped_lock guard{g_pipelineMutex};
   g_pipelines.clear();
@@ -555,9 +527,6 @@ static void apply_pipeline_drop() {
   g_lastPipelineRef = std::numeric_limits<PipelineRef>::max();
 }
 
-// Records that a draw in the current context uses `hash`: once per (context, hash) a session, queued
-// for the writer thread. A GLOBAL use also pins the pipeline. Takes g_pipelineMutex for a pin, so
-// never call it with that held.
 static void record_pipeline_use(PipelineRef hash) {
   if (g_pipelineCacheBroken || g_pipelineCacheDb == nullptr) {
     return;
@@ -565,8 +534,6 @@ static void record_pipeline_use(PipelineRef hash) {
   const uint64_t context = g_pipelineContext.load(std::memory_order_relaxed);
   {
     std::lock_guard lock{g_recordedUsesMutex};
-    // Bounds the set over a long session: forgetting only re-queues uses the DB already has
-    // (INSERT OR IGNORE) and re-pins GLOBAL ones.
     if (g_recordedUses.size() >= MaxRecordedUses) {
       g_recordedUses.clear();
     }
@@ -585,14 +552,11 @@ static void record_pipeline_use(PipelineRef hash) {
   g_pipelineCacheWriterCv.notify_one();
 }
 
-// Under g_pipelineMutex: a draw lookup found `hash` neither built nor queued. Returns true for a new
-// miss the caller should log (the first MaxLoggedNewMisses only).
 static bool note_pipeline_miss(PipelineRef hash) {
   if (g_knownPipelines.contains(hash)) {
     g_knownMisses.fetch_add(1, std::memory_order_relaxed);
     return false;
   }
-  // Past the bound a repeat miss counts as new again; only the stats tell the two apart.
   if (g_config.pipelineCacheLazy && g_knownPipelines.size() < MaxKnownPipelines) {
     g_knownPipelines.insert(hash);
   }
@@ -606,7 +570,6 @@ static PipelineRef find_pipeline_impl(ShaderType type, const PipelineConfig& con
                                       bool renderThread = false) {
   ZoneScoped;
 
-  // The pipeline drop and g_lastPipelineRef belong to the thread that records draws.
   if (!renderThread && g_dropPipelines.exchange(false, std::memory_order_acq_rel)) {
     apply_pipeline_drop();
   }
@@ -735,7 +698,6 @@ static PipelineRef find_pipeline_impl(ShaderType type, const PipelineConfig& con
     const auto waitStart = std::chrono::steady_clock::now();
     std::unique_lock lock{g_pipelineMutex};
     g_pipelineReadyCv.wait(lock, [=] { return g_pipelines.contains(hash) || g_pipelineThreadEnd; });
-    // A blocking lookup (particles, water, UI) stalls the draw thread for the whole compile.
     const auto waitMs =
         std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - waitStart).count();
     if (waitMs >= 50) {
@@ -766,8 +728,6 @@ static void note_pipeline_cache_corrupt() {
   }
 }
 
-// Stops using the cache for this session. A damaged database is deleted so the
-// next start rebuilds it.
 static void pipeline_cache_abort() {
   g_pipelineCacheBroken = true;
   note_pipeline_cache_corrupt();
@@ -849,7 +809,6 @@ static sqlite3* open_pipeline_cache_seed_db(const std::string& path) {
   return seedDb;
 }
 
-// PrimedGun's seed (AuroraConfig::pipelineCacheExtraSeed*), or empty when there is none.
 static std::string extra_pipeline_cache_seed_path() {
   if (g_config.pipelineCacheExtraSeedData != nullptr && g_config.pipelineCacheExtraSeedSize != 0) {
     return EmbeddedExtraSeedName;
@@ -873,30 +832,23 @@ enum class PortSeedRow { Keep, LeaveOut, Invalid };
 
 static uint32_t device_sample_count() { return std::max(webgpu::g_graphicsConfig.msaaSamples, 1u); }
 
-// PrimedGun: whether this device's frames draw with a GX config at its current settings. Every GX
-// pass takes the EFB's sample count but a shadow pass, which keeps one (command_processor's shadow
-// configs). Of the eye pipelines, a multiview device's eye passes use MultiviewClip and
-// MultiviewFull, a device that draws each eye in its own pass (PC VR, a Quest 2, or multiview off
-// or MSAA on) EyeClipImmediate. A cache keeps the rows of every MSAA and multiview setting a player
-// ever used; the others are left for a live switch to compile when drawn.
+static bool multiview_eyes_here() {
+  return stereo_multiview::kApiAvailable && webgpu::g_multiviewSupported && stereo_multiview::requested() &&
+         device_sample_count() <= 1;
+}
+
 static bool gx_row_drawn_here(const gx::PipelineConfig& config) {
   const uint32_t samples = device_sample_count();
   if (config.shadowPass == 0 && config.msaaSamples != samples) {
     return false;
   }
   if (const uint8_t eyeMode = config.shaderConfig.multiview; eyeMode != gx::MultiviewNone) {
-    // As stereo_multiview::usable at frame begin, less the eye sizes, which aren't known yet.
-    const bool multiviewEyes = stereo_multiview::kApiAvailable && webgpu::g_multiviewSupported &&
-                               stereo_multiview::requested() && samples <= 1;
+    const bool multiviewEyes = multiview_eyes_here();
     return eyeMode == gx::EyeClipImmediate ? !multiviewEyes : multiviewEyes;
   }
   return true;
 }
 
-// PrimedGun: a row of PrimedGun's seed (tools/primedgun_seed.py) as this device asks for it. The
-// seed holds GX rows only, recorded at one sample: they take the device's sample count, so their
-// key is hashed again. It holds every eye pipeline; only those this device draws with are kept
-// (gx_row_drawn_here), and none when the headset won't run.
 static PortSeedRow adapt_port_seed_row(PipelineCacheWrite& write) {
   if (write.type != ShaderType::GX || write.configVersion != gx::GXPipelineConfigVersion ||
       write.config.size() != sizeof(gx::PipelineConfig)) {
@@ -925,8 +877,6 @@ static void merge_pipeline_cache_seed(const std::string& seedPath) {
     return;
   }
 
-  // PrimedGun: upstream's seed leaves user_version at 0, PrimedGun's holds the GX layout epoch it was
-  // built for. Another epoch's rows would be compiled at every start and never drawn with.
   int seedEpoch = 0;
   sqlite::exec(seedDb, "PRAGMA user_version;", [&seedEpoch](int count, char** values, char**) {
     seedEpoch = count > 0 && values[0] != nullptr ? std::atoi(values[0]) : 0;
@@ -1020,7 +970,6 @@ static void merge_pipeline_cache_seed(const std::string& seedPath) {
       readFailed = true;
     }
 
-    // A seed recorded before pipeline_use existed has no such table; it then seeds no uses.
     sqlite3_stmt* useStmt = nullptr;
     if (!writeFailed && !readFailed &&
         sqlite3_prepare_v3(seedDb, "SELECT context, hash FROM pipeline_use", -1, 0, &useStmt, nullptr) == SQLITE_OK) {
@@ -1072,25 +1021,11 @@ static void seed_pipeline_cache() {
   }
 
   merge_pipeline_cache_seed(pipeline_cache_seed_path());
-  // PrimedGun: its own seed after upstream's (a failed merge has already given up on the cache).
   if (const auto extraPath = extra_pipeline_cache_seed_path(); !extraPath.empty() && !g_pipelineCacheBroken) {
     merge_pipeline_cache_seed(extraPath);
   }
 }
 
-// PrimedGun: the 2026-10-08 upstream merge moved the fork's ShaderConfig fields into upstream's
-// spare bytes without changing GXPipelineConfigVersion or the config size. The GX rows that
-// 2.0.0-alpha.1 and earlier builds wrote therefore pass the version and size checks but read back
-// as other configs (hudSample 255, multiview taken from the old nativeVertices byte, and so on).
-// No draw ever asks for them, yet every start would compile them in the background, and a
-// combination Dawn rejects is fatal. The 2026-10-10 merge brought upstream's ecf519cf, which moved
-// the port's HUD material flags (CCubeMaterial.hpp) out of the texture slot mask. Before it, every
-// world material with texture slot 0 or 1 set hudSample (1 to 9) around its draw, so most GX rows
-// that 2.0.0-alpha.1 and alpha.2 wrote are configs no draw asks for any more; they decode fine but
-// would still be compiled in the background at every start. A cache whose user_version is below
-// PortGxLayoutEpoch loses all of its GX rows once; the clear and RmlUi rows stay, and the bundled
-// seed is merged back afterwards. Upstream does not use user_version. Returns false when the cache
-// cannot be read or written, which the caller treats like any other cache failure.
 static bool purge_previous_layout_gx_rows() {
   int userVersion = 0;
   auto ret = sqlite::exec(g_pipelineCacheDb, "PRAGMA user_version;", [&userVersion](int count, char** values, char**) {
@@ -1104,7 +1039,6 @@ static bool purge_previous_layout_gx_rows() {
     return true;
   }
 
-  // The delete and the new epoch commit together, so an interrupted purge runs again next start.
   sqlite::Transaction tx(g_pipelineCacheDb, Log, true);
   if (!tx) {
     Log.error("Failed to begin pipeline cache layout purge transaction");
@@ -1114,7 +1048,6 @@ static bool purge_previous_layout_gx_rows() {
   ret = sqlite::exec(g_pipelineCacheDb, gxDelete.c_str());
   if (ret != SQLITE_OK) {
     Log.error("Failed to drop GX pipeline cache rows of the previous layout: {}", sqlite3_errmsg(g_pipelineCacheDb));
-    // Before the transaction's rollback resets the connection's error code.
     note_pipeline_cache_corrupt();
     return false;
   }
@@ -1128,7 +1061,6 @@ static bool purge_previous_layout_gx_rows() {
   }
   tx.commit();
   if (tx) {
-    // The commit failed and the transaction is still open; its destructor rolls it back.
     note_pipeline_cache_corrupt();
     return false;
   }
@@ -1224,12 +1156,10 @@ INSERT INTO aurora_schema VALUES ({});)",
     return false;
   }
 
-  // Remove incompatible VR layouts before the seed or any row is loaded.
   if (!purge_previous_layout_gx_rows()) {
     pipeline_cache_abort();
     return false;
   }
-  // Added within schema 1: older files gain the table and index, and older builds ignore them.
   ret = sqlite::exec(g_pipelineCacheDb,
                      "CREATE TABLE IF NOT EXISTS pipeline_use ("
                      "  context INTEGER NOT NULL,"
@@ -1243,7 +1173,6 @@ INSERT INTO aurora_schema VALUES ({});)",
     return false;
   }
 
-  // load_rows reads every row statement as (type, config_version, config, first_frame_used).
   ret = sqlite3_prepare_v3(g_pipelineCacheDb,
                            "SELECT type, config_version, config, first_frame_used FROM pipeline_cache "
                            "WHERE type = ? AND config_version = ? "
@@ -1265,7 +1194,6 @@ INSERT INTO aurora_schema VALUES ({});)",
                              -1, SQLITE_PREPARE_PERSISTENT, &g_pipelineContextLoadStmt, nullptr);
   }
   if (ret == SQLITE_OK) {
-    // Pipelines at least three areas used: likely wanted by an area never visited yet.
     ret = sqlite3_prepare_v3(g_pipelineCacheDb,
                              "SELECT p.type, p.config_version, p.config, p.first_frame_used "
                              "FROM pipeline_cache p WHERE p.hash IN "
@@ -1274,7 +1202,6 @@ INSERT INTO aurora_schema VALUES ({});)",
                              -1, SQLITE_PREPARE_PERSISTENT, &g_pipelineSharedLoadStmt, nullptr);
   }
   if (ret == SQLITE_OK) {
-    // Every area of one world: the contexts from (mlvl << 32) through (mlvl << 32) | 0xFFFFFFFF.
     ret = sqlite3_prepare_v3(g_pipelineCacheDb,
                              "SELECT p.type, p.config_version, p.config, p.first_frame_used "
                              "FROM pipeline_cache p WHERE p.hash IN "
@@ -1473,7 +1400,6 @@ static void pipeline_cache_writer() {
         Log.error("Failed to begin pipeline cache write transaction");
         writeFailed = true;
       } else {
-        // Rows before uses, so a prefetch's join already sees a new pipeline's row.
         for (const auto& write : batch) {
           if (!write_pipeline_cache_record(write)) {
             writeFailed = true;
@@ -1490,7 +1416,6 @@ static void pipeline_cache_writer() {
       }
     }
 
-    // Prefetches only read and queue Background builds; nothing waits on them.
     for (size_t i = 0; !writeFailed && !stopping && i < prefetches.size(); ++i) {
       bool ok = true;
       const size_t queued = prefetch_pipeline_context(prefetches[i], i == 0, ok);
@@ -1516,7 +1441,6 @@ static void pipeline_worker() {
     {
       std::unique_lock lock{g_pipelineMutex};
       if (g_hasPipelineThread) {
-        // Several workers share the queues, so check them again under the lock every time.
         g_pipelineQueueCv.wait(lock, [] {
           return !g_pipelineQueue.empty() || (!g_backgroundPipelinesPaused && !g_backgroundPipelineQueue.empty()) ||
                  g_pipelineThreadEnd;
@@ -1547,14 +1471,7 @@ static void pipeline_worker() {
   }
 }
 
-// Pipelines compile on a pool: Tint and the driver's compiler are single threaded, so one
-// worker left a cold cache (a new install, a driver update) compiling for over a minute on
-// phones. GL contexts are per thread: GLES keeps one worker, and desktop GL defaults to one
-// (Dawn has up to 4 shared pipeline contexts for MP_PIPELINE_THREADS to use). MP_PIPELINE_THREADS
-// overrides the count.
 static size_t pipeline_thread_count() {
-  // OpenGL: one compile context. AMD's Windows driver runs links on shared contexts one at a time
-  // (four threads made each ~4x slower) and crashed in its own threads with four of them.
   if (webgpu::g_backendType == wgpu::BackendType::OpenGLES ||
       (webgpu::g_backendType == wgpu::BackendType::OpenGL && std::getenv("MP_PIPELINE_THREADS") == nullptr)) {
     return 1;
@@ -1562,9 +1479,6 @@ static size_t pipeline_thread_count() {
   if (const char* env = std::getenv("MP_PIPELINE_THREADS"); env != nullptr && *env != '\0') {
     return std::clamp<size_t>(std::strtoul(env, nullptr, 10), 1, 16);
   }
-  // D3D11 is only picked where D3D12 and Vulkan failed: old GPUs, whose drivers often can't
-  // create objects concurrently, so the runtime runs every Create* under one lock. More workers
-  // only queue on it, and the game thread's buffer and texture creation waits behind them all.
   if (webgpu::g_backendType == wgpu::BackendType::D3D11) {
     return 1;
   }
@@ -1572,13 +1486,9 @@ static size_t pipeline_thread_count() {
 }
 
 struct CachedRowOptions {
-  // Queued from a thread other than the draw thread (the writer's prefetch).
   bool renderThread = false;
-  // Stamp rows already built as used now, so idle eviction keeps them a while longer.
   bool touchBuilt = false;
   bool pin = false;
-  // Move rows still waiting in the background queue ahead of it: an area's prefetch overtakes the
-  // backlog of its world's.
   bool promote = false;
 };
 
@@ -1608,8 +1518,6 @@ static void queue_cached_config(ShaderType type, const PipelineConfig& config, c
     }
     if (g_pendingPipelines.contains(hash)) {
       if (opts.promote) {
-        // To the front of the background queue, in this prefetch's order (workers popping meanwhile
-        // only shift it by a few). Not the priority queue: that one is for draws waiting now.
         if (auto it = find_pending_pipeline(g_backgroundPipelineQueue, hash); it != g_backgroundPipelineQueue.end()) {
           PendingPipeline pending = std::move(*it);
           g_backgroundPipelineQueue.erase(it);
@@ -1649,18 +1557,11 @@ static void queue_cached_row(ShaderType type, uint32_t configVersion, CreateFn&&
       ++stats.otherSettings;
       return;
     }
-    // A row recorded before the fog curve, the alpha compare references, the dst alpha constant and
-    // the texgen matrices moved to uniforms (or the blend constant) names them.
     gx::pipeline_fog(config.shaderConfig);
     config.dstAlpha = gx::pipeline_dst_alpha(config.dstAlpha);
     config.shaderConfig.alphaCompare = gx::pipeline_alpha_compare(config.shaderConfig.alphaCompare);
-    // A row recorded before unused channels, texgens and stage channels were reset (as the draw now is).
     gx::pipeline_unused_inputs(config.shaderConfig);
-    // A row recorded at the other aurora_set_per_pixel_lighting setting (the embedded seed is
-    // recorded with it off) misses every lit draw, so each room's first visit drops them while they
-    // build. main.cpp sets it before the cache loads, so the row takes the running one.
     config.shaderConfig.perPixelLight = gx::config_per_pixel_light(config.shaderConfig) ? 1 : 0;
-    // Left in the database, and built by find_pipeline on the first draw that wants it.
     if (g_config.pipelineCacheSkipPbr && config.shaderConfig.pbr != 0) {
       ++stats.pbr;
       return;
@@ -1668,11 +1569,6 @@ static void queue_cached_row(ShaderType type, uint32_t configVersion, CreateFn&&
   }
 
   ++stats.accepted;
-  // A row holds the sample count of the pass it was recorded in, so a cache (or the embedded seed)
-  // recorded at another MSAA setting misses every scene draw, and each first-use effect drops its
-  // draws while it builds (the flicker of issue #44). The scene's variant queues as well. A 1x row
-  // may also be an offscreen pass (1x at any setting), so it stays; a 4x row is always the scene's.
-  // Shadow passes are 1x on purpose.
   if constexpr (requires { config.msaaSamples; }) {
     const uint32_t samples = webgpu::g_graphicsConfig.msaaSamples;
     bool scenePass = samples != 0 && config.msaaSamples != samples;
@@ -1732,8 +1628,6 @@ static void queue_cached_row_any(int type, uint32_t configVersion, const uint8_t
   }
 }
 
-// Steps a statement whose columns are (type, config_version, config, first_frame_used), with its
-// parameters already bound, and queues each row; resets the statement. False on a read failure.
 static bool load_rows(sqlite3_stmt* stmt, const CachedRowOptions& opts, CachedRowStats& stats) {
   int ret;
   while ((ret = sqlite3_step(stmt)) == SQLITE_ROW) {
@@ -1785,16 +1679,12 @@ static size_t load_pipeline_cache_entries(ShaderType type, uint32_t configVersio
   return stats.accepted;
 }
 
-// Queues the Background builds for one context's recorded rows. The startup lazy load runs it on
-// the init thread; aurora_pipeline_prefetch's requests run it on the writer thread.
 static bool is_world_context(uint64_t context) {
   return (context & 0xFFFFFFFFull) == 0xFFFFFFFFull && context > AURORA_PIPELINE_CONTEXT_FRONTEND;
 }
 
 static CachedRowStats queue_pipeline_context(uint64_t context, const CachedRowOptions& opts, bool& ok) {
   CachedRowStats stats;
-  // A WORLD context stands for all of that world's areas. Contexts are stored as signed 64-bit
-  // integers; the low 32 bits only add to the high ones, so one world's range stays contiguous.
   const bool world = is_world_context(context);
   sqlite3_stmt* stmt = world ? g_pipelineWorldLoadStmt : g_pipelineContextLoadStmt;
   auto ret = sqlite3_bind_int64(stmt, 1, static_cast<sqlite3_int64>(world ? context & ~0xFFFFFFFFull : context));
@@ -1812,7 +1702,6 @@ static CachedRowStats queue_pipeline_context(uint64_t context, const CachedRowOp
 }
 
 static size_t prefetch_pipeline_context(uint64_t context, bool withShared, bool& ok) {
-  // An area's rows go ahead of whatever its world's prefetch still has queued.
   const auto contextStats = queue_pipeline_context(
       context, {.renderThread = true, .touchBuilt = true, .pin = false, .promote = !is_world_context(context)}, ok);
   CachedRowStats sharedStats;
@@ -1837,8 +1726,6 @@ static size_t load_pipeline_cache() {
   g_pipelineEvictFrames.store(g_config.pipelineEvictFrames, std::memory_order_relaxed);
   g_pipelineTrimRequest.store(NoTrimRequest, std::memory_order_relaxed);
   if (g_config.pipelineCacheLazy) {
-    // Only GLOBAL (pinned) and FRONTEND rows queue now, in the background; an area's rows queue when
-    // the game prefetches it. Returns 0 either way: nothing waits on a startup compile.
     {
       sqlite3_stmt* stmt = nullptr;
       if (sqlite3_prepare_v2(g_pipelineCacheDb, "SELECT hash FROM pipeline_cache", -1, &stmt, nullptr) == SQLITE_OK) {
@@ -1942,7 +1829,6 @@ bool touch_pipeline(PipelineRef ref) {
   }
   g_lastPipelineRef = ref;
   g_lastPipelineStampFrame = frameNow;
-  // A memoised pipeline drawn in another context is a use of that context too.
   record_pipeline_use(ref);
   return true;
 }
@@ -1966,6 +1852,21 @@ wgpu::RenderPipeline require_pipeline(ShaderType type, const water::PipelineConf
   return require_pipeline_impl(type, config, std::move(cb));
 }
 
+template <>
+wgpu::RenderPipeline try_pipeline(ShaderType type, const vfx::PipelineConfig& config, NewPipelineCallback&& cb) {
+  static const bool wait = env_flag("MP_VFX_PIPELINE_WAIT");
+  if (wait || !g_hasPipelineThread || multiview_eyes_here()) {
+    return require_pipeline_impl(type, config, std::move(cb));
+  }
+  const PipelineRef ref =
+      find_pipeline_impl(type, config, std::move(cb), PipelinePriority::Normal, std::nullopt, true);
+  wgpu::RenderPipeline pipeline;
+  if (!get_pipeline(ref, pipeline)) {
+    note_skipped_draw();
+  }
+  return pipeline;
+}
+
 #ifdef AURORA_ENABLE_RMLUI
 template <>
 PipelineRef find_pipeline(ShaderType type, const rmlui::PipelineConfig& config, NewPipelineCallback&& cb) {
@@ -1986,8 +1887,6 @@ void initialize_pipeline_cache() {
   g_pipelineCacheWriterStop = false;
   g_pipelineThreadEnd = false;
   g_gpuCachePrunePending = false;
-  // See pipeline_thread_count: under D3D11 a build blocks the game thread's buffer and texture
-  // creation, so the seed waits until the app resumes background builds (in game, for the port).
   g_backgroundPipelinesPaused = webgpu::g_backendType == wgpu::BackendType::D3D11;
 
   g_pipelineLoadStart = std::chrono::steady_clock::now();
@@ -2030,8 +1929,6 @@ void shutdown_pipeline_cache() {
   g_pipelinesPerFrame = 0;
   g_gpuCachePrunePending = false;
   g_pipelines.clear();
-  // PrimedGun: as apply_pipeline_drop, or touch_pipeline would still report the last pipeline used
-  // before the shutdown as live after a re-initialization.
   g_lastPipelineRef = std::numeric_limits<PipelineRef>::max();
   g_pipelineQueue.clear();
   g_backgroundPipelineQueue.clear();
@@ -2067,16 +1964,6 @@ void set_background_pipelines_paused(bool paused) {
   }
 }
 
-// Releases the built pipelines no draw has looked up for `minIdle` frames. Their cache rows stay, so
-// the next draw that wants one rebuilds it. Draw thread, at frame start only.
-//
-// Why a pipeline in use is never released: every draw stamps its pipeline (find_pipeline,
-// touch_pipeline) with the frame it records in, and a draw reaches the render worker at most a few
-// frames later, where get_pipeline reads it. minIdle is at least MinEvictIdleFrames, well above the
-// frames in flight, so a pipeline a pending frame draws with was stamped within that window. A
-// reference kept across frames (the command processor's memo) goes through touch_pipeline, which
-// stamps it or reports it gone so the caller looks the config up again. Queued builds are not in
-// g_pipelines and are untouched; a build finishing later is stamped at insertion.
 static uint32_t evict_idle_pipelines(uint32_t minIdle, uint32_t* totalOut) {
   const uint32_t frameNow = g_pipelineFrame.load(std::memory_order_relaxed);
   uint32_t evicted = 0;
@@ -2100,11 +1987,9 @@ static void log_eviction(const char* reason, uint32_t minIdle) {
   uint32_t kept = 0;
   const uint32_t evicted = evict_idle_pipelines(minIdle, &kept);
 #if defined(__GLIBC__) || defined(__ANDROID__)
-  // Dawn and the driver free the pipelines' state into the malloc heap, which keeps the pages
-  // unless asked to give them back.
   if (evicted != 0) {
 #if defined(__ANDROID__)
-    mallopt(M_PURGE, 0); // bionic has no malloc_trim
+    mallopt(M_PURGE, 0);
 #else
     malloc_trim(0);
 #endif
@@ -2118,7 +2003,6 @@ void begin_pipeline_frame() {
     g_pipelinesPerFrame = 0;
   }
   const uint32_t frame = g_pipelineFrame.fetch_add(1, std::memory_order_relaxed) + 1;
-  // Each frame starts outside any area; the game sets the context while it draws one.
   g_pipelineContext.store(AURORA_PIPELINE_CONTEXT_FRONTEND, std::memory_order_relaxed);
   if (const uint32_t trim = g_pipelineTrimRequest.exchange(NoTrimRequest, std::memory_order_acq_rel);
       trim != NoTrimRequest) {
@@ -2141,9 +2025,6 @@ void note_skipped_draw() { g_skippedDraws.fetch_add(1, std::memory_order_relaxed
 bool get_pipeline(PipelineRef ref, wgpu::RenderPipeline& pipeline) {
   std::lock_guard guard{g_pipelineMutex};
   const auto it = g_pipelines.find(ref);
-  // A failed build stays cached as a null pipeline so it isn't retried every draw; report it as
-  // unavailable, or the caller binds null and Dawn invalidates the pass (other draws then render
-  // with stale state: wrong textures, black surfaces).
   if (it == g_pipelines.end() || !it->second.pipeline) {
     return false;
   }
@@ -2151,7 +2032,7 @@ bool get_pipeline(PipelineRef ref, wgpu::RenderPipeline& pipeline) {
   return true;
 }
 
-} // namespace aurora::gfx
+}
 
 extern "C" {
 void aurora_set_pipeline_eviction(uint32_t idleFrames) {
@@ -2171,7 +2052,6 @@ uint64_t aurora_pipeline_set_context(uint64_t context) {
   using namespace aurora::gfx;
   const uint64_t prev = g_pipelineContext.exchange(context, std::memory_order_relaxed);
   if (prev != context) {
-    // The same-pipeline shortcut skips recording; a new context must see its first lookup.
     g_lastPipelineRef = std::numeric_limits<PipelineRef>::max();
   }
   return prev;

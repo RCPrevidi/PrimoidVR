@@ -8,7 +8,7 @@
 class CElementGen;
 class CGenDescription;
 class CBomb : public CWeapon {
-  friend struct PortEntitySchema; // save-state field schema (platform/include/port_entity_schema.h)
+  friend struct PortEntitySchema;
 public:
   CBomb(TToken< CGenDescription > particle1, TToken< CGenDescription > particle2, TUniqueId uid,
         TAreaId aid, TUniqueId playerId, float f1, const CTransform4f& xf,
@@ -24,7 +24,6 @@ public:
   void AcceptScriptMsg(EScriptObjectMessage msg, TUniqueId sender, CStateManager& mgr) override;
   rstl::optional_object< CAABox > GetTouchBounds() const override;
   void UpdateLight(float dt, CStateManager& mgr);
-  // Remastered's third generator (BombAttract); its presence selects Remastered's think/render.
   void SetAttractEffect(TToken< CGenDescription > attract);
   void ThinkRemastered(float dt, CStateManager& mgr);
 
@@ -38,6 +37,10 @@ public:
   void SetFuseDisabled(bool disabled) { mDisableFuse = disabled; }
 
   void SetIsBeingDragged(bool isBeingDragged) { mBeingDragged = isBeingDragged; }
+
+#ifdef TARGET_PC
+  void PortSetEffectScale(float scale);
+#endif
 
 private:
   CVector3f mVelocity;
@@ -55,4 +58,4 @@ private:
   bool mDisableFuse : 1;
 };
 
-#endif // _CBOMB
+#endif

@@ -13,7 +13,6 @@ public:
 
   ~CPlasmaBeam() override;
 
-  // CGunWeapon
   void PostRenderGunFx(const CStateManager& mgr, const CTransform4f& xf) override;
   void UpdateGunFx(bool shotSmoke, float dt, const CStateManager& mgr,
                    const CTransform4f& xf) override;
@@ -51,10 +50,14 @@ private:
   float x234_fireShotDelay;
   float x238_lightingResetDelayTimer;
   TAreaId x23c_stateArea;
+#ifdef TARGET_PC
+  TCachedToken< CGenDescription > mPortHeatShimmer;
+  rstl::single_ptr< CElementGen > mPortHeatShimmerGen;
+#endif
 
   void ReInitVariables();
   void SetWorldLighting(CStateManager& mgr, TAreaId aid, float speed, float target);
 };
 CHECK_SIZEOF(CPlasmaBeam, 0x240)
 
-#endif // _CPLASMABEAM
+#endif
