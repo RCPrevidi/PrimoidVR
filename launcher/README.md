@@ -20,8 +20,7 @@ cmake --build build/vr
 ```
 
 `PrimedGun.exe` is built next to the game. The build then runs `windeployqt`,
-which copies Qt's DLLs and `platforms/`, and copies the cannon texture slots to
-`primedgun/cannon_textures`. `cmake --install` installs the same files.
+which copies Qt's DLLs and `platforms/`. `cmake --install` installs the same files.
 
 Qt's prebuilt `Qt6EntryPoint.lib` is compiled with `/GL`, which lld-link cannot
 read. The target therefore sets `qt_no_entrypoint` and links with
