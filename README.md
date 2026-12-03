@@ -34,6 +34,10 @@ randomizer, credits).
 
 Tested on a Ryzen 7 5800X3D + RTX 3090 with a Quest 3 over Virtual Desktop.
 
+**Standalone Meta Quest (test build):** the APK and its install kit are in the pre-release
+[v1.0.0-quest-test](https://github.com/RCPrevidi/PrimoidVR/releases/tag/v1.0.0-quest-test). It has not run on a
+headset yet; the Metroid Dread body is made once on a PC (see `README-Quest.txt` in the kit).
+
 ## Skills you unlock
 
 The new skills are locked at the start, like the rest of Samus's kit: each one opens when you pick up a Chozo item.
@@ -155,7 +159,8 @@ The release renames `metroid_prime_port.exe` to `primoid_vr.exe`; the game names
 exe it runs as, and the launcher starts whichever of the two it finds.
 
 Standalone Meta Quest: a test build is on the branch `primoid-vr-quest` (app id `org.primoidvr.quest`, installs
-beside PrimedGun; not yet tested on a headset). On the Quest, only the Metroid Dread body import is recommended; the
+beside PrimedGun; not yet tested on a headset), with the APK and the install kit in the pre-release
+[v1.0.0-quest-test](https://github.com/RCPrevidi/PrimoidVR/releases/tag/v1.0.0-quest-test). On the Quest, only the Metroid Dread body import is recommended; the
 Remastered imports are left out there. It builds as PrimedGun's Quest version does (`quest\Build-Quest.ps1`,
 see [README.PrimedGun.md](README.PrimedGun.md)). The body has to be imported on a PC with ASTC textures
 (`MP_REMASTERED_TEXTURE_FORMAT=astc`) and copied to the app's `mods` folder; the helmet, sword, laser and cannon_fx
