@@ -251,9 +251,6 @@ val syncPortAssets by tasks.registering(Sync::class) {
 // to PrimedGun.exe.
 val syncCannonTextures by tasks.registering(Sync::class) {
     into(generatedCannonAssets)
-    from(File(portRoot, "launcher/data/cannon_textures")) {
-        into("cannon_textures")
-    }
 }
 
 // The PC launcher's pictures, under names Android resources accept.
