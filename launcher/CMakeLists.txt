@@ -64,8 +64,7 @@ endif()
 add_dependencies(PrimedGun port_build_info)
 target_sources(PrimedGun PRIVATE "${PROJECT_BINARY_DIR}/generated/port_build_info.cpp")
 
-# Qt's DLLs and platform plugin, and PrimedGun's cannon texture slots (seeded
-# into the user folder on first start).
+# Qt's DLLs and platform plugin.
 if(WIN32 AND TARGET Qt6::windeployqt)
     add_custom_command(TARGET PrimedGun POST_BUILD
         COMMAND "$<TARGET_FILE:Qt6::windeployqt>" --release --no-translations
@@ -74,15 +73,8 @@ if(WIN32 AND TARGET Qt6::windeployqt)
         COMMENT "Copying the Qt runtime next to PrimedGun.exe"
         VERBATIM)
 endif()
-add_custom_command(TARGET PrimedGun POST_BUILD
-    COMMAND ${CMAKE_COMMAND} -E copy_directory
-        "${CMAKE_CURRENT_SOURCE_DIR}/data/cannon_textures"
-        "$<TARGET_FILE_DIR:PrimedGun>/primedgun/cannon_textures"
-    COMMENT "Copying PrimedGun's cannon textures next to PrimedGun.exe")
 
 install(TARGETS PrimedGun RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
-install(DIRECTORY data/cannon_textures/
-    DESTINATION ${CMAKE_INSTALL_BINDIR}/primedgun/cannon_textures)
 qt_generate_deploy_app_script(
     TARGET PrimedGun
     OUTPUT_SCRIPT primedgun_deploy_script
