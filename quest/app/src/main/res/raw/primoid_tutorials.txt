@@ -1,0 +1,221 @@
+# Buttons
+> The new moves need these buttons (Controller tab, "Use the Primoid VR buttons"). Right-handed.
+- Left trigger: lock on, scan, grapple. In the ball: Spider Ball.
+- Left grip: grab and hang. In the ball: ball camera.
+- Left stick: move. With the hand by your head: pick the visor.
+- Left stick click: tap for the Metroid form, hold 1 s to set your height.
+- X: map and logbook. Y: pause. Menu button: VR settings menu.
+- Right trigger: shoot, by how far you pull. In the ball: Spring Ball.
+- Right grip: jump. In the ball: Boost Ball.
+- Right stick: turn. Up: kick. Down: stomp. In the ball, up leaves the ball.
+- Right stick click: Morph Ball.
+- A: missile. In the ball: drop a bomb. B: beam select. In the ball: Power Bomb.
+
+# Skills you unlock
+> Each new skill opens when Samus collects an item of the game.
+- Morph Ball Boost: dash
+- Grapple Beam: left-hand grapple beam: catch an enemy and drag it to you
+- Morph Ball Bomb: bomb blast on a stomp
+- Wave Beam: charged Wave Beam blast on a kick
+- Space Jump Boots: double jump chained to wall grabs and wall kicks: grab, kick, jump forward, grab again, up a wall without end
+- Charge Beam: melee mace
+- From the start: Metroid DNA: the Metroid drain and the transformation
+- To open them all now: turn off "Skills unlock with the game's items" in the Nish's VR settings tab.
+
+# Two hands on the cannon
+> Grab the cannon with the left hand: faster autofire, a big charge, bigger missiles.
+1. Put the left hand on the cannon and hold the left grip a moment. The hand snaps onto the cannon and rides with it. A short tap does not grab.
+2. Faster autofire: with the grab held, the trigger's autofire runs 1.3 times faster, with every beam.
+3. Big charge: start a charge with one hand (pull Shoot all the way), then grab. The charge goes big the moment you grab and stays big until you fire it, even if the left hand lets go.
+- The big charge makes the charged shot bigger and stronger, and gives the mace ball more reach.
+- A missile or a charged shot kicks the cannon back. The held grip keeps the grab anyway, so the autofire carries on.
+- To let go: open the grip, or pull the controller away from the held hand.
+
+# Missiles and the cowl flaps
+> Three curved flaps on the VR body's cannon open, click round and spin as you fire missiles.
+1. Press A = a missile. Missiles are drawn larger, and larger still while two-handed (the impact too; the damage is unchanged).
+2. First missile: the flaps open. The next ones in a row: they click round a notch, then each missile spins them faster, and they coast down.
+3. A beam shot, or the game's own missile timeout, brakes and closes them.
+- Autofire and fire missiles between shots: the flaps stay open and spinning. The first shot after the autofire stops closes them.
+- The beam's tip particles hide while the flaps are open. The flaps glow in the beam's colour and brighten as the cannon heats up.
+- Prefer clicks to the free spin? Set fan_spin_from=0: every missile after the first clicks them round a notch.
+
+# The Shoot trigger: how far you pull
+> One trigger, four zones: a light pull fires once, a deeper pull autofires, a full pull charges.
+1. Under 20 % of the pull: nothing. 20 to 35 %: one shot for each pull.
+2. 35 to 90 %: autofire. It starts at 40 % of the full rate and speeds up the deeper you pull; at 90 % it fires as fast as the beam allows.
+3. About 97 % and up: the autofire stops and the charge starts. Ease off the trigger to fire the charged shot.
+- Every beam works this way. With both hands on the cannon the autofire is 1.3 times faster.
+- No Charge Beam yet: a full pull keeps autofiring at the full rate.
+- After a charged shot nothing fires on the way out; stay in the autofire zone a moment and the autofire comes back.
+- In the Metroid form with the Plasma Beam, the pull picks a sword instead.
+
+# Charge-ball mace
+! Unlocks with Charge Beam
+> A full charge is a melee weapon: swing the ball through things and keep the charge.
+1. Pull Shoot all the way and keep it there until the charge is full.
+2. Swing the charge ball through an enemy. The charged shot bursts on it, and the charge stays. Walking or snap-turning into the enemy counts as a swing.
+3. Two hands on the cannon = the big ball: more reach and damage.
+- The enemy gets the burst and a push at once, the damage a moment later: the beam's charged shot.
+- The hit flings it away: pirates far, small enemies a little less, big ones barely, the boss-bar enemy not at all. A flung enemy is frozen until just after it lands.
+- Killed in a fling, it goes limp: a ragdoll that tumbles, comes to rest and fades. Bosses and frozen enemies do not. Throws and the big plasma blade work the same.
+- The ball also bursts on walls and floors, and breaks crates and other breakable things it touches.
+
+# Ground smash
+> Land on a full charge with the cannon pointing down and it smashes into the floor.
+1. Pull Shoot all the way and keep it there until the charge is full.
+2. Jump (right grip) or drop off a ledge: a real fall, not a hop.
+3. Land with the cannon pointing down. The charge bursts on the floor and is spent.
+- A burst much bigger and stronger than a charged shot, bigger still while the left hand holds the cannon.
+- Samus is never hurt by her own blast.
+- No full charge, too short a fall, or the cannon too far from straight down: a normal landing.
+
+# Lasso, then grab and drain
+! Unlocks with Grapple Beam
+> The grapple beam from your palm catches an enemy and reels it in. Keep squeezing to keep it.
+1. Hold the left trigger (Lock) and squeeze the left grip a moment. The beam fires from the palm, aimed with the palm. The locked enemy wins when it is inside the cone.
+2. The catch is shocked and dragged toward you.
+3. Keep the grip squeezed: it keeps reeling until the catch reaches you, then it is grabbed without a new squeeze. Small = in your hand, big = you hang on it. The drain starts.
+- Open the grip during the drag and the catch is pulled part of the way, then let go.
+- A wall in the way, a snag, or reeling too long: it lets go. No grab at a distance, and never the enemy that owns the boss bar.
+
+# The drain
+! Open from the start
+> An enemy you hold is drained through your palm: its health becomes your energy.
+1. Grab an enemy: lasso it and keep the left grip squeezed, or clamp your palm on it.
+2. Keep the grip squeezed. The spiral runs from the palm into the enemy until it dies or you let go.
+3. Watch the helmet HUD: energy climbs, and the energy bar fills with Metroid DNA.
+- It hurts the enemy steadily and shocks enemies that can be shocked. Its lost health comes back to you as energy, many times over, with a pulse in the left hand.
+- Never the enemy that owns the boss bar. The other enemies in a boss fight can be drained.
+- Each enemy drained to death adds a big step to the Metroid DNA bar.
+
+# Grab, climb, hang, throw
+> Away from the cannon, the left grip clamps your palm onto whatever it touches.
+1. Squeeze the left grip with the palm on (or near) a wall, a ledge, a platform or an enemy. One clamp per squeeze.
+2. Scenery or a big enemy: you hang there. Move your arm to pull yourself around. Let go while moving and you are flung with the arm's momentum. Jump lets go with a jump.
+3. Small enemy: it follows your hand. Let go fast and it is thrown; it and what it hits take damage.
+- A held or hung-on enemy freezes: no animation, AI or bite. A thrown one stays frozen until just after it hits something; if the throw kills it, it goes limp.
+- After a fling the grab is locked until you fall back below where the hang began: no climbing a wall on flings. A tick in the left hand says it is ready. The way up is the wall kick.
+- Hanging never gives a jump back: Jump lets go with a jump you still have.
+
+# Wall kick, and the climb chain
+! Unlocks with Space Jump Boots
+> Hang on a wall, kick off it, space jump, grab the next wall: up a shaft without end.
+1. Hang on a wall: squeeze the left grip with the palm on it.
+2. Kick (right stick up) with the foot touching the wall. The hand lets go and Samus launches up and away from the wall, higher than a double jump.
+3. In the air the double jump is still yours: press Jump toward the next wall.
+4. Squeeze the left grip on it: the grab is ready again a moment after the kick. Kick again and keep climbing.
+- The foot must touch the wall. A floor or a ceiling does not count; hanging on an enemy gives a normal kick.
+- The double jump stays open for the whole flight, until you use it, land or grab again.
+
+# Bubble shield
+> Grab the floor while standing and a sphere round you bounces every enemy shot.
+1. Stand on the ground. Reach down and squeeze the left grip with the hand low, near the floor.
+2. The sphere rises round you in place of a climb grab. It stays up for as long as the grip is held, and it walks with you.
+3. Open the grip and it drops.
+- Every enemy shot bounces off it. Elite and Omega Pirate grenades burst on it, harmless.
+- You walk slower while it is up.
+- In the air the same squeeze is a climb grab (a ledge). On the ground a hold higher up (a wall) still clamps.
+
+# Kick
+! The wave blast unlocks with Wave Beam
+> A forward kick on the right stick: a Wave blast on contact, a homing dash at a locked enemy.
+1. Push the right stick up: a forward kick with the right leg. It follows your head's pitch, down or up.
+2. Wave blast: where the foot touches an enemy, else a box, else a wall or the floor, a Wave charged shot bursts. A kick into thin air makes none.
+3. Homing dash kick: lock an enemy with the left trigger, then kick. If it is out of reach but not far, Samus flies at it with the dash's glow and kicks when she arrives.
+- The kick hits like a Plasma Beam shot and pushes hard.
+- Every enemy a dashed kick hits is flung, farther the longer she flew. Samus takes no damage while she flies.
+- Nothing locked, or the locked enemy too far: she kicks where she stands. Hanging on a wall with the foot on it: the wall kick.
+
+# Stomp
+! The bomb blast unlocks with Morph Ball Bomb
+> A right-foot stomp on the right stick. Every stomp drops a real Morph Ball bomb at the foot.
+1. Push the right stick down: a stomp with the right foot.
+2. On the ground the foot comes down at once. In the air Samus drops fast and stomps when she lands.
+3. A Morph Ball bomb goes off at the foot, with the bomb's own explosion and sound.
+- On the ground and after short drops: a small bomb that does less damage.
+- From higher drops it grows with the fall, size and damage alike, up to a full Morph Ball bomb.
+- It is a Bomb weapon, so things only bombs affect react. Standing Samus is never bomb-jumped.
+
+# Dash and orbit dash
+! Unlocks with Morph Ball Boost
+> A Dread-style dash on a two-hand chord, and a swing round a locked enemy.
+1. Hold the left grip.
+2. Press Jump (right grip). Samus dashes a short burst the way she is moving: her own motion if she is moving, else where the stick points, else forward.
+3. Orbit dash: lock an enemy and dash mostly sideways. She swings round the target and ends up on its far side.
+- Samus takes no damage while dashing and for a moment after. A short wait between dashes.
+- While the left hand hangs on something or grapples, the same press is a plain jump.
+- The dash leaves a cyan glow; dash_glow_r / _g / _b set its colour.
+
+# Metroid form: the bar and the toggle
+! Open from the start
+> Drained enemies fill a Metroid DNA bar. A full bar makes her Metroid Samus for a while.
+1. Drain enemies. The helmet HUD's energy bar is the DNA bar: it fills as you drain, a big step for each enemy drained to death. Full, it pulses.
+2. Tap the left stick click: a short click, sent when you let go. Samus transforms, with a burst at her feet. The bar drains while she stays transformed.
+3. Tap again to turn back. The rest of the bar is kept, but transforming always needs a full bar. An enemy drained to death in the form refills it.
+- With metroid_free=1 the tap transforms at any bar level, and the form lasts until you tap again (the bar does not drain). Handy for trying the form out.
+- Holding the same click 1 s sets your height instead of transforming.
+- The bar is not saved: a load, a death or a restart empties it.
+
+# Metroid form: what changes
+> The suit, the HUD, the Power Beam and a Phazon aura, all at the tap.
+- Suit. Samus wears the Phazon Suit slot, which is Dread's Metroid Suit with its organic arm. Shots come from the body's own cannon.
+- Blood-red HUD. The print, the energy bar, the glass edge glow and the combat ring turn red in every visor.
+- Red helmet lights. The helmet's cyan lights go red too, only while transformed.
+- Phazon Beam. It takes the Power Beam's place. Pick another beam as usual; picking Power brings the Phazon Beam back. It fires as the game's own Phazon stream.
+- Phazon aura. Prime's shimmering Phazon Suit glow round your VR body, in the normal visors.
+- Burst. The beam's charged shot goes off at her feet as she transforms, with no damage.
+
+# Metroid form: the shots
+> In the form every Ice, Wave or Plasma shot is a charged shot, sized by how you pull.
+1. Light pull of Shoot: one small charged shot.
+2. Deeper pull (the autofire zone): a stream of small charged shots.
+3. Full pull: the charge keeps growing, far past a normal full charge, until you ease off.
+4. Two hands on the cannon in the autofire zone: full charged shots, stronger still, at a steady pace.
+- The Phazon Beam (in the Power slot) ignores these rules and fires its own stream.
+- With the Plasma Beam the pull picks the small or the big sword instead.
+
+# Metroid form: the plasma swords
+> With the Plasma Beam in the form, how far you pull Shoot picks the sword.
+1. Transform and pick the Plasma Beam.
+2. Pull Shoot under 70 % and hold it: after a moment the small blade grows from the cannon, a flat plasma beam to the first wall. One hand or two. No autofire behind it.
+3. Pull 70 % or more: the big blade, a 3D magenta plasma sword, with big charged shots firing behind it. It reaches to the nearest wall or shut door, however far away.
+4. Ease off and the big blade shrinks back to the small one; let go and the sword is gone.
+- The big blade flings what it touches away; the small one only nudges.
+- An enemy killed in the big blade's fling goes limp.
+- The Metroid DNA bar drains faster while a sword is out.
+
+# The thermal visor's heat look
+> A clean picture, a warm Samus, a cannon that heats as it fires, the Ice Beam's cold reversal.
+1. Pick the thermal visor: left hand by your head, then the left stick. The picture is the GameCube thermal look without its noise and pixel wobble.
+2. Look at your arm. Samus reads warm. The cannon holds idle heat in its glow areas and gets hotter toward the muzzle.
+3. Fire. The cannon heats with every shot, exactly as its glow does, and cools back quickly.
+4. Equip the Ice Beam: the polarity flips. Samus and the cannon go ultra cold.
+- vr_thermal_clean=1 removes the GameCube noise and pixel wobble; the purple and the hot colours stay.
+- cannon_thermal_cold=0 draws the body in its own colours in thermal, without the heat look.
+
+# Visor rings
+> The aim ring of each visor follows the radar's toggle, and always shows on a locked enemy.
+1. Combat visor: the X-ray visor's spinning ring, cloned in the HUD colour. It follows the cannon's aim point, or the next target, and sizes with distance.
+2. Put the left hand by your head (the visor sphere). The rings fade in with the radar and the minimap.
+3. Press the left grip there to pin all of them on, or off; the HUD blinks to confirm. That press grabs nothing.
+4. Lock an enemy with the left trigger: in the X-ray and thermal visors the ring is drawn at full strength on the locked enemy.
+- The scan visor's lines and box are not part of the toggle.
+- visor_rings_toggle=0 keeps the X-ray ring and the thermal reticle always on, as in the original game.
+
+# Helmet HUD: radar, threat, glow, cracks
+> The helmet's glass HUD: the radar on demand, an enemy count, and the damage you take.
+1. Radar zone. The radar and the minimap show only while the left hand is in the visor sphere by your head. The left grip there pins them on or off; the HUD blinks to confirm.
+2. Threat bar. One pip for each living enemy in the room; it dials down as you clear the room. Near lava or heat it shows the higher of the two. More enemies than pips: a full bar, the top pip blinks.
+3. Glass edge glow. It rests dimmed and flares with each enemy hit, stacking. Heat, lava, poison water and Phazon raise it slowly.
+4. Visor cracks. White frosted cracks grow from the visor's sides toward the centre as your energy drops.
+- Only the edge glow reacts to hits; the HUD's numbers and bars keep their brightness.
+- Pick the helmet in the launcher; OFF there brings the game's own HUD back.
+
+# Smaller things worth knowing
+- Laser pointer + flashlight: Hold Lock (left trigger) with nothing locked: a laser along the shot's aim, and a cyan-white spotlight at the cannon's tip. On a lock the laser hides and the tracking ring takes over; the flashlight stays on.
+- Punch: Swing the left hand or the cannon into an enemy fast and it is shoved. Faster hurts; a hard swing is a full shot (the cannon a Plasma shot, the hand a Power shot). Walking into an enemy does not count.
+- Stagger: A beam hit freezes a small or medium enemy for a split second: no animation, AI or bite. Only Power Beam hits renew it, so Power autofire slows a pirate right down. Made so you can grab an enemy without a bite.
+- Wall ricochet: Some energy shots, yours and the enemies', bounce once off the first wall they hit, as a blast shield bounces a beam. Missiles and bombs do not.
+- Cannon glow: The body cannon's glow strips take the equipped beam's colour and brighten the more you fire, then fade back. The Power Beam keeps the suit's own green.
+- Collisions: The drawn cannon and left hand stop at walls, enemies, each other and her legs; fingers close only until they touch. A full charge ball bounces the cannon off what it hits.

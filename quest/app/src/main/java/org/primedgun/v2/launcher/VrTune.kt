@@ -82,6 +82,8 @@ class VrTuneFile(val file: File, builtIn: String) {
 
     fun raw(key: String): String? = values[key]
 
+    fun effective(key: String): String? = values[key] ?: builtInValues[key]
+
     /** A null value removes the key, so the game uses its built-in value. Returns the error, or null. */
     fun apply(changes: Map<String, String?>): String? {
         if (!load()) return "cannot read ${file.path}"

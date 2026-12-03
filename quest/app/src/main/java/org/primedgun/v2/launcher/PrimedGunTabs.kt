@@ -27,6 +27,7 @@ object PrimedGunTabs {
         VR_SETTINGS(R.string.primedgun_tab_vr_settings),
         CANNON_TEXTURES(R.string.primedgun_tab_cannon_textures),
         LAYOUT(R.string.primedgun_tab_layout),
+        TUTORIALS(R.string.primedgun_tab_tutorials),
         PORT_CONFIG(R.string.primedgun_tab_port_config),
         ABOUT(R.string.primedgun_tab_about)
     }
@@ -39,7 +40,7 @@ object PrimedGunTabs {
         Tab.CONTROLLER -> controllerItems(context)
         Tab.CALIBRATION -> calibrationItems(context)
         Tab.PORT_CONFIG -> portConfigItems(context)
-        Tab.SETUP, Tab.VR_SETTINGS, Tab.CANNON_TEXTURES, Tab.LAYOUT, Tab.ABOUT -> emptyList()
+        Tab.SETUP, Tab.VR_SETTINGS, Tab.TUTORIALS, Tab.CANNON_TEXTURES, Tab.LAYOUT, Tab.ABOUT -> emptyList()
     }
 
     // PrimedGun's Reset Controller (launcher/ui/controller_tab.cpp).
@@ -73,6 +74,8 @@ object PrimedGunTabs {
     )
 
     private fun controllerItems(context: Context): List<PrimedGunItem> = buildList {
+        add(PrimedGunItem.Action(context.getString(R.string.primedgun_primoid_layout)) { PrimoidLayout.apply() })
+        add(PrimedGunItem.Note(context.getString(R.string.primedgun_primoid_layout_note)))
         add(PrimedGunItem.Action("Customize controller layout") { ControllerLayoutDialog.show(context) })
         add(PrimedGunItem.Switch("Use custom controller layout", refreshes = true,
             get = { LauncherSettings.bool("vr_custom_layout_enabled") },
@@ -220,6 +223,14 @@ object PrimedGunTabs {
         add(header(context, R.string.primedgun_section_presets))
         add(PrimedGunItem.Action(context.getString(R.string.primedgun_preset_default_arm)) {
             LauncherSettings.reset(*OFFSET_KEYS)
+        })
+        add(PrimedGunItem.Action(context.getString(R.string.primedgun_preset_nish)) {
+            LauncherSettings.setFloat("vr_model_offset_x", 0.0f)
+            LauncherSettings.setFloat("vr_model_offset_y", -0.38f)
+            LauncherSettings.setFloat("vr_model_offset_z", 0.07f)
+            LauncherSettings.setFloat("vr_rot_offset_x", 0.0f)
+            LauncherSettings.setFloat("vr_rot_offset_y", 0.0f)
+            LauncherSettings.setFloat("vr_rot_offset_z", -55.0f)
         })
         add(PrimedGunItem.Action(context.getString(R.string.primedgun_preset_samus_arm)) {
             // PrimedGun's Samus arm (platform/vr/vr_settings.cpp ApplyVrSamusArmPreset).

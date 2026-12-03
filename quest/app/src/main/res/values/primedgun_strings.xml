@@ -354,6 +354,13 @@
     <string name="primedgun_about_native_port_text">• PrimedGun v2 runs on a native build of the Metroid Prime decompilation (PrimeDecomp), through Odran\'s MetroidPrimePort, drawn by Aurora.\n\n• Its OpenXR stereo rendering, head tracking and PrimedGun controls build on the OpenXR work from Wiicompiled VR.</string>
     <string name="primedgun_check_updates">Check for updates...</string>
 
+    <string name="primedgun_tab_tutorials">Tutorials</string>
+    <string name="primedgun_tutorials_jump">Go to a move</string>
+    <string name="primedgun_primoid_layout">Use the Primoid VR buttons</string>
+    <string name="primedgun_primoid_layout_note">Dash, kick, stomp and the Metroid form only work with these buttons. The Layout tab shows them.</string>
+    <string name="primedgun_primoid_layout_offer">The new moves (dash, kick, stomp, the Metroid form) only work with Primoid VR\'s own button layout. Switch to it now?\n\nYou can change it later in the Controller tab.</string>
+    <string name="primedgun_primoid_layout_keep">Keep my buttons</string>
+    <string name="primedgun_preset_nish">Nish\'s cannon (Dread body)</string>
     <string name="primedgun_tab_vr_settings">Nish\'s VR settings</string>
     <string name="primedgun_vr_search">Search settings</string>
     <string name="primedgun_vr_sections">Sections</string>

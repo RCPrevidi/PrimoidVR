@@ -159,6 +159,7 @@ class LauncherActivity : AppCompatActivity() {
         delegate.localNightMode = AppCompatDelegate.MODE_NIGHT_YES
         super.onCreate(savedInstanceState)
 
+        val freshInstall = !QuestStorage.settingsFile(this).isFile
         val settingsReadable = ensureInitialized(this)
         DiscCopy.discardStalePartial(this)
 
@@ -174,12 +175,41 @@ class LauncherActivity : AppCompatActivity() {
         binding.mainResetAll.setOnClickListener { confirmResetAll() }
         binding.mainSaveSettings.setOnClickListener { saveSettings(showResult = true) }
 
+        if (settingsReadable) offerPrimoidLayout(freshInstall)
         if (!settingsReadable) {
             showMessage(
                 R.string.primedgun_error,
                 getString(R.string.primedgun_settings_unreadable, QuestStorage.settingsFile(this).path)
             )
         }
+    }
+
+    /** A new install gets Primoid VR's buttons; a player who already has settings is asked, once. */
+    private fun offerPrimoidLayout(freshInstall: Boolean) {
+        val prefs = getSharedPreferences("primoid", MODE_PRIVATE)
+        if (prefs.getBoolean("layout_offered", false) || gamePid() != null) return
+        if (LauncherSettings.bool("vr_custom_layout_enabled") || !LauncherSettings.bool("vr_use_right_hand")) {
+            prefs.edit().putBoolean("layout_offered", true).apply()
+            return
+        }
+        val use = {
+            PrimoidLayout.apply()
+            if (saveSettings(showResult = false)) prefs.edit().putBoolean("layout_offered", true).apply()
+            refreshVisibleTab()
+        }
+        if (freshInstall) {
+            use()
+            return
+        }
+        MaterialAlertDialogBuilder(this)
+            .setTitle(R.string.primedgun_primoid_layout)
+            .setMessage(R.string.primedgun_primoid_layout_offer)
+            .setCancelable(false)
+            .setPositiveButton(R.string.primedgun_yes) { _, _ -> use() }
+            .setNegativeButton(R.string.primedgun_primoid_layout_keep) { _, _ ->
+                prefs.edit().putBoolean("layout_offered", true).apply()
+            }
+            .show()
     }
 
     override fun onStart() {
@@ -517,6 +547,7 @@ class LauncherActivity : AppCompatActivity() {
         PrimedGunTabs.Tab.CANNON_TEXTURES -> PrimedGunCannonTexturesFragment()
         PrimedGunTabs.Tab.LAYOUT -> PrimedGunLayoutFragment()
         PrimedGunTabs.Tab.VR_SETTINGS -> PrimedGunVrSettingsFragment()
+        PrimedGunTabs.Tab.TUTORIALS -> PrimedGunTutorialsFragment()
         PrimedGunTabs.Tab.ABOUT -> PrimedGunAboutFragment()
         PrimedGunTabs.Tab.CONTROLLER,
         PrimedGunTabs.Tab.CALIBRATION,
