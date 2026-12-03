@@ -5,8 +5,8 @@
      where the two v2 launchers do the same thing, PrimedGun's where v2 does what it did. -->
 <resources>
     <string name="primedgun_title">PrimedGun</string>
-    <string name="primedgun_window_title">PrimedGun %1$s</string>
-    <string name="primedgun_credit">By Nobbie and iChris4   %1$s</string>
+    <string name="primedgun_window_title">Primoid VR %1$s</string>
+    <string name="primedgun_credit">By Nobbie, iChris4 and Nishirasu   %1$s</string>
     <!-- launcher/ui/tab_context.cpp TagFor: a setting the game saves but does not use yet. -->
     <string name="primedgun_not_active_yet">not active yet</string>
 
@@ -68,7 +68,7 @@
     <string name="primedgun_show_last_log">Last Run Log</string>
     <string name="primedgun_forget_game">Remove Game Copy (%1$.1f GB)</string>
     <string name="primedgun_forget_game_confirmation">Remove PrimedGun\'s copy of the game disc? Select Game copies it in again. Saves and settings are kept.</string>
-    <string name="primedgun_user_folder_message">PrimedGun keeps its settings, memory card, texture packs and logs in:\n%1$s\n\nFrom a computer over USB, this is Android/data/org.primedgun.v2/files on the headset.</string>
+    <string name="primedgun_user_folder_message">PrimedGun keeps its settings, memory card, texture packs and logs in:\n%1$s\n\nFrom a computer over USB, this is Android/data/org.primoidvr.quest/files on the headset.</string>
     <string name="primedgun_card_folder_message">The memory card is the GCI folder:\n%1$s\n\nSaves an import replaced are kept in its _replaced folder.</string>
     <string name="primedgun_last_log_title">Last run (%1$s)</string>
     <string name="primedgun_no_log">No log yet: it is written while the game runs.</string>
@@ -332,8 +332,8 @@
     <string name="primedgun_diagnostics_logging_note">[xr-diag] timings in the log. They cost throughput; leave off to compare performance.</string>
 
     <!-- About tab: keep credits in step with launcher/ui/about_tab.cpp. -->
-    <string name="primedgun_section_about">PrimedGun</string>
-    <string name="primedgun_about_summary">Metroid Prime as a native VR game, built on the Metroid Prime decompilation\'s native port.</string>
+    <string name="primedgun_section_about">Primoid VR</string>
+    <string name="primedgun_about_summary">Metroid Prime as a native VR game, built on the Metroid Prime decompilation\'s native port. Primoid VR is a fork of PrimedGun with new VR moves, a first-person body and a helmet HUD.</string>
     <string name="primedgun_about_version">Version: %1$s</string>
     <string name="primedgun_about_build">Build: %1$s, revision %2$s</string>
     <string name="primedgun_about_game">Supported game: Metroid Prime USA 1.00/1.01/1.02 (GM8E01) or PAL (GM8P01, experimental), revision 0</string>
@@ -353,4 +353,30 @@
     <string name="primedgun_section_native_port">Native Port</string>
     <string name="primedgun_about_native_port_text">• PrimedGun v2 runs on a native build of the Metroid Prime decompilation (PrimeDecomp), through Odran\'s MetroidPrimePort, drawn by Aurora.\n\n• Its OpenXR stereo rendering, head tracking and PrimedGun controls build on the OpenXR work from Wiicompiled VR.</string>
     <string name="primedgun_check_updates">Check for updates...</string>
+
+    <string name="primedgun_tab_vr_settings">Nish\'s VR settings</string>
+    <string name="primedgun_vr_search">Search settings</string>
+    <string name="primedgun_vr_sections">Sections</string>
+    <string name="primedgun_vr_reset_all">Reset all VR settings</string>
+    <string name="primedgun_vr_reset_section">Reset \"%1$s\"</string>
+    <string name="primedgun_vr_reset_message">Put these settings back to the game\'s built-in values?</string>
+    <string name="primedgun_vr_note">Saved as you change them; the running game picks changes up within half a second.</string>
+    <string name="primedgun_vr_saved">Saved: %1$s</string>
+    <string name="primedgun_vr_save_failed">Could not save: %1$s</string>
+    <string name="primedgun_vr_unreadable">This file cannot be read, so changes cannot be saved: %1$s</string>
+    <string name="primedgun_vr_no_match">No setting matches the search.</string>
+    <string name="primedgun_vr_suit">Samus suit override</string>
+    <string name="primedgun_vr_suit_note">The Dread suit Samus wears in every suit. Needs the Dread body. Applies at the next start.</string>
+    <string name="primedgun_vr_suit_locked">Samus suit override: close the game to change it.</string>
+    <string name="primedgun_vr_helmet">Helmet</string>
+    <string name="primedgun_vr_helmet_off">Off (the game\'s own visor HUD)</string>
+    <string name="primedgun_vr_helmet_missing">The helmet art is not installed. It comes with the install kit.</string>
+    <string-array name="primedgun_vr_suit_labels">
+        <item>Off (Power and Varia swapped)</item>
+        <item>Off (as imported)</item>
+        <item>Dread Power Suit</item>
+        <item>Dread Varia Suit</item>
+        <item>Dread Gravity Suit</item>
+        <item>Dread Metroid Suit</item>
+    </string-array>
 </resources>

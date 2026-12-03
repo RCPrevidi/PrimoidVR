@@ -442,7 +442,7 @@ class LauncherActivity : AppCompatActivity() {
             "1. Extract your Metroid Prime texture pack ZIP/7z on your computer. Keep the PNG/DDS files' " +
             "original texture filenames (usually tex1_...). No ISO patch is needed.\n\n" +
             "2. Launch PrimedGun once. Use Show Texture Pack Folder to create user_textures if it is missing, " +
-            "or create a folder named exactly user_textures inside Android/data/org.primedgun.v2/files.\n\n" +
+            "or create a folder named exactly user_textures inside Android/data/${packageName}/files.\n\n" +
             "Your texture folder:\n${folder.path}\n\n" +
             "3. Connect the Quest to your computer and allow file access. Copy the extracted textures into " +
             "that folder. A subfolder such as My HD Pack is fine; subfolders are scanned automatically. " +
@@ -516,6 +516,7 @@ class LauncherActivity : AppCompatActivity() {
         PrimedGunTabs.Tab.SETUP -> PrimedGunSetupFragment()
         PrimedGunTabs.Tab.CANNON_TEXTURES -> PrimedGunCannonTexturesFragment()
         PrimedGunTabs.Tab.LAYOUT -> PrimedGunLayoutFragment()
+        PrimedGunTabs.Tab.VR_SETTINGS -> PrimedGunVrSettingsFragment()
         PrimedGunTabs.Tab.ABOUT -> PrimedGunAboutFragment()
         PrimedGunTabs.Tab.CONTROLLER,
         PrimedGunTabs.Tab.CALIBRATION,

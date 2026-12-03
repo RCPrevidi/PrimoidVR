@@ -44,6 +44,12 @@ object LauncherNative {
     /** Writes [key] alone; returns the error, or "". */
     @JvmStatic external fun saveKey(key: String): String
 
+    @JvmStatic external fun tuneSections(): Array<String>
+
+    @JvmStatic external fun tuneKeys(): Array<String>
+
+    @JvmStatic external fun tuneBaseline(): String
+
     @JvmStatic external fun isSupportedDiscName(name: String): Boolean
 
     /** check|gameId|revision for the first [length] bytes of a disc image. */

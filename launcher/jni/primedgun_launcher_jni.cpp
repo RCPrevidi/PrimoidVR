@@ -49,6 +49,30 @@ struct LauncherState {
   std::string knownText;
 };
 
+struct TuneKeyInfo {
+  int section;
+  const char* key;
+  const char* label;
+  char kind;
+  double min;
+  double max;
+  double step;
+  bool hasDefault;
+  double def;
+  const char* defText;
+  const char* choices;
+  const char* sourceTip;
+};
+
+#include "../ui/nish_vr_keys.inc"
+#include "port_vr_tune_baseline.inc"
+
+std::string TuneField(const char* text) {
+  std::string out = text != nullptr ? text : "";
+  std::replace_if(out.begin(), out.end(), [](char c) { return c == '\t' || c == '\n' || c == '\r'; }, ' ');
+  return out;
+}
+
 std::mutex gLock;
 LauncherState gState;
 
@@ -371,6 +395,29 @@ LAUNCHER_JNI(jstring, saveKey)(JNIEnv* env, jclass, jstring key) {
     return ToJava(env, SaveLocked(FromJava(env, key)));
   });
 }
+
+LAUNCHER_JNI(jobjectArray, tuneSections)(JNIEnv* env, jclass) {
+  return ToJavaArray(env, std::vector<std::string>(std::begin(kTuneSections), std::end(kTuneSections)));
+}
+
+LAUNCHER_JNI(jobjectArray, tuneKeys)(JNIEnv* env, jclass) {
+  std::vector<std::string> rows;
+  for (const TuneKeyInfo& info : kTuneKeys) {
+    std::string row = std::to_string(info.section);
+    row += '\t' + TuneField(info.key) + '\t' + TuneField(info.label) + '\t';
+    row += info.kind;
+    row += '\t' + FormatFloat(static_cast<float>(info.min)) + '\t' + FormatFloat(static_cast<float>(info.max)) +
+           '\t' + FormatFloat(static_cast<float>(info.step)) + '\t';
+    row += info.defText != nullptr ? TuneField(info.defText)
+           : info.hasDefault       ? FormatFloat(static_cast<float>(info.def))
+                                   : std::string();
+    row += '\t' + TuneField(info.choices) + '\t' + TuneField(info.sourceTip);
+    rows.push_back(std::move(row));
+  }
+  return ToJavaArray(env, rows);
+}
+
+LAUNCHER_JNI(jstring, tuneBaseline)(JNIEnv* env, jclass) { return ToJava(env, kPortVrTuneBaseline); }
 
 // --- disc --------------------------------------------------------------------
 

@@ -24,6 +24,7 @@ object PrimedGunTabs {
         SETUP(R.string.primedgun_tab_setup),
         CONTROLLER(R.string.primedgun_tab_controller),
         CALIBRATION(R.string.primedgun_tab_calibration),
+        VR_SETTINGS(R.string.primedgun_tab_vr_settings),
         CANNON_TEXTURES(R.string.primedgun_tab_cannon_textures),
         LAYOUT(R.string.primedgun_tab_layout),
         PORT_CONFIG(R.string.primedgun_tab_port_config),
@@ -38,7 +39,7 @@ object PrimedGunTabs {
         Tab.CONTROLLER -> controllerItems(context)
         Tab.CALIBRATION -> calibrationItems(context)
         Tab.PORT_CONFIG -> portConfigItems(context)
-        Tab.SETUP, Tab.CANNON_TEXTURES, Tab.LAYOUT, Tab.ABOUT -> emptyList()
+        Tab.SETUP, Tab.VR_SETTINGS, Tab.CANNON_TEXTURES, Tab.LAYOUT, Tab.ABOUT -> emptyList()
     }
 
     // PrimedGun's Reset Controller (launcher/ui/controller_tab.cpp).

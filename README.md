@@ -11,8 +11,12 @@ skills, a 3D helmet with its own HUD, and a set of rendering fixes for the Remas
 > PrimedGun authors. Please report Primoid VR problems here, not to those projects.
 
 **No game content is included.** You need your own copy of the game: the port reads it from your own disc image.
-The optional Remastered models and the first-person body are imported on your PC from your own Metroid Prime
-Remastered and Metroid Dread files. Nothing from those games is in this repository or in any release built from it.
+The Remastered models and the first-person body are imported on your PC from your own Metroid Prime Remastered and
+Metroid Dread files. Nothing from those games is in this repository or in any release built from it.
+
+**Recommended: the full package.** Both imports are optional, but Primoid VR was built and tested around them: the
+body is Metroid Dread's Samus, and most of the VR rendering fixes are for the Remastered models. Import both for the
+ultimate Samus experience. (The standalone Quest test build is meant for the Metroid Dread body only.)
 
 The original PrimedGun README is kept as [README.PrimedGun.md](README.PrimedGun.md) (building, saves, disc images,
 randomizer, credits).
@@ -21,14 +25,18 @@ randomizer, credits).
 
 1. Download the release zip, extract the whole folder, and start **`Primoid VR.cmd`** (it opens the launcher,
    `PrimedGun.exe`, with the settings folder next to it).
-2. **Setup** tab: pick your Metroid Prime disc image (USA 1.00 / 1.01 / 1.02; PAL experimental). For the Remastered
-   models and the body, also pick your Metroid Prime Remastered and Metroid Dread files and your own `prod.keys`,
+2. **Setup** tab: pick your Metroid Prime disc image (USA 1.00 / 1.01 / 1.02; PAL experimental). For the full
+   package (recommended), also pick your Metroid Prime Remastered and Metroid Dread files and your own `prod.keys`,
    then press the import buttons. The imports are written to `user\mods` and stay on your PC.
 3. Start your OpenXR runtime (developed on Meta Quest 3 through Virtual Desktop; SteamVR works too), then **Play**.
 4. The **Tutorials** tab shows every move with its controls. **Layout** lists the bindings, **Nish's VR settings**
    lists every tuning key.
 
 Tested on a Ryzen 7 5800X3D + RTX 3090 with a Quest 3 over Virtual Desktop.
+
+**Standalone Meta Quest (test build):** the APK and its install kit are in the pre-release
+[v1.0.1-quest-test](https://github.com/RCPrevidi/PrimoidVR/releases/tag/v1.0.1-quest-test). It has not run on a
+headset yet; the Metroid Dread body is made once on a PC (see `README-Quest.txt` in the kit).
 
 ## Skills you unlock
 
@@ -151,7 +159,9 @@ The release renames `metroid_prime_port.exe` to `primoid_vr.exe`; the game names
 exe it runs as, and the launcher starts whichever of the two it finds.
 
 Standalone Meta Quest: a test build is on the branch `primoid-vr-quest` (app id `org.primoidvr.quest`, installs
-beside PrimedGun; not yet tested on a headset). It builds as PrimedGun's Quest version does (`quest\Build-Quest.ps1`,
+beside PrimedGun; not yet tested on a headset), with the APK and the install kit in the pre-release
+[v1.0.1-quest-test](https://github.com/RCPrevidi/PrimoidVR/releases/tag/v1.0.1-quest-test). On the Quest, only the Metroid Dread body import is recommended; the
+Remastered imports are left out there. It builds as PrimedGun's Quest version does (`quest\Build-Quest.ps1`,
 see [README.PrimedGun.md](README.PrimedGun.md)). The body has to be imported on a PC with ASTC textures
 (`MP_REMASTERED_TEXTURE_FORMAT=astc`) and copied to the app's `mods` folder; the helmet, sword, laser and cannon_fx
 art folders go in the app's user folder (`Android/data/org.primoidvr.quest/files`).
