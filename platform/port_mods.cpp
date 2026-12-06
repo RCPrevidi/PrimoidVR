@@ -107,6 +107,21 @@ std::string PathString(const fs::path& path) {
 
 fs::path PathFromString(const std::string& text) { return fs::path(std::u8string(text.begin(), text.end())); }
 
+bool DiscRoomFile(const fs::path& path) {
+  const std::string folder = PathString(path.parent_path().filename());
+  if (folder != "roomgeo" && folder != "roomenv") {
+    return false;
+  }
+  const std::string name = PathString(path.filename());
+  uint32_t mrea = 0;
+  for (const char* suffix : {".roomgeo", ".roomliquid", ".roomenv", ".roomfx"}) {
+    if (port::ParseHexFileName(name, suffix, mrea)) {
+      return PortRemastered::KeepsDiscRoom(mrea);
+    }
+  }
+  return false;
+}
+
 using port::EndsWith;
 using port::Lower;
 
@@ -775,6 +790,10 @@ void Initialize() {
           ++discLooksLeftOut;
           continue;
         }
+        if (discLooks && it.depth() == 1 && DiscRoomFile(it->path())) {
+          ++discLooksLeftOut;
+          continue;
+        }
         files.push_back(it->path());
       }
     }
@@ -783,7 +802,8 @@ void Initialize() {
     }
     if (discLooksLeftOut > 0) {
       Message(info.name + ": " + std::to_string(discLooksLeftOut) +
-              " files left on the disc version (bosses, Space Pirates, wet visor; MP_REMASTERED_ALL_LOOKS=1 serves them)");
+              " files left on the disc version (bosses, boss rooms, Space Pirates, Morph Ball, wet visor; "
+              "MP_REMASTERED_ALL_LOOKS=1 serves them)");
     }
     const bool roomGeometry = std::any_of(files.begin(), files.end(), [](const fs::path& file) {
       uint32_t id = 0;

@@ -529,6 +529,18 @@ private:
 
 // Writes `data` beside `path` and renames it into place: a file may be a hard link into the
 // previous import, which must not change under it.
+bool SameFileContent(const fs::path& path, const std::vector<uint8_t>& data) {
+  std::error_code ec;
+  const auto size = fs::file_size(path, ec);
+  if (ec || size != data.size()) {
+    return false;
+  }
+  std::ifstream file(path, std::ios::binary);
+  std::vector<uint8_t> have(data.size());
+  file.read(reinterpret_cast<char*>(have.data()), std::streamsize(have.size()));
+  return bool(file) && have == data;
+}
+
 bool WriteReplacing(const fs::path& path, const std::vector<uint8_t>& data) {
   fs::path tmp = path;
   tmp += ".tmp";
@@ -1948,9 +1960,22 @@ void Run(std::string nspPath, std::string keysPath, int threads, fs::path stagin
       }
       std::error_code renameError;
       fs::rename(tmp, path, renameError);
+      for (int attempt = 1; renameError && attempt <= 20; ++attempt) {
+        if (SameFileContent(path, data)) {
+          renameError.clear();
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(5 * attempt));
+        renameError.clear();
+        fs::rename(tmp, path, renameError);
+      }
       if (renameError) {
+        std::error_code removeError;
+        fs::remove(tmp, removeError);
         return false;
       }
+      std::error_code removeError;
+      fs::remove(tmp, removeError);
       record(path);
       return true;
     };

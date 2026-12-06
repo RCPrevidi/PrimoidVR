@@ -40,7 +40,45 @@ inline constexpr DiscLook kDiscLooks[] = {
     {0x6B45F06D, "Elite Pirate ANCS"},
     {0x392A6CF7, "Aqua Pirate"},     {0x5205C321, "Aqua Pirate skin"},
     {0xBC978532, "visor splashes (waterfall)"}, {0x52E2D0FB, "visor runoff (out of the ball)"},
+    {0x4E57CE08, "Morph Ball"},      {0x180418E0, "Morph Ball low poly"},
+    {0x223353FE, "Spider Ball"},     {0x0B57F9E8, "Spider Ball low poly"},
+    {0x1922EF7C, "Phazon Ball"},
+    {0x1EB0DCCE, "Morph Ball ANCS"}, {0x1EB5AEF8, "Morph Ball ANCS 2"},
+    {0x257861DE, "Morph Ball skin"}, {0x491CFC28, "Morph Ball skin 2"},
+    {0x6078563E, "Morph Ball skin 3"}, {0x732BB736, "Morph Ball skin 4"},
 };
+
+struct DiscRoom {
+  uint32_t mrea;
+  const char* what;
+};
+
+inline constexpr DiscRoom kDiscRooms[] = {
+    {0x87452DC1, "Frigate Reactor Core (Parasite Queen)"},
+    {0xC8309DF6, "Hive Totem (Hive Mecha)"},
+    {0x9A0A03EB, "Sunchamber (Flaahgra)"},
+    {0x3C785450, "Ruined Shrine (Plated Beetle)"},
+    {0x70181194, "Quarantine Cave (Thardus)"},
+    {0x8A97BB54, "Elite Research (Phazon Elite)"},
+    {0x3953C353, "Elite Quarters (Omega Pirate)"},
+    {0x2398E906, "Artifact Temple (Meta Ridley)"},
+    {0x0749DF46, "Impact Crater"},
+    {0x1A666C55, "Impact Crater"},
+    {0x67156A0D, "Impact Crater"},
+    {0x77714498, "Impact Crater"},
+    {0x7A3AD91E, "Impact Crater"},
+    {0xA7AC009B, "Impact Crater"},
+    {0xDADF06C3, "Impact Crater"},
+};
+
+inline bool KeepsDiscRoom(uint32_t mrea) {
+  for (const DiscRoom& room : kDiscRooms) {
+    if (room.mrea == mrea) {
+      return true;
+    }
+  }
+  return false;
+}
 
 inline constexpr uint32_t kTrooperAncs = 0x8169653A;
 
