@@ -110,8 +110,8 @@ android {
         // Quest 2 shipped Android 10 (API 29); AHardwareBuffer needs 26.
         minSdk = 29
         targetSdk = 34
-        versionCode = 16
-        versionName = "1.0.3-primoid"
+        versionCode = 17
+        versionName = "1.0.4-primoid"
 
         ndk {
             abiFilters += "arm64-v8a"
